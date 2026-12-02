@@ -46,14 +46,20 @@ def is_v2():
 
 
 class FallbackLog(logging.Handler):
-    """Record the calls that ran from a signature (no handler) and the unsupported APIs."""
+    """
+    Record the calls that ran from a signature, through the stub, or were unsupported.
 
-    PAT = re.compile(r"no handler for (\S+?);|Unsupported API: (\S+)")
+    A call runs from a signature when it has no handler, and through the four-argument stub when
+    it has no handler and no signature.
+    """
+
+    PAT = re.compile(r"no handler for (\S+?);|Unsupported API: (\S+)|Stubbed unknown API (\S+)")
 
     def __init__(self):
         super().__init__(logging.DEBUG)
         self.no_handler = {}
         self.unsupported = {}
+        self.stubbed = {}
 
     def emit(self, record):
         try:
@@ -65,8 +71,10 @@ class FallbackLog(logging.Handler):
             return
         if m.group(1):
             self.no_handler[m.group(1)] = self.no_handler.get(m.group(1), 0) + 1
-        else:
+        elif m.group(2):
             self.unsupported[m.group(2)] = self.unsupported.get(m.group(2), 0) + 1
+        else:
+            self.stubbed[m.group(3)] = self.stubbed.get(m.group(3), 0) + 1
 
 
 def staged_input(sample, outdir):
@@ -155,6 +163,7 @@ def main():
     status["dyn_code_hooks"] = dyn
     status["no_handler"] = fb.no_handler
     status["unsupported"] = fb.unsupported
+    status["stubbed"] = fb.stubbed
     with open(os.path.join(outdir, "harness.json"), "w") as f:
         json.dump(status, f, indent=1)
     try:

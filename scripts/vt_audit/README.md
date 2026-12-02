@@ -12,7 +12,7 @@ The tooling lives on the `vt-audit` branch of williballenthin/speakeasy under `s
 | `collect.py` | VT selection: 10 strata from independent signals, scope filters, ranking, dedup, `--download` |
 | `enrich.py` | VT sandbox ground truth: behaviour summaries and the metadata of extracted payloads |
 | `compare.sh` | re-emulates a finished batch with a second checkout (mandiant/speakeasy master) and prints both outcomes side by side → `compare.txt` |
-| `run_one.py` | emulates one sample with the library, dumps all memory (heap and stack included), logs signature-fallback and unsupported APIs; children on by default |
+| `run_one.py` | emulates one sample with the library, dumps all memory (heap and stack included), logs signature-fallback, four-argument-stub and unsupported APIs; children on by default |
 | `analyze.py` | oracles (config IOCs, sandbox IOCs, sandbox payloads, emulator-internal evidence), how each run ended → `summary.json` |
 | `triage.py` | groups runs by stop signature and marks out-of-scope stops → `triage.md` |
 | `oracles.py`, `apis.py` | small viewers: oracle matrix; API trace tail of a report |

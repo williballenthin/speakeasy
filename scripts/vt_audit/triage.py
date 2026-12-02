@@ -97,6 +97,8 @@ def main():
                 print(f"  - signature-fallback APIs: {', '.join(list(r['no_handler'])[:12])}")
             if r.get("unsupported"):
                 print(f"  - unsupported: {r['unsupported']}")
+            if r.get("stubbed"):
+                print(f"  - four-argument stub (no signature, argc guessed): {r['stubbed']}")
             hid = [i for i in r.get("hidden_indicators") or [] if i not in (r.get("hidden_hits") or {})]
             sbh = [i for i in r.get("sandbox_hidden") or [] if i not in (r.get("sandbox_hits") or {})]
             if hid or sbh:

@@ -260,6 +260,7 @@ def main():
         row["harness_error"] = h.get("harness_error")
         row["no_handler"] = h.get("no_handler", {})
         row["unsupported"] = h.get("unsupported", {})
+        row["stubbed"] = h.get("stubbed", {})
 
         # --- how the runs ended
         eps = []
