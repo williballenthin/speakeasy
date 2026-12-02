@@ -292,3 +292,26 @@ Lessons:
 - Metasploit metsrv's ReflectiveLoader resolves SSNs by sorting the `Zw*` exports by address and calls `export + 8` (#584).
 - Bad inputs this week: an import directory past SizeOfImage with stale absolute IAT pointers, an entry point in the middle of an instruction, and a file infector (fujack) that the `virus.*` filter missed.
 - Side observations, not filed: `gethostbyname` of an IP literal returns the configured default address; `ZwResumeProcess` has no handler.
+
+## 14. Run 2026-12-02 (master `34b45ebc`; compared with mandiant/speakeasy `b266d38`)
+
+The fork's `master` was reset to an earlier mandiant/speakeasy master (`34b45ebc`, speakeasy 2.0). Upstream `b266d38` is 12 commits ahead with the fixes for #80 to #84. The two checkouts gave the same outcome for all 60 samples.
+
+Filed as summary #85 with sub-issues #86 to #89 (all confirmed by monkeypatch; the same code is upstream):
+
+| sample | issue | root cause |
+|---|---|---|
+| tofsee `fbf9f424` | #86 | `RegEnumValueA/W` has no handler; the fallback returns `ERROR_SUCCESS` for every index |
+| Trik `54937738` | #87 | `recvfrom` has no handler; the fallback returns 0, never `SOCKET_ERROR`/`WSAEWOULDBLOCK` |
+| Qakbot `41bc7aef`, Trik `54937738` | #88 | `_chkstk`, `_ftol2_sse`, `_aulldiv` run through the stdcall four-argument stub |
+| "lazy" `2c806f15` | #89 | msi.dll has no manifest or ordinal file; `build_api_image` invents ordinals in name order |
+
+Evidence comments: #66 ("Enterotoxin" `161b4155` and Trik; `MoveFileEx` has the same `does_file_exist` check), #71 (hxmj `e76acb89`, timer-driven `GetMessage` loop waits for a worker flag).
+
+Lessons:
+- With `apis.stubs` on (now also the fork default), a missing helper no longer stops the run as `unsupported_api`. It silently corrupts the stack, and the crash comes later at an unrelated place. `run_one.py` now records stubbed calls (`stubbed` in `harness.json`); look at that list first for x86 crashes with garbage registers.
+- An `int 0x29` with ecx=2 (`FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`) can come from a stdcall argument-count mismatch; with ecx=5 (`FAST_FAIL_INVALID_ARG`) it was a real CRT parameter check (`sprintf_s` overflow, `933ff6af`).
+- Enumeration APIs that run from a signature return success forever (`RegEnumValue`, `MsiEnumRelatedProductsW`). Check the enumeration APIs in the fallback list when a loop has a growing index argument.
+- The collector's CLR-host filter misses hosts that resolve `CLRCreateInstance` with `GetProcAddress` (tedy `f58cc525`).
+- The code of a protected sample can be encrypted in the file; disassemble from `regions/`, not from the PE (`2c806f15`).
+- Not analysed: the MPRESS2 import stub of `ec04c788` stops at the first 0xffffffff in the decompressed import list, so later DLLs stay unresolved.
