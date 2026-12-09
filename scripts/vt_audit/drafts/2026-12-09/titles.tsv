@@ -1,0 +1,10 @@
+final_00_summary.md	VT audit 2026-12-09: 9 new findings
+final_01_heapwalk.md	HeapWalk has no handler and the signature fallback returns TRUE without filling the entry, so a heap walk never ends and the loader stops at api_loop_limit
+final_02_showcursor.md	ShowCursor has no handler and the signature fallback always returns 0, so a `while (ShowCursor(FALSE) >= 0)` loop never ends
+final_03_kernel32_ldr_name.md	The kernel32 loader entry is named kernel32.dll in lowercase, so resolvers that hash BaseDllName case-sensitively against "KERNEL32.DLL" find no kernel32 and exit
+final_04_rewind.md	msvcrt!rewind has no handler and runs through the four-argument stdcall stub, which does not move the file position, so fread after fseek/ftell/rewind reads 0 bytes
+final_05_codepage.md	MultiByteToWideChar, WideCharToMultiByte and GetCPInfo fail with ERROR_INVALID_PARAMETER for every code page except 1252, 437 and UTF-8, so programs that convert with code page 1251 get a NULL string
+final_06_teb_lasterror.md	SetLastError and GetLastError never use TEB.LastErrorValue, so code that reads fs:[0x34] (gs:[0x68]) directly always sees 0
+final_07_global_atoms.md	The global atom table is not modelled: GlobalAddAtomA returns 0x1234 for every string and GlobalGetAtomName runs from its signature, so atom round-trip checks fail
+final_08_shcore_apiset.md	shcore!SetProcessDpiAwareness and the other shcore DPI functions get the four-argument stub because DLL_HOSTS does not map api-ms-win-shcore-scaling to shcore, which corrupts the x86 stack
+final_09_exe_session0.md	An EXE input runs in session 0 because run_module ignores the session of the is_main_exe entry, so malware takes its service branch and waits for a user session

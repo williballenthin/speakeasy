@@ -315,3 +315,27 @@ Lessons:
 - The collector's CLR-host filter misses hosts that resolve `CLRCreateInstance` with `GetProcAddress` (tedy `f58cc525`).
 - The code of a protected sample can be encrypted in the file; disassemble from `regions/`, not from the PE (`2c806f15`).
 - Not analysed: the MPRESS2 import stub of `ec04c788` stops at the first 0xffffffff in the decompressed import list, so later DLLs stay unresolved.
+
+## 15. Run 2026-12-09 (master `34b45ebc`, unchanged; compared with mandiant/speakeasy `b266d38`, unchanged)
+
+The two checkouts gave the same outcome for all 60 samples. Nine root causes were confirmed by monkeypatch, and the same code is upstream. The scheduled session could not file them: the permission classifier refused the `gh api` POST that creates the summary issue. The drafts are in `drafts/2026-12-09/` (issue bodies, titles in `titles.tsv`, the summary with `#N1`–`#N9` placeholders, and two evidence comments for #72 and #88).
+
+| sample | draft | root cause |
+|---|---|---|
+| Trik `9d22847c` | 01 | `HeapWalk` from the signature returns TRUE forever; `lpEntry` is in/out, so nothing is written |
+| DarkLock `97a0fb9a` | 02 | `ShowCursor` from the signature returns 0; `while (ShowCursor(FALSE) >= 0)` |
+| MinGW loader `5ab8b191` | 03 | kernel32 LDR entry is lowercase; a case-sensitive djb2 of `KERNEL32.DLL` finds nothing |
+| hXOR packer `cf7b445b` | 04 | `msvcrt.rewind` through the 4-arg stub: no seek, fread at EOF reads 0 |
+| Andromeda `abbc6be0` | 05 | `codepage.get_codec` rejects 1251 and every other non-1252/437/UTF-8 code page |
+| Shiz `8c4e5830` | 06, 07 | `TEB.LastErrorValue` never written; global atoms not modelled (GlobalAddAtomA = 0x1234) |
+| Enigma VB `154fb6eb` | 08 | `DLL_HOSTS` lacks `api-ms-win-shcore-scaling` → `shcore`, so SetProcessDpiAwareness is stubbed |
+| bypassuac `564de2db` | 09 | `run_module` creates the EXE process in session 0 (ignores `is_main_exe` session 1; #478 fixed only `load_container`) |
+
+Lessons:
+- The signature fallback keeps producing loops through enumeration and counter APIs (`HeapWalk`, `ShowCursor`); look at fallback APIs with in/out struct arguments or signed counters first.
+- Packers that test emulators compare API results with inline TEB reads (`fs:[0x34]`) and junk calls with bogus handles (Shiz: CreateColorSpaceW, RegReplaceKeyW(NULL), Arc(hdc=1), GetThreadPriority(5)). The #31 class covers only NULL handles; never-issued non-NULL handles also succeed.
+- `<pi-ms-win-…` DLL names (an altered host CRT) load as empty stub modules with `modules.stubs` on, so the CRT does not use its kernel32 fallback. Not filed (one host).
+- `LDR_DATA_TABLE_ENTRY` ends at `LoadCount`; `HashLinks` overlaps the DLL path string. Seen only in a synthetic export run (`914067c4`), not filed.
+- Memory dumps that pass the "raw offset == RVA" test still show stale pointers in `.data` (`__pioinfo`, cached module handles 0x76xxxxxx/0x7ffxxxxxxxxx) and writable `.rdata`.
+- `9f638119` was killed by the cgroup OOM killer at about 13 GB on both checkouts, but finishes normally under `ulimit -v`; the batch scripts now set an 8 GB limit per sample.
+- An agent that runs `cat … | python -c` one-liners got stuck on a permission prompt in the unattended run; give triage agents script files instead.
