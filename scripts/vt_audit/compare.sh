@@ -19,6 +19,7 @@ PY="$WORK/venv-cmp/bin/python"
 
 mkdir -p "$WORK/out-cmp"
 ls "$WORK/data/samples" | xargs -P4 -I{} sh -c '
+    ulimit -v 8388608  # one runaway sample must not exhaust the host (the cgroup OOM killer hit 13 GB runs)
     start=$(date +%s)
     timeout -k 10 300 "$0" -I "$1/run_one.py" "$2/data/samples/{}" "$2/out-cmp/{}" > "$2/out-cmp/{}.log" 2>&1
     echo "$? $(( $(date +%s) - start ))" > "$2/out-cmp/{}.rc"' "$PY" "$TOOLS" "$WORK"
@@ -37,7 +38,7 @@ print("sha      family       outcome   apis first error                         
 for sha, x in a.items():
     y = b.get(sha, {})
     mark = "*" if (x["outcome"], first_error(x)) != (y.get("outcome"), first_error(y)) else " "
-    print(mark + sha[:8], x["family"][:12].ljust(12), x["outcome"][:7].ljust(7), str(x["n_api_total"]).rjust(6),
+    print(mark + sha[:8], x["family"][:12].ljust(12), x["outcome"][:7].ljust(7), str(x.get("n_api_total")).rjust(6),
           first_error(x).ljust(55), "|", y.get("outcome", "?")[:7].ljust(7), str(y.get("n_api_total")).rjust(6), first_error(y))
 PYEOF
 tail -1 "$WORK/analyze-cmp.txt"

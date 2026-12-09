@@ -144,13 +144,24 @@ def main():
         status["report_error"] = f"{type(e).__name__}: {e}"
 
     regions = []
+    skipped = []
     try:
-        for tag, base, size, is_free, _proc, data in se.get_memory_dumps():
-            tag = tag or "untagged"
+        # select maps before reading them: get_memory_dumps() reads every map, also the decoy DLLs
+        # and maps larger than MAX_REGION that are not kept
+        for mm in se.get_mem_maps():
+            tag = mm.tag or "untagged"
+            base, size, is_free = mm.base, mm.size, mm.free
             # system DLLs are speakeasy's own decoys; the sample image itself is kept
             if tag.startswith("emu.module.") and base != image_base:
                 continue
-            if size > MAX_REGION or not data.strip(b"\x00"):
+            if size > MAX_REGION:
+                skipped.append({"tag": tag, "base": hex(base), "size": size})
+                continue
+            try:
+                data = se.mem_read(base, size)
+            except Exception:
+                continue
+            if not data.strip(b"\x00"):
                 continue
             fn = f"{base:016x}_{re.sub(r'[^A-Za-z0-9_.-]', '_', tag)[:80]}.bin"
             with open(os.path.join(outdir, "regions", fn), "wb") as f:
@@ -160,6 +171,7 @@ def main():
         status["dump_error"] = f"{type(e).__name__}: {e}"
 
     status["regions"] = regions
+    status["regions_too_large"] = skipped
     status["dyn_code_hooks"] = dyn
     status["no_handler"] = fb.no_handler
     status["unsupported"] = fb.unsupported

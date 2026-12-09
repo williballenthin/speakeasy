@@ -42,6 +42,7 @@ python3 -I "$TOOLS/enrich.py" "$WORK/data/manifest.json" "$WORK/data"
 # 4. emulate, 4 at a time, each bounded by a hard timeout
 mkdir -p "$WORK/out"
 ls "$WORK/data/samples" | xargs -P4 -I{} sh -c '
+    ulimit -v 8388608  # one runaway sample must not exhaust the host (the cgroup OOM killer hit 13 GB runs)
     start=$(date +%s)
     timeout -k 10 300 "$0" -I "$1/run_one.py" "$2/data/samples/{}" "$2/out/{}" > "$2/out/{}.log" 2>&1
     echo "$? $(( $(date +%s) - start ))" > "$2/out/{}.rc"' "$PY" "$TOOLS" "$WORK"
