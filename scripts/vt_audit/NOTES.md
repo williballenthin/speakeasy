@@ -339,3 +339,29 @@ Lessons:
 - Memory dumps that pass the "raw offset == RVA" test still show stale pointers in `.data` (`__pioinfo`, cached module handles 0x76xxxxxx/0x7ffxxxxxxxxx) and writable `.rdata`.
 - `9f638119` was killed by the cgroup OOM killer at about 13 GB on both checkouts, but finishes normally under `ulimit -v`; the batch scripts now set an 8 GB limit per sample.
 - An agent that runs `cat … | python -c` one-liners got stuck on a permission prompt in the unattended run; give triage agents script files instead.
+
+## 16. Run 2026-12-16 (master `34b45ebc`, unchanged; compared with mandiant/speakeasy `3139c02e`)
+
+Upstream is 72 commits ahead of the fork and has the fixes for #86 to #92. The two checkouts gave the same outcome for 59 of 60 samples; only zamg `263b4a2e` gets further upstream (stack-probe helpers, #88).
+
+Filed as summary #93 with sub-issues #94 to #101 (all confirmed by monkeypatch; the same code is upstream):
+
+| sample | issue | root cause |
+|---|---|---|
+| Cobalt Strike `7833a27f` | #94 | `msvcrt.clock` adds 200 per call and ignores `Sleep`; `clock/Sleep/clock` sleep-skip check |
+| khalesi `848b00a1` | #95 | `StartServiceCtrlDispatcher` succeeds in a CreateProcess child; dual-mode agent takes the service branch |
+| Andromeda `ab272b12` | #96 | `codepage.get_codec` rejects 1251 (the unfiled 2026-12-09 draft 05, now filed with both samples) |
+| chromelevator `57c4821d` | #97 | fallback-minted handles are not in the handle table; `CloseHandle` fails and the STL aborts |
+| Remcos `f2e45b9e` | #98 | `RegQueryValueEx`/`RegGetValue` succeed with zeros for a missing value |
+| Batlum `af54aa69` | #99 | x64 `RtlUnwindEx` ignores `STATUS_UNWIND_CONSOLIDATE`; C++ catch blocks never run |
+| Metasploit `ee9f5495` | #100 | the deferred-work hook deletes itself mid-block; Unicorn 2.1.4 then misses self-modifying writes in that block |
+| XWorm loader `39cf038d` | #101 | resource APIs map a NULL module to `emu.modules[0]` (ntoskrnl in a child) |
+
+Lessons:
+- A triage stop can come from a synthetic export run while the real cause is in a child process (khalesi). Check every run, not only the run with the error.
+- `int 0x29` with ecx = 7 is `abort()`. Two causes this week: an uncaught C++ exception after a registry read that should have failed, and the STL treating a failed `CloseHandle` as fatal.
+- The #45 fix (remove the hook instead of flagging it off) has a cost: `uc_hook_del` inside a running code hook turns off the self-modifying-code check for the rest of the block. `uc_smc6.py`-style probes in pure Unicorn separate Unicorn behaviour from speakeasy behaviour.
+- On x64 the four-argument stub leaves xmm0 unchanged, so a stubbed `double` function returns its first argument.
+- Upstream `ntdll` falls back to `ntoskrnl` handlers for names it lacks, so a kernel-only handler (for example `_aulldvrm`) also covers user mode there.
+- Drafts 01, 02, 07, 08 and 09 of 2026-12-09 are still unfiled; only 03, 04 and 06 were filed (#90 to #92), and 05 is now #96.
+- Not filed: msvcp140 data imports bound to function stubs (`1b118888`, #548 class), `create_process` cutting an unquoted command line at the first space (`e1d7627c`), `ZwOpenProcess` ignoring a `PAGE_GUARD` ClientId (`ab272b12`).
