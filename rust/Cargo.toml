@@ -1,0 +1,53 @@
+[workspace]
+members = ["macros"]
+
+[package]
+name = "speakeasy"
+version = "2.0.0"
+description = "Speakeasy: a Windows kernel and user mode emulator"
+license = "MIT"
+publish = false
+edition = "2024"
+default-run = "speakeasy"
+
+[[bin]]
+name = "speakeasy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+speakeasy-macros = { path = "macros" }
+thiserror = "2"
+
+# icicle: the CPU emulator; instruction semantics come from Ghidra's SLEIGH specifications
+icicle-cpu = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+icicle-jit = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+
+pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+# icicle's SLEIGH compiler, to build the VM from the embedded specifications (see src/engines/sleigh.rs)
+sleigh-parse = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+sha2 = "0.10"
+flate2 = "1"
+base64 = "0.22"
+serde-xml-rs = "0.8"
+target-lexicon = "0.13"
+
+[profile.release]
+debug = 1
+
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
