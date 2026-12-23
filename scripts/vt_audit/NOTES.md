@@ -365,3 +365,26 @@ Lessons:
 - Upstream `ntdll` falls back to `ntoskrnl` handlers for names it lacks, so a kernel-only handler (for example `_aulldvrm`) also covers user mode there.
 - Drafts 01, 02, 07, 08 and 09 of 2026-12-09 are still unfiled; only 03, 04 and 06 were filed (#90 to #92), and 05 is now #96.
 - Not filed: msvcp140 data imports bound to function stubs (`1b118888`, #548 class), `create_process` cutting an unquoted command line at the first space (`e1d7627c`), `ZwOpenProcess` ignoring a `PAGE_GUARD` ClientId (`ab272b12`).
+
+## 17. Run 2026-12-23 (master `34b45ebc`, unchanged; compared with mandiant/speakeasy `7006c559`)
+
+Upstream is 84 commits ahead of the fork. The two checkouts stop for the same reason on 59 of 60 samples; only VB6 `e1330f62` gets further upstream (`msvbvm60` manifest and `ThunRTMain`). Seven root causes were confirmed by monkeypatch. The scheduled session had no GitHub MCP tools, and the stored prompt allows `gh` only for search, so nothing was filed. The drafts are in `drafts/2026-12-23/` (titles in `titles.tsv`, the summary with `#N1`–`#N7`, `#SUMMARY` and `#COMMENT72` placeholders, and one evidence comment for #72).
+
+| sample | draft | root cause |
+|---|---|---|
+| Meterpreter `327d3b81` | 01 | x86 decoy `Nt*`/`Zw*` stubs start with the hot-patch prologue; `call export+5` runs `pop ebp` and loses the return address (x86 form of #40/#584, which leaves x86 out) |
+| AES reflective loader `e77a9fed` | 02 | `CryptDeriveKey` derives only RC4 keys; AES-256 from SHA-256 fails |
+| VMProtect `0b0b1d35` | 03 | `NtQueryInformationThread` has no handler; the `ThreadHideFromDebugger` read-back gives FALSE |
+| XMRig dropper `a5fedeeb` | 04 | `RTL_USER_PROCESS_PARAMETERS.Environment` is NULL (reached after a #40 workaround) |
+| Telegram stealer `4da688c5` | 05 | x64 handlers get 32-bit arguments with stale upper halves (`WinHttpSendRequest` length 0x100000625) |
+| Delphi stealer `ed6b04cf` | 06 | `LoadLibraryEx` of a missing full path returns a stub module; on upstream every Delphi VCL program loads an empty `.ENU` resource module |
+| ValleyRAT `06536c79` | 07 | `RtlDecompressBufferEx` has no handler (reached after a #72 workaround in the child) |
+
+Lessons:
+- Four of six triage agents named a scratch helper `dis.py`, which shadows the stdlib `dis` module (imported by `inspect`) when the scratch directory is on `sys.path`, and the speakeasy import fails. Tell agents to avoid stdlib module names.
+- The fork CLI is speakeasy 2.0: `--limits-per-run-time`, `--runs-children`; `--max-run-time` and `--emulate-children` no longer exist. Earlier issue bodies use the old flags.
+- To replace a handler in a monkeypatch, set `__apihook__` on the new function; `ApiHandler` reads `(name, func, argc, conv, ordinal)` from it at init.
+- The report renders arguments cut to the signature size, but handlers get the raw 64-bit value; a correct-looking event argument can hide a wrong handler input on x64.
+- Upstream `GetThreadLocale` returns 0x409 now, so Delphi programs call `LoadLibraryEx("<exe>.ENU", LOAD_LIBRARY_AS_DATAFILE)` there; with `modules.stubs` on this loads an empty stub (draft 06).
+- The triage "last API" of a respawn loop (ValleyRAT: `GetTempPathA` in the parent) can point away from the block, which was two fallback results deep in the children.
+- Not filed (see the summary draft): the `security.dll` shim (#33 class), `FindFirstFile` not listing created files, `GetExitCodeProcess` never `STILL_ACTIVE`, `RtlExitUserThread` with no handler.

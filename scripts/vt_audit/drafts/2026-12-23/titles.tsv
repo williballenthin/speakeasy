@@ -1,0 +1,10 @@
+file	title
+00_summary.md	VT audit 2026-12-23: 7 new findings
+01_x86_ntstub_plus5.md	The x86 decoy Nt*/Zw* stubs start with the hot-patch prologue, so an indirect syscall that calls export + 5 runs pop ebp, loses its return address and reads every argument one slot off
+02_cryptderivekey_aes.md	CryptDeriveKey derives only RC4 keys and fails with NTE_BAD_ALGID for CALG_AES_256, so loaders that derive an AES key from a SHA-256 hash never decrypt their payload
+03_ntqueryinformationthread.md	NtQueryInformationThread has no handler, so the ThreadHideFromDebugger read-back after NtSetInformationThread gives FALSE and VMProtect exits with "A debugger has been found"
+04_procparams_environment.md	RTL_USER_PROCESS_PARAMETERS.Environment is never set, so code that reads the environment block through the PEB reads address 0
+05_x64_dword_args.md	On x64, API handlers get 32-bit arguments with the stale upper half of the stack slot, so WinHttpSendRequest reads dwOptionalLength 0x100000625 and the run faults
+06_loadlibrary_missing_path_stub.md	With modules.stubs on, LoadLibraryEx of a full path to a missing file returns an empty stub module, so every Delphi VCL program on upstream loads an empty .ENU resource module and fails with EResNotFound
+07_rtldecompressbufferex.md	ntdll!RtlDecompressBufferEx has no handler and the signature fallback returns STATUS_SUCCESS with a final size of 0, so loaders that unpack an LZNT1 payload discard it
+comment_72.md	(comment on #72)
