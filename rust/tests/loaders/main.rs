@@ -6,7 +6,6 @@ use std::{cell::RefCell, collections::BTreeSet, env, fs};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use speakeasy::{
-    disasm::Disassembler,
     errors::{EmuError, Result},
     pe::PeError,
     profiler_events::ApiArgType,
@@ -508,17 +507,6 @@ fn call_sites() {
         let (return_address, entry) = (get_u64(&case["return_address"]), get_u64(&case["entry"]));
         let site = find_call_site(&mut decoder, &mut guest, return_address, entry).unwrap();
         assert_eq!(json!(site), case["expected"], "{index}");
-    }
-}
-
-#[test]
-fn disassembly() {
-    let engines = [32, 64].map(|arch| Disassembler::new(arch).unwrap());
-    for case in get_list(&load_cases("disasm")) {
-        let engine = &engines[usize::from(case[0] == 64)];
-        let instructions = engine.disasm_all(&decode_hex(get_str(&case[1])), get_u64(&case[2]));
-        let actual = collect(instructions.iter().map(|i| json!([i.address, i.size, i.mnemonic, i.op_str])));
-        assert_eq!(actual, case[3], "{} {}", case[0], case[1]);
     }
 }
 

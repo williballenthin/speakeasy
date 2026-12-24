@@ -637,22 +637,6 @@ def capstone_register_number(name: str) -> int:
     return ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"].index(name[1:])
 
 
-def make_disasm_cases(rng: random.Random, scale: int) -> list:
-    cases = []
-    for arch, mode in ((32, capstone.CS_MODE_32), (64, capstone.CS_MODE_64)):
-        engine = capstone.Cs(capstone.CS_ARCH_X86, mode)
-        for _ in range(200 * scale):
-            prefix = rng.choice([b"", b"", b"\x0f", b"\x66\x0f", b"\xf3\x0f", b"\xc5", b"\x48", b"\x62"])
-            data = prefix + rng.randbytes(15)
-            address = rng.getrandbits(arch - 1)
-            text = [list(instruction) for instruction in engine.disasm_lite(data, address)]
-            cases.append([arch, data.hex(), address, text])
-    return cases
-
-
-# Imports of mapped images
-
-
 def make_mapped_import_cases(rng: random.Random, scale: int) -> list:
     cases = []
     base = 0x500000
@@ -927,7 +911,6 @@ def main() -> None:
             "manifests": make_manifest_cases(),
             "unwind": make_unwind_cases(rng, args.scale),
             "call_sites": make_call_site_cases(rng, args.scale),
-            "disasm": make_disasm_cases(rng, args.scale),
             "mapped_imports": make_mapped_import_cases(rng, args.scale),
             "signatures": make_signature_cases(rng, args.scale, database),
             "common": make_common_cases(),

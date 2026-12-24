@@ -30,7 +30,7 @@ sleigh-runtime = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
-capstone = { version = "0.14", default-features = false, features = ["arch_x86", "full", "std"] }
+zydis = "4"
 regex = "1"
 sha1 = "0.10"
 sha2 = "0.10"

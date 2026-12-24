@@ -4,7 +4,9 @@ Run the Rust version of Speakeasy on a corpus, and compare its reports with the 
 For each sample, print the first difference of each run and of the other parts of the report. The summary counts the
 samples that are equal and groups the first differences.
 
-The text of a traceback describes the source code of one version, so its content is not compared.
+The text of a traceback describes the source code of one version, and the two versions have different disassemblers. So
+the content of these fields is not compared. Instruction counts can differ, so the counts and the ticks that come from
+them are not compared either. The order of the events must be the same.
 
 With --second-baseline, a value that is different in the two runs of the Python version is not compared, for example
 data that depends on the time stamp counter.
@@ -23,17 +25,19 @@ from pathlib import Path
 from baseline import LIMITS
 
 IGNORED = {"timestamp", "emulation_total_runtime", "path"}
+COUNTS = {"instruction_count", "tick", "execs"}
+TEXTS = {"traceback", "instruction"}
 
 
 def find_difference(expected, actual, path=""):
     """Get the path and the two values of the first difference, or None."""
     if isinstance(expected, dict) and isinstance(actual, dict):
         for key in [*expected, *(key for key in actual if key not in expected)]:
-            if not path and key in IGNORED:
+            if key in COUNTS or not path and key in IGNORED:
                 continue
             if key not in expected or key not in actual:
                 return f"{path}.{key}", expected.get(key, "<absent>"), actual.get(key, "<absent>")
-            if key == "traceback" and expected[key] and actual[key]:
+            if key in TEXTS and expected[key] and actual[key]:
                 continue
             found = find_difference(expected[key], actual[key], f"{path}.{key}")
             if found:

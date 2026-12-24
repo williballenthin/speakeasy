@@ -1,5 +1,6 @@
 //! The events that stop the CPU engine: memory faults, interrupts, privileged and invalid instructions, and hooks.
 use crate::{
+    disasm::DecodedInstruction,
     common::{
         HookId, HookKind, InstructionCallback, InvalidAccess, MemAccessKind, PERM_MEM_EXEC, PERM_MEM_RW,
     },
@@ -22,10 +23,6 @@ use crate::{
         defs::nt::ddk,
     },
 };
-
-/// The first opcode bytes of VEX and EVEX instructions. `les`, `lds` and `bound` have the same opcodes.
-const VEX_PREFIXES: [u8; 3] = [0xC4, 0xC5, 0x62];
-const LEGACY_VEX_PREFIX_MNEMONICS: [&str; 3] = ["les", "lds", "bound"];
 
 /// The trap flag of EFLAGS.
 const TRAP_FLAG: u64 = 0x100;
@@ -208,10 +205,10 @@ impl WindowsEmulator {
         self.decode_instruction(address).map_or(1, |instruction| instruction.size as u32)
     }
 
-    fn decode_instruction(&mut self, address: u64) -> Option<crate::disasm::Instruction> {
+    fn decode_instruction(&mut self, address: u64) -> Option<DecodedInstruction> {
         let available = self.get_mem_region(address)?.end - address + 1;
         let data = self.mem_read(address, available.min(DISASM_SIZE as u64) as usize).ok()?;
-        self.disasm_eng.disasm_one(&data, address)
+        self.disasm_eng.decode(&data, address)
     }
 
     /// Get whether a basic block starts at `address`: control comes from a branch or from another place.
@@ -220,7 +217,7 @@ impl WindowsEmulator {
             return true;
         };
         self.decode_instruction(previous).is_none_or(|instruction| {
-            is_control_transfer(&instruction) || previous.wrapping_add(instruction.size as u64) != address
+            instruction.ends_block() || previous.wrapping_add(instruction.size as u64) != address
         })
     }
 
@@ -233,7 +230,7 @@ impl WindowsEmulator {
         let mut current = address;
         while let Some(instruction) = self.decode_instruction(current) {
             current = current.wrapping_add(instruction.size as u64);
-            if is_control_transfer(&instruction) {
+            if instruction.ends_block() {
                 break;
             }
         }
@@ -571,10 +568,7 @@ impl WindowsEmulator {
     /// instruction is an `unsupported_cpu_feature`, because a CPU with AVX runs it.
     pub(super) fn get_invalid_instruction_error(&mut self, pc: u64) -> ErrorType {
         let Ok(data) = self.mem_read(pc, DISASM_SIZE) else { return ErrorType::InvalidInstruction };
-        let is_vex = self.disasm_eng.disasm_detail(&data, pc).is_some_and(|(instruction, detail)| {
-            VEX_PREFIXES.contains(&detail.opcode[0])
-                && !LEGACY_VEX_PREFIX_MNEMONICS.contains(&instruction.mnemonic.as_str())
-        });
+        let is_vex = self.disasm_eng.decode(&data, pc).is_some_and(|instruction| instruction.is_vex());
         if is_vex { ErrorType::UnsupportedCpuFeature } else { ErrorType::InvalidInstruction }
     }
 
@@ -773,14 +767,4 @@ pub(super) enum EngineResult {
     Continue,
     /// No hook handled the exit, so the run ends with this error.
     Fail(EmuError),
-}
-
-/// Get whether an instruction ends a basic block.
-fn is_control_transfer(instruction: &crate::disasm::Instruction) -> bool {
-    const NAMES: [&str; 13] = [
-        "call", "lcall", "ljmp", "ret", "retf", "retfq", "iretd", "iretq", "syscall", "sysenter", "hlt",
-        "int", "int3",
-    ];
-    let name = instruction.mnemonic.rsplit(' ').next().unwrap_or("");
-    name.starts_with('j') || name.starts_with("loop") || NAMES.contains(&name)
 }

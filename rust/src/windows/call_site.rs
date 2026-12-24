@@ -1,9 +1,11 @@
 //! Find the instruction that called an API, from the state of the guest at the API.
 use std::{collections::HashMap, rc::Rc};
 
+use zydis::Register;
+
 use crate::{
     bail,
-    disasm::{Disassembler, Instruction, InstructionDetail, Operand, Reg},
+    disasm::{DecodedInstruction, Disassembler, Operand},
     errors::Result,
     winenv::arch::{ARCH_AMD64, lookup_register},
 };
@@ -13,9 +15,6 @@ const PAGE_SIZE: u64 = 0x1000;
 const MAX_THUNK_JUMPS: usize = 4;
 /// The number of instructions that each cache of the decoder keeps.
 const CACHE_SIZE: usize = 4096;
-
-/// An instruction and its operands.
-pub type DecodedInstruction = Rc<(Instruction, InstructionDetail)>;
 
 /// The bytes and the address of code.
 type CodeKey = (Vec<u8>, u64);
@@ -54,13 +53,13 @@ pub struct CallSiteDecoder {
     engine: Disassembler,
     ptr_size: usize,
     calls: HashMap<CodeKey, Rc<[DecodedInstruction]>>,
-    instructions: HashMap<CodeKey, Option<DecodedInstruction>>,
+    instructions: HashMap<CodeKey, Option<Rc<DecodedInstruction>>>,
 }
 
 impl CallSiteDecoder {
     pub fn new(arch: u32) -> Result<Self> {
         Ok(Self {
-            engine: Disassembler::new(arch)?,
+            engine: Disassembler::new(arch),
             ptr_size: if arch == ARCH_AMD64 { 8 } else { 4 },
             calls: HashMap::new(),
             instructions: HashMap::new(),
@@ -76,12 +75,8 @@ impl CallSiteDecoder {
         let mut calls = Vec::new();
         for (offset, _) in key.0.iter().enumerate().rev() {
             let (code, address) = (&key.0[offset..], start.wrapping_add(offset as u64));
-            let is_call = self.engine.disasm_one(code, address).is_some_and(|instruction| {
-                instruction.size == code.len() && has_word(&instruction.mnemonic, "call")
-            });
-            if is_call {
-                calls.extend(self.engine.disasm_detail(code, address).map(Rc::new));
-            }
+            let call = self.engine.decode(code, address);
+            calls.extend(call.filter(|call| call.size == code.len() && call.is_near_call()));
         }
         let calls: Rc<[DecodedInstruction]> = calls.into();
         if self.calls.len() == CACHE_SIZE {
@@ -91,23 +86,18 @@ impl CallSiteDecoder {
         calls
     }
 
-    pub fn get_instruction(&mut self, code: Vec<u8>, address: u64) -> Option<DecodedInstruction> {
+    pub fn get_instruction(&mut self, code: Vec<u8>, address: u64) -> Option<Rc<DecodedInstruction>> {
         let key = (code, address);
         if let Some(instruction) = self.instructions.get(&key) {
             return instruction.clone();
         }
-        let instruction = self.engine.disasm_detail(&key.0, address).map(Rc::new);
+        let instruction = self.engine.decode(&key.0, address).map(Rc::new);
         if self.instructions.len() == CACHE_SIZE {
             self.instructions.clear();
         }
         self.instructions.insert(key, instruction.clone());
         instruction
     }
-}
-
-/// Test whether a mnemonic has a word. A mnemonic can have prefixes, for example `bnd call`.
-fn has_word(mnemonic: &str, word: &str) -> bool {
-    mnemonic.split_whitespace().any(|part| part == word)
 }
 
 /// The registers and the memory of the guest at an API whose call returns to `return_address`.
@@ -136,18 +126,18 @@ impl Guest<'_> {
         let calls = self.decoder.get_calls_before(code, start.unwrap_or(0));
         for (index, call) in calls.iter().enumerate() {
             let target = self.get_target(call, true)?;
-            let Some(mut site) = self.get_last_instruction(call.0.address, target, entry)? else { continue };
+            let Some(mut site) = self.get_last_instruction(call.address, target, entry)? else { continue };
             // The byte before a call can be a REX prefix that does not change the target, or the last byte of the
             // instruction before it. Compilers do not use such a prefix, except a linker with import optimization,
             // which also puts a 5-byte nop after the call.
             if let Some(longer) = calls.get(index + 1)
-                && longer.1.rex != 0
-                && call.1.rex == 0
-                && longer.0.address.wrapping_add(1) == call.0.address
+                && longer.has_rex()
+                && !call.has_rex()
+                && longer.address.wrapping_add(1) == call.address
                 && self.is_nop_after_import_call(end)
             {
                 let target = self.get_target(longer, true)?;
-                if let Some(prefixed) = self.get_last_instruction(longer.0.address, target, entry)? {
+                if let Some(prefixed) = self.get_last_instruction(longer.address, target, entry)? {
                     site = prefixed;
                 }
             }
@@ -159,7 +149,7 @@ impl Guest<'_> {
     fn is_nop_after_import_call(&mut self, address: u64) -> bool {
         let code = self.read_code(address);
         let nop = self.decoder.get_instruction(code, address);
-        nop.is_some_and(|nop| nop.0.mnemonic == "nop" && nop.0.size == 5)
+        nop.is_some_and(|nop| nop.is_nop() && nop.size == 5)
     }
 
     /// Get the instruction that goes to `entry`, when the call at `site` goes to `target`.
@@ -186,7 +176,7 @@ impl Guest<'_> {
     fn get_jump_target(&mut self, address: u64) -> Result<Option<u64>> {
         let code = self.read_code(address);
         match self.decoder.get_instruction(code, address) {
-            Some(jump) if has_word(&jump.0.mnemonic, "jmp") => self.get_target(&jump, false),
+            Some(jump) if jump.is_near_jmp() => self.get_target(&jump, false),
             _ => Ok(None),
         }
     }
@@ -196,28 +186,29 @@ impl Guest<'_> {
     /// Return `None` if the operand is in memory that is not mapped, or if it uses a register or a segment that this
     /// function does not read.
     fn get_target(&mut self, instruction: &DecodedInstruction, is_call: bool) -> Result<Option<u64>> {
-        let (instruction, detail) = &**instruction;
-        let [operand] = detail.operands.as_slice() else {
-            bail!(Value, "'{}' does not have one operand", instruction.mnemonic);
+        let operands = instruction.get_operands();
+        let [operand] = operands.as_slice() else {
+            bail!(Value, "The branch at {:#x} does not have one operand", instruction.address);
         };
         match *operand {
-            Operand::Imm(value) => Ok(Some(value as u64 & self.get_mask())),
+            Operand::Far(..) => Ok(None),
+            Operand::Imm(value) => Ok(Some(value & self.get_mask())),
             Operand::Reg(reg) => self.read_register(reg, is_call),
             Operand::Mem { segment, base, index, scale, disp } => {
                 // The guest sets a base for these segments, and the other segments start at 0.
-                if matches!(self.decoder.engine.get_reg_name(segment).as_deref(), Some("fs" | "gs")) {
+                if matches!(segment, Register::FS | Register::GS) {
                     return Ok(None);
                 }
                 let mut address = disp as u64;
-                if self.decoder.engine.get_reg_name(base).as_deref() == Some("rip") {
+                if base == Register::RIP {
                     address = address.wrapping_add(instruction.address).wrapping_add(instruction.size as u64);
-                } else if !base.is_none() {
+                } else if base != Register::NONE {
                     let Some(base) = self.read_register(base, is_call)? else { return Ok(None) };
                     address = address.wrapping_add(base);
                 }
-                if !index.is_none() {
+                if index != Register::NONE {
                     let Some(index) = self.read_register(index, is_call)? else { return Ok(None) };
-                    address = address.wrapping_add(index.wrapping_mul(scale as u64));
+                    address = address.wrapping_add(index.wrapping_mul(scale.into()));
                 }
                 Ok(self.read_pointer(address & self.get_mask()))
             }
@@ -225,11 +216,11 @@ impl Guest<'_> {
     }
 
     /// Read the value that a register had at a `call` or `jmp` instruction, or `None` for other registers.
-    fn read_register(&mut self, reg: Reg, is_call: bool) -> Result<Option<u64>> {
-        let name = self.decoder.engine.get_reg_name(reg).filter(|name| lookup_register(name).is_some());
+    fn read_register(&mut self, reg: Register, is_call: bool) -> Result<Option<u64>> {
+        let name = reg.static_string().filter(|name| lookup_register(name).is_some());
         let Some(name) = name else { return Ok(None) };
-        let mut value = self.state.read_register(&name)?;
-        if is_call && ["esp", "rsp"].contains(&name.as_str()) {
+        let mut value = self.state.read_register(name)?;
+        if is_call && ["esp", "rsp"].contains(&name) {
             // The call instruction pushed the return address.
             value = value.wrapping_add(self.decoder.ptr_size as u64);
         }

@@ -271,7 +271,7 @@ impl WindowsEmulator {
             arch,
             ptr_size: if is_x64 { 8 } else { 4 },
             emu_eng,
-            disasm_eng: Disassembler::new(arch)?,
+            disasm_eng: Disassembler::new(arch),
             call_site_decoder: Some(Box::new(CallSiteDecoder::new(arch)?)),
             memory: MemoryManager::default(),
             hooks: Vec::new(),
