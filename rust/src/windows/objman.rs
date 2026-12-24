@@ -1201,6 +1201,11 @@ impl ObjectManager {
         if address == 0 { None } else { self.objects.get(&address).cloned() }
     }
 
+    /// Get the object at the address of `object`. All objects without an address give the first of them.
+    pub fn get_registered_object(&self, object: &Object) -> Option<Object> {
+        self.objects.get(&object.address()).cloned()
+    }
+
     pub fn get_object_from_id(&self, id: u64) -> Option<Object> {
         self.objects.values().find(|object| object.id().map(u64::from) == Some(id)).cloned()
     }

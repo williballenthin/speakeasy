@@ -3,6 +3,11 @@ Run the Rust version of Speakeasy on a corpus, and compare its reports with the 
 
 For each sample, print the first difference of each run and of the other parts of the report. The summary counts the
 samples that are equal and groups the first differences.
+
+The text of a traceback describes the source code of one version, so its content is not compared.
+
+With --second-baseline, a value that is different in the two runs of the Python version is not compared, for example
+data that depends on the time stamp counter.
 """
 
 import argparse
@@ -28,6 +33,8 @@ def find_difference(expected, actual, path=""):
                 continue
             if key not in expected or key not in actual:
                 return f"{path}.{key}", expected.get(key, "<absent>"), actual.get(key, "<absent>")
+            if key == "traceback" and expected[key] and actual[key]:
+                continue
             found = find_difference(expected[key], actual[key], f"{path}.{key}")
             if found:
                 return found
@@ -44,6 +51,23 @@ def find_difference(expected, actual, path=""):
             return f"{path}[{index}]", rest, other
         return None
     return None if expected == actual else (path, expected, actual)
+
+
+def hide_varying(first, second, actual):
+    """Get `first` and `actual`, with the values that are different in `first` and `second` replaced."""
+    if first == second:
+        return first, actual
+    if isinstance(first, dict) and isinstance(second, dict) and isinstance(actual, dict) and set(first) == set(second):
+        first, actual = dict(first), dict(actual)
+        for key in first:
+            if key in actual:
+                first[key], actual[key] = hide_varying(first[key], second[key], actual[key])
+        return first, actual
+    if isinstance(first, list) and isinstance(second, list) and isinstance(actual, list) and len(first) == len(second):
+        pairs = [hide_varying(*values) for values in zip(first, second, actual)]
+        size = len(pairs)
+        return [a for a, _ in pairs] + first[size:], [b for _, b in pairs] + actual[size:]
+    return "<varies>", "<varies>"
 
 
 def shorten(value) -> str:
@@ -109,22 +133,31 @@ def run_sample(command: list[str], sample: Path, timeout: float) -> tuple[dict |
         return json.loads(report.read_bytes()), ""
 
 
-def compare_sample(command: list[str], sample: Path, baseline: Path, timeout: float):
+def read_baseline(baseline: Path, name: str) -> dict:
+    meta = json.loads((baseline / f"{name}.meta").read_text())
+    with gzip.open(baseline / meta["report"]) as f:
+        return json.load(f)
+
+
+def compare_sample(command: list[str], sample: Path, baseline: Path, second: Path | None, timeout: float):
     meta = json.loads((baseline / f"{sample.name}.meta").read_text())
     actual, error = run_sample(command, sample, timeout)
     if "report" not in meta:
         return sample, [] if actual is None else [("baseline has no report", f"baseline exit {meta['exit']}")], actual
     if actual is None:
         return sample, [("no report", error)], None
-    with gzip.open(baseline / meta["report"]) as f:
-        expected = json.load(f)
-    return sample, compare_reports(expected, actual), actual
+    expected = read_baseline(baseline, sample.name)
+    differences = compare_reports(expected, actual)
+    if differences and second and (second / f"{sample.name}.meta").exists():
+        differences = compare_reports(*hide_varying(expected, read_baseline(second, sample.name), actual))
+    return sample, differences, actual
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--second-baseline", type=Path, help="Reports of a second run of baseline.py")
     parser.add_argument("--command", required=True, help="Speakeasy command to run")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=120)
@@ -137,7 +170,8 @@ def main() -> int:
     groups = collections.defaultdict(list)
     equal = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        jobs = [pool.submit(compare_sample, args.command.split(), s, args.baseline, args.timeout) for s in samples]
+        command, baselines = args.command.split(), (args.baseline, args.second_baseline)
+        jobs = [pool.submit(compare_sample, command, s, *baselines, args.timeout) for s in samples]
         for job in concurrent.futures.as_completed(jobs):
             sample, differences, actual = job.result()
             if args.out and actual is not None:

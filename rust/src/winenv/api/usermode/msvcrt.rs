@@ -2338,22 +2338,22 @@ impl Msvcrt {
     }
 
     #[apihook("_seh_filter_exe", argc = 2, conv = arch::CALL_CONV_CDECL)]
-    async fn _seh_filter_exe(co: &mut Coroutine, argv: Vec<u64>, _ctx: ApiContext) -> Result<i32> {
+    async fn _seh_filter_exe(co: &mut Coroutine, argv: Vec<u64>, _ctx: ApiContext) -> Result<u32> {
         let &[exceptionNum, _exceptionPtr] = &argv[..] else { unreachable!() };
         let Some((signal, fpe_code)) = get_exception_signal(exceptionNum) else {
-            return Ok(windefs::EXCEPTION_CONTINUE_SEARCH);
+            return Ok(windefs::EXCEPTION_CONTINUE_SEARCH as u32);
         };
         let handlers = &mut state(co.emu()).signal_handlers;
         let action = handlers.get(&signal).copied().unwrap_or(SIG_DFL);
         if action == SIG_DFL {
-            return Ok(windefs::EXCEPTION_CONTINUE_SEARCH);
+            return Ok(windefs::EXCEPTION_CONTINUE_SEARCH as u32);
         }
         if action != SIG_IGN {
             handlers.insert(signal, SIG_DFL);
             let args = [signal.into(), fpe_code];
             co.guest_call(action, if signal == SIGFPE { &args } else { &args[..1] }).await;
         }
-        Ok(windefs::EXCEPTION_CONTINUE_EXECUTION)
+        Ok(windefs::EXCEPTION_CONTINUE_EXECUTION as u32)
     }
 
     #[apihook("__C_specific_handler", argc = 4, conv = arch::CALL_CONV_CDECL)]

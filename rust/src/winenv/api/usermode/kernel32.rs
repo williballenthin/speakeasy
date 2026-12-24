@@ -20,7 +20,7 @@ use crate::{
         api_registry::{SymbolRef, module_name},
         common as winemu,
         fileman::{File, FileKind, FileManager, OpenOptions},
-        guest_callbacks::{Coroutine, HandlerResult, get_first_unmapped},
+        guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerResult, get_first_unmapped},
         handles::HandleTable,
         loaders::{ResourceEntry, ResourceId, RuntimeModule, get_prot_string},
         objman::{Event, IoCompletionPort, Object, Process, Snapshot, Thread},
@@ -4802,21 +4802,29 @@ impl Kernel32 {
     }
 
     #[apihook("RaiseException", argc = 4)]
-    async fn RaiseException(co: &mut Coroutine, argv: Vec<u64>, _ctx: ApiContext) -> Result<HandlerResult> {
+    fn RaiseException(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         const EXCEPTION_MAXIMUM_PARAMETERS: u64 = 15;
-        let (dwExceptionCode, dwExceptionFlags, nNumberOfArguments, lpArguments) =
-            (argv[0], argv[1], argv[2], argv[3]);
-        let emu = co.emu();
+        let &[dwExceptionCode, dwExceptionFlags, nNumberOfArguments, lpArguments] = argv else {
+            unreachable!()
+        };
         if !emu.config.exceptions.dispatch {
             return Ok(HandlerResult::Return(None));
         }
         let count = if lpArguments != 0 { nNumberOfArguments.min(EXCEPTION_MAXIMUM_PARAMETERS) } else { 0 };
         let ptr_size = emu.get_ptr_size() as u64;
-        let mut params = Vec::new();
+        let mut argv = vec![dwExceptionCode, dwExceptionFlags];
         for i in 0..count {
-            params.push(emu.read_ptr(lpArguments.wrapping_add(i * ptr_size))?);
+            argv.push(emu.read_ptr(lpArguments.wrapping_add(i * ptr_size))?);
         }
-        seh::raise_exception(co, dwExceptionCode as u32, dwExceptionFlags as u32, &params).await
+        Ok(HandlerResult::Call(HandlerFunctionCall {
+            function: |mut co, argv, _ctx| {
+                Box::pin(async move {
+                    seh::raise_exception(&mut co, argv[0] as u32, argv[1] as u32, &argv[2..]).await
+                })
+            },
+            argv,
+            ctx: ctx.clone(),
+        }))
     }
 
     /// ConditionMask takes two stack slots on x86. On x64 the fourth slot is unused.

@@ -822,7 +822,7 @@ impl WindowsEmulator {
 
     /// Open a handle for the object that the object manager has at the address of `object`.
     pub fn get_object_handle(&mut self, object: &Object) -> Option<u64> {
-        let object = self.om.get_object_from_addr(object.address())?;
+        let object = self.om.get_registered_object(object)?;
         Some(self.new_handle(object))
     }
 
