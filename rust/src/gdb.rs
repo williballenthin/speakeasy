@@ -1,19 +1,19 @@
 //! A GDB Remote Serial Protocol (RSP) server for the emulator.
 //!
 //! The server implements the all-stop subset of RSP that GDB and IDA use. The emulator thread runs the commands that read
-//! or change the target. A reader thread reads the packets from the socket, sends the acknowledgements, and stops the CPU
-//! engine when it gets Ctrl-C.
+//! or change the target, and reads them from the socket itself while the target is stopped. While the target runs, a
+//! second thread reads the socket, and stops the CPU engine when it gets Ctrl-C.
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     rc::Rc,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender, channel},
     },
+    time::{Duration, Instant},
 };
 
 use indexmap::IndexSet;
@@ -29,6 +29,9 @@ const PACKET_SIZE: usize = 0x10000;
 /// The signal number of an interrupt with Ctrl-C.
 const SIGINT: u8 = 2;
 const CTRL_C: u8 = 3;
+/// How long the emulator thread polls the socket for the next command before it sleeps. A program that drives the
+/// emulator sends its next command within some microseconds, and the system needs longer than that to wake a thread.
+const POLL_TIME: Duration = Duration::from_micros(100);
 
 const SOFTWARE_BREAKPOINT: u32 = 0;
 const HARDWARE_BREAKPOINT: u32 = 1;
@@ -38,7 +41,7 @@ const ACCESS_WATCHPOINT: u32 = 4;
 
 const FEATURES: &[u8] = b"PacketSize=10000;qXfer:features:read+;qXfer:libraries:read+;\
     qXfer:exec-file:read+;qXfer:threads:read+;qXfer:memory-map:read+;\
-    QStartNoAckMode+;vContSupported+;swbreak+;hwbreak+";
+    QStartNoAckMode+;binary-upload+;vContSupported+;swbreak+;hwbreak+";
 
 const VECTOR_TYPES: &str = concat!(
     r#"<vector id="v4f" type="ieee_single" count="4"/>"#,
@@ -235,11 +238,24 @@ struct StopState {
     has_library_change: bool,
 }
 
-/// The parts of the server that the reader thread uses.
+/// The data from the client. A thread that reads the socket holds the lock of its input.
+#[derive(Default)]
+struct Input {
+    /// The start of a packet that is not complete.
+    data: Vec<u8>,
+    packets: VecDeque<Vec<u8>>,
+    is_at_end: bool,
+}
+
+/// The parts of the server that both threads use.
 struct Connection {
     client: TcpStream,
-    send_lock: Mutex<()>,
+    input: Mutex<Input>,
+    /// The packets that the server did not send yet. It sends the replies to the packets of one read together.
+    output: Mutex<Vec<u8>>,
     stop: Mutex<StopState>,
+    /// Wakes the thread that reads the socket while the target runs.
+    has_resumed: Condvar,
     is_closed: AtomicBool,
     has_no_acks: AtomicBool,
     last_packet: Mutex<Option<Vec<u8>>>,
@@ -255,15 +271,19 @@ fn is_watch(reason: &StopReason) -> bool {
 }
 
 impl Connection {
-    fn send(&self, data: &[u8]) -> io::Result<()> {
-        let _guard = lock(&self.send_lock);
-        (&self.client).write_all(data)
+    fn send(&self, data: &[u8]) {
+        lock(&self.output).extend(data);
     }
 
-    fn reply(&self, payload: &[u8]) -> io::Result<()> {
+    fn flush(&self) -> io::Result<()> {
+        let mut output = lock(&self.output);
+        (&self.client).write_all(&std::mem::take(&mut *output))
+    }
+
+    fn reply(&self, payload: &[u8]) {
         let packet = make_packet(payload);
-        *lock(&self.last_packet) = Some(packet.clone());
-        self.send(&packet)
+        self.send(&packet);
+        *lock(&self.last_packet) = Some(packet);
     }
 
     /// Request a stop of the target, if it runs and has no other stop.
@@ -289,55 +309,122 @@ impl Connection {
         stop.is_pending.then(|| stop.reason.clone())
     }
 
-    fn interrupt(&self, commands: &Sender<Option<Vec<u8>>>) {
+    fn set_running(&self) {
+        let mut input = lock(&self.input);
+        lock(&self.stop).is_running = true;
+        self.has_resumed.notify_all();
+        // The client can send Ctrl-C directly after the command that resumes the target.
+        if input.packets.front().is_some_and(|packet| packet == &[CTRL_C]) {
+            input.packets.pop_front();
+            self.interrupt(&mut input.packets);
+        }
+    }
+
+    fn interrupt(&self, packets: &mut VecDeque<Vec<u8>>) {
         let is_running = lock(&self.stop).is_running;
         if is_running {
             self.request_stop(StopReason { signal: SIGINT, ..StopReason::new("interrupt") });
         } else {
-            let _ = commands.send(Some(b"?".to_vec()));
+            packets.push_back(vec![CTRL_C]);
         }
     }
 
-    /// Read packets until the client disconnects or the server closes.
-    fn read_packets(&self, commands: &Sender<Option<Vec<u8>>>) -> io::Result<()> {
-        let mut buffer = Vec::new();
-        let mut data = vec![0; PACKET_SIZE];
-        while !self.is_closed.load(Ordering::Relaxed) {
-            let size = (&self.client).read(&mut data)?;
-            if size == 0 {
-                return Ok(());
+    /// Get the next packet while the target is stopped. Return `None` if the client disconnected.
+    fn receive(&self) -> Option<Vec<u8>> {
+        // The other thread can wait for data with the lock, and the client can wait for the output.
+        let mut input = match self.input.try_lock() {
+            Ok(input) => input,
+            Err(_) => {
+                self.flush().ok()?;
+                lock(&self.input)
             }
-            buffer.extend(&data[..size]);
-            let consumed = self.handle_input(&buffer, commands)?;
-            buffer.drain(..consumed);
-            if buffer.len() > PACKET_SIZE + 4 {
-                log::warn!("Closing GDB connection after oversized or incomplete RSP packet");
-                return Ok(());
+        };
+        loop {
+            if let Some(packet) = input.packets.pop_front() {
+                return Some(packet);
+            }
+            self.flush().ok()?;
+            if input.is_at_end {
+                return None;
+            }
+            self.poll();
+            input.is_at_end = !self.read_packets(&mut input).unwrap_or(false);
+        }
+    }
+
+    /// Wait up to `POLL_TIME` for data from the client, without a sleep.
+    #[cfg(unix)]
+    fn poll(&self) {
+        use rustix::net::{RecvFlags, recv};
+        let started = Instant::now();
+        while recv(&self.client, &mut [0u8; 1][..], RecvFlags::PEEK | RecvFlags::DONTWAIT).is_err()
+            && started.elapsed() < POLL_TIME
+        {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn poll(&self) {}
+
+    /// Read data from the client, and add the complete packets to the input. Return `false` at the end of the data.
+    fn read_packets(&self, input: &mut Input) -> io::Result<bool> {
+        let mut data = vec![0; PACKET_SIZE];
+        let size = (&self.client).read(&mut data)?;
+        if size == 0 {
+            return Ok(false);
+        }
+        input.data.extend(&data[..size]);
+        let consumed = self.handle_input(&input.data, &mut input.packets);
+        input.data.drain(..consumed);
+        if input.data.len() > PACKET_SIZE + 4 {
+            log::warn!("Closing GDB connection after oversized or incomplete RSP packet");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Read the packets that come while the target runs, until the client disconnects or the server closes.
+    fn watch_input(&self) {
+        while !self.is_closed.load(Ordering::Relaxed) {
+            let is_idle = |stop: &mut StopState| !stop.is_running && !self.is_closed.load(Ordering::Relaxed);
+            drop(self.has_resumed.wait_while(lock(&self.stop), is_idle));
+            // The data can come after the target stopped. Then it is for the emulator thread.
+            let is_open = self.client.peek(&mut [0]).is_ok_and(|size| size > 0);
+            if !lock(&self.stop).is_running {
+                continue;
+            }
+            let mut input = lock(&self.input);
+            if !lock(&self.stop).is_running {
+                continue;
+            }
+            input.is_at_end |= !is_open || !self.read_packets(&mut input).unwrap_or(false);
+            if input.is_at_end || self.flush().is_err() {
+                // The client disconnected, so stop the run. `command_loop` then detaches.
+                self.request_stop(StopReason { signal: SIGINT, ..StopReason::new("interrupt") });
+                return;
             }
         }
-        Ok(())
     }
 
     /// Handle the complete packets at the start of `buffer`. Return their size.
-    fn handle_input(&self, buffer: &[u8], commands: &Sender<Option<Vec<u8>>>) -> io::Result<usize> {
+    fn handle_input(&self, buffer: &[u8], packets: &mut VecDeque<Vec<u8>>) -> usize {
         let mut position = 0;
         while let Some(byte) = buffer.get(position) {
             match byte {
-                &CTRL_C => self.interrupt(commands),
+                &CTRL_C => self.interrupt(packets),
                 b'-' => {
                     let packet = lock(&self.last_packet).clone();
-                    if let Some(packet) = packet {
-                        self.send(&packet)?;
-                    }
+                    self.send(&packet.unwrap_or_default());
                 }
                 b'$' => {
-                    let Some(packet) = Packet::parse(&buffer[position..]) else { return Ok(position) };
+                    let Some(packet) = Packet::parse(&buffer[position..]) else { return position };
                     let has_acks = !self.has_no_acks.load(Ordering::Relaxed);
                     if has_acks {
-                        self.send(if packet.is_valid { b"+" } else { b"-" })?;
+                        self.send(if packet.is_valid { b"+" } else { b"-" });
                     }
                     if packet.is_valid {
-                        let _ = commands.send(Some(packet.payload));
+                        packets.push_back(packet.payload);
                     }
                     position += packet.size;
                     continue;
@@ -346,7 +433,7 @@ impl Connection {
             }
             position += 1;
         }
-        Ok(position)
+        position
     }
 }
 
@@ -528,7 +615,6 @@ type ServerHooks = HashMap<(Event, Range), HookId>;
 pub struct GdbServer {
     connection: Arc<Connection>,
     target: Rc<Target>,
-    commands: Receiver<Option<Vec<u8>>>,
     /// The socket stays open until `close`.
     listener: RefCell<Option<TcpListener>>,
     registers: Vec<RegisterInfo>,
@@ -536,8 +622,8 @@ pub struct GdbServer {
     module_listener: HookId,
 }
 
-/// The effect of a command: a resume of the target, or `None` if it stays stopped. An error is a failed reply.
-type CommandResult = io::Result<Option<ResumeAction>>;
+/// The effect of a command: a resume of the target, or `None` if it stays stopped.
+type CommandResult = Option<ResumeAction>;
 
 impl GdbServer {
     /// Listen on `host` and `port`, and wait for a client.
@@ -563,8 +649,10 @@ impl GdbServer {
 
         let connection = Arc::new(Connection {
             client,
-            send_lock: Mutex::default(),
+            input: Mutex::default(),
+            output: Mutex::default(),
             stop: Mutex::default(),
+            has_resumed: Condvar::new(),
             is_closed: AtomicBool::default(),
             has_no_acks: AtomicBool::default(),
             last_packet: Mutex::default(),
@@ -581,22 +669,14 @@ impl GdbServer {
         };
         emu.module_change_listeners.push((module_listener, Rc::new(on_module_change)));
 
-        let (sender, commands) = channel();
         let reader = connection.clone();
-        let read = move || {
-            // An error of the socket is the end of the connection.
-            let _ = reader.read_packets(&sender);
-            let _ = sender.send(None);
-            // If the client disconnects while the target runs, stop the run. `command_loop` then detaches.
-            reader.request_stop(StopReason { signal: SIGINT, ..StopReason::new("interrupt") });
-        };
+        let read = move || reader.watch_input();
         let thread = std::thread::Builder::new().name("speakeasy-gdb-reader".to_owned()).spawn(read);
         thread.map_err(|error| describe_socket_error(&error))?;
 
         Ok(Self {
             connection,
             target,
-            commands,
             listener: RefCell::new(Some(listener)),
             registers: make_registers(emu.is_x64()),
             hooks: RefCell::default(),
@@ -652,7 +732,8 @@ impl GdbServer {
     fn notify(&self, kind: char, code: u8) {
         if !self.connection.is_closed.load(Ordering::Relaxed) {
             // The client can close the connection before the end of the emulation.
-            let _ = self.connection.reply(format!("{kind}{code:02x}").as_bytes());
+            self.connection.reply(format!("{kind}{code:02x}").as_bytes());
+            let _ = self.connection.flush();
         }
     }
 
@@ -668,7 +749,11 @@ impl GdbServer {
 
     /// Close the connection, and remove the hooks from the emulator. More than one call is allowed.
     pub fn close(&self, emu: &mut WindowsEmulator) {
-        self.connection.is_closed.store(true, Ordering::Relaxed);
+        {
+            let _stop = lock(&self.connection.stop);
+            self.connection.is_closed.store(true, Ordering::Relaxed);
+            self.connection.has_resumed.notify_all();
+        }
         let _ = self.connection.client.shutdown(Shutdown::Both);
         self.listener.borrow_mut().take();
         emu.module_change_listeners.retain(|(id, _)| *id != self.module_listener);
@@ -684,9 +769,7 @@ impl GdbServer {
         const DETACH: ResumeAction = ResumeAction { step: false, detach: true, kill: false };
         if let Some(reason) = reason {
             lock(&self.connection.stop).reason = reason.clone();
-            if self.reply(&self.render_stop_reply(&reason)).is_err() {
-                return DETACH;
-            }
+            self.reply(&self.render_stop_reply(emu, &reason));
         }
         {
             let mut stop = lock(&self.connection.stop);
@@ -694,13 +777,15 @@ impl GdbServer {
             stop.is_pending = false;
         }
         while !self.connection.is_closed.load(Ordering::Relaxed) {
-            let Ok(Some(payload)) = self.commands.recv() else { return DETACH };
-            let Ok(action) = self.handle_command(emu, &payload) else { return DETACH };
-            if let Some(action) = action {
+            let Some(payload) = self.connection.receive() else { return DETACH };
+            if let Some(action) = self.handle_command(emu, &payload) {
+                if self.connection.flush().is_err() {
+                    return DETACH;
+                }
                 if !action.detach && !action.kill {
                     // The target runs from now, so that a Ctrl-C before `begin_run` gives a pending interrupt and not a
                     // `?` command.
-                    lock(&self.connection.stop).is_running = true;
+                    self.connection.set_running();
                     self.target.resume_pc.set(Some(emu.get_pc()));
                 }
                 return action;
@@ -757,14 +842,14 @@ impl GdbServer {
 
     // Commands
 
-    fn reply(&self, payload: &[u8]) -> io::Result<()> {
-        self.connection.reply(payload)
+    fn reply(&self, payload: &[u8]) {
+        self.connection.reply(payload);
     }
 
     /// Send the data of a command, or an error if the command failed.
     fn reply_result(&self, result: Option<Vec<u8>>) -> CommandResult {
-        self.reply(result.as_deref().unwrap_or(b"E01"))?;
-        Ok(None)
+        self.reply(result.as_deref().unwrap_or(b"E01"));
+        None
     }
 
     fn handle_command(&self, emu: &mut WindowsEmulator, payload: &[u8]) -> CommandResult {
@@ -777,15 +862,16 @@ impl GdbServer {
                 self.connection.has_no_acks.store(true, Ordering::Relaxed);
                 OK
             }
-            b"?" => {
+            b"?" | [CTRL_C] => {
                 let reason = lock(&self.connection.stop).reason.clone();
-                return self.reply_result(Some(self.render_stop_reply(&reason)));
+                return self.reply_result(Some(self.render_stop_reply(emu, &reason)));
             }
             b"g" => return self.reply_result(self.read_registers(emu)),
             [b'G', ..] => return self.reply_result(self.write_registers(emu, rest)),
             [b'p', ..] => return self.reply_result(self.read_register(emu, rest)),
             [b'P', ..] => return self.reply_result(self.write_register(emu, rest)),
             [b'm', ..] => return self.reply_result(self.read_memory(emu, rest)),
+            [b'x', ..] => return self.reply_result(self.read_binary_memory(emu, rest)),
             [b'M', ..] => {
                 let write = split_once(rest, b':').and_then(|(info, data)| Some((info, decode_hex(data)?)));
                 return self.reply_result(write.and_then(|(info, data)| self.write_memory(emu, info, &data)));
@@ -831,26 +917,26 @@ impl GdbServer {
                     let Some(address) = parse_hex(address) else { return self.reply_result(None) };
                     emu.set_pc(address);
                 }
-                return Ok(Some(ResumeAction { step: b"sS".contains(&kind[0]), ..Default::default() }));
+                return Some(ResumeAction { step: b"sS".contains(&kind[0]), ..Default::default() });
             }
             [b'D', ..] => {
-                self.reply(OK)?;
-                return Ok(Some(ResumeAction { detach: true, ..Default::default() }));
+                self.reply(OK);
+                return Some(ResumeAction { detach: true, ..Default::default() });
             }
             b"k" => {
                 // RSP gives no reply to k, but lldb waits for an exit reply, because lldb-server sends one. GDB does not
                 // read the reply.
-                self.reply(b"X09")?;
-                return Ok(Some(ResumeAction { kill: true, ..Default::default() }));
+                self.reply(b"X09");
+                return Some(ResumeAction { kill: true, ..Default::default() });
             }
             _ if payload.starts_with(b"vKill") => {
-                self.reply(OK)?;
-                return Ok(Some(ResumeAction { kill: true, ..Default::default() }));
+                self.reply(OK);
+                return Some(ResumeAction { kill: true, ..Default::default() });
             }
             _ => b"",
         };
-        self.reply(response)?;
-        Ok(None)
+        self.reply(response);
+        None
     }
 
     fn handle_resume(&self, actions: &[u8]) -> CommandResult {
@@ -863,7 +949,7 @@ impl GdbServer {
         if !step && !has_action(b"cC") {
             return self.reply_result(None);
         }
-        Ok(Some(ResumeAction { step, ..Default::default() }))
+        Some(ResumeAction { step, ..Default::default() })
     }
 
     /// Set or remove a breakpoint or a watchpoint. An unknown type gives an empty reply.
@@ -922,6 +1008,13 @@ impl GdbServer {
     fn read_memory(&self, emu: &mut WindowsEmulator, range: &[u8]) -> Option<Vec<u8>> {
         let (address, size) = parse_range(range).filter(|(_, size)| *size <= PACKET_SIZE / 2)?;
         Some(encode_hex(&emu.mem_read(address, size).ok()?))
+    }
+
+    fn read_binary_memory(&self, emu: &mut WindowsEmulator, range: &[u8]) -> Option<Vec<u8>> {
+        // The escapes can double the size.
+        let (address, size) = parse_range(range).filter(|(_, size)| *size <= PACKET_SIZE / 2)?;
+        let data = if size == 0 { Vec::new() } else { emu.mem_read(address, size).ok()? };
+        Some([b"b", escape(&data).as_slice()].concat())
     }
 
     fn write_memory(&self, emu: &mut WindowsEmulator, range: &[u8], data: &[u8]) -> Option<Vec<u8>> {
@@ -989,8 +1082,17 @@ impl GdbServer {
         )
     }
 
-    fn render_stop_reply(&self, reason: &StopReason) -> Vec<u8> {
+    fn render_stop_reply(&self, emu: &WindowsEmulator, reason: &StopReason) -> Vec<u8> {
         let mut reply = format!("T{:02x}thread:1;", reason.signal);
+        // Clients read these registers at each stop, so send them with it.
+        for (index, register) in self.registers.iter().enumerate() {
+            let name = &register.name[1..];
+            if ["bp", "sp", "ip"].contains(&name)
+                && let Some(value) = read_register_value(emu, register)
+            {
+                reply.push_str(&format!("{index:02x}:{};", String::from_utf8_lossy(&value)));
+            }
+        }
         match reason.address {
             _ if ["swbreak", "hwbreak"].contains(&reason.kind) => {
                 reply.push_str(&format!("{}:;", reason.kind))

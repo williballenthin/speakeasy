@@ -58,7 +58,7 @@ serde_path_to_error = "0.1"
 smart-default = "0.7"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 
 [dev-dependencies]
 lzma-rs = "0.3"

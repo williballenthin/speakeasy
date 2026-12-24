@@ -60,6 +60,13 @@ def remove_changed_registers(reply):
     return b"00000000" if reply in CHANGED_VALUES else reply
 
 
+def remove_extensions(reply):
+    """Remove the registers of a stop reply and the feature of the binary read, which only the Rust version has."""
+    if reply.startswith(b"T"):
+        return re.sub(rb"(?<=;)[0-9a-f]{2}:[0-9a-f]*;", b"", reply)
+    return reply.replace(b"binary-upload+;", b"") if reply.startswith(b"PacketSize=") else reply
+
+
 class Client:
     """A GDB client that records its packets and the replies."""
 
@@ -117,7 +124,7 @@ class Client:
         assert int(match[3], 16) == sum(match[2]) & 0xFF
         if self.has_acks:
             self.socket.sendall(b"+")
-        reply = remove_changed_registers(unescape(match[2]))
+        reply = remove_extensions(remove_changed_registers(unescape(match[2])))
         if is_recorded:
             acks = f"{match[1]!r} " if match[1] else ""
             self.record(f"<- {acks}{reply!r}")

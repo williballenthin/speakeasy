@@ -160,9 +160,9 @@ The server implements the all-stop RSP subset that GDB and IDA use:
 | Windows metadata | `qXfer:libraries:read`, `qXfer:exec-file:read`, `qXfer:threads:read`, `qGetTIBAddr` |
 | Thread selection | `qC`, `qfThreadInfo`, `qsThreadInfo`, `H`, `T` for the one active thread |
 | Registers | `g`, `G`, `p`, `P` |
-| Memory | `m`, `M`, `X` |
+| Memory | `m`, `M`, `x`, `X` |
 | Breakpoints | `Z0`/`z0`, `Z1`/`z1` and the read, write and access watchpoints (`Z2` to `Z4`) |
-| Execution | `c`, `s`, `C`, `S` (the server ignores the signal), `vCont`, asynchronous Ctrl-C, `?`, `swbreak`/`hwbreak`/watchpoint/`library` stop replies |
+| Execution | `c`, `s`, `C`, `S` (the server ignores the signal), `vCont`, asynchronous Ctrl-C, `?`, `swbreak`/`hwbreak`/watchpoint/`library` stop replies with the pc, the stack pointer and the frame pointer |
 | Lifecycle | `D`, `k`, `vKill`, a final `T05` stop before exit and `Wxx` exit replies |
 
 A `Z0` or `Z1` breakpoint of kind 0 stops at one instruction, as a breakpoint of kind 1 does. IDA sends kind 0 for a breakpoint that a script adds with size 0, for example `add_bpt(ea, 0, BPT_EXEC)`. A `Z1` breakpoint of a larger kind stops at each instruction in that range of addresses.
