@@ -534,7 +534,7 @@ impl WindowsEmulator {
             tag.contains("virtualalloc") || tag.contains("allocatevirtualmemory")
         });
         if is_dyn_code {
-            self.fire_dyn_code_hooks(return_address)?;
+            self.fire_dyn_code_hooks(return_address, 0)?;
         }
 
         // The bits of a double use the full 64 bits on x86 too

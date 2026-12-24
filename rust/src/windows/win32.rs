@@ -295,13 +295,13 @@ impl WindowsEmulator {
     }
 
     fn run_win32_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
-        let process = self.prepare_main_process(module, entry_point)?;
+        self.prepare_main_process(module, entry_point)?;
         self.start()?;
 
         if !self.config.runs.children || self.child_processes.is_empty() {
             return Ok(());
         }
-        self.run_child_processes(process)
+        self.run_child_processes()
     }
 
     /// Add the runs of a loaded module to the run queue, and set up the process and the thread in which they run.
@@ -362,9 +362,9 @@ impl WindowsEmulator {
     }
 
     /// Run the child processes that the guest created, until none is left or the total time ran out.
-    fn run_child_processes(&mut self, main: Shared<Process>) -> Result<()> {
+    fn run_child_processes(&mut self) -> Result<()> {
         let mut not_run = 0;
-        let mut finished = Some(main);
+        let mut finished = self.get_current_process();
         while !self.child_processes.is_empty() && !self.is_execution_budget_exhausted() {
             let child = self.child_processes.remove(0);
             // The load of a child counts against limits.total_time. Each load maps and protects memory, and this gets slow

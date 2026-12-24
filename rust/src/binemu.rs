@@ -854,7 +854,11 @@ impl WindowsEmulator {
 
     // Dynamic code
 
-    pub(crate) fn fire_dyn_code_hooks(&mut self, address: u64) -> Result<()> {
+    /// Record the dynamic code region at `address`, and call the dynamic code hooks.
+    ///
+    /// `executed` is the number of instructions to add to the tick: 1 before the instruction at `address` runs, because
+    /// the tick of the first snapshot counts it.
+    pub(crate) fn fire_dyn_code_hooks(&mut self, address: u64, executed: u64) -> Result<()> {
         let Some(map) = self.get_address_map(address) else {
             crate::bail!(Value, "no memory map contains 0x{address:x}");
         };
@@ -867,7 +871,8 @@ impl WindowsEmulator {
         let is_new = !run.borrow().dynamic_code.contains_key(&base);
         if is_new {
             // After an API returns into the region, the pc is still at the API, so use the address in the region.
-            let pos = TracePosition { pc: Some(address), ..self.get_trace_position() };
+            let mut pos = TracePosition { pc: Some(address), ..self.get_trace_position() };
+            pos.tick = pos.tick.map(|tick| tick + executed);
             let is_enabled = self.config.memory.dynamic_code_contents.enabled;
             let data = if is_enabled { Some(self.mem_read(base, size as usize)?) } else { None };
             self.profiler.record_dynamic_code(
@@ -992,7 +997,7 @@ impl WindowsEmulator {
             self.dyn_code_watches.entries.retain(|range| !covers(range));
             self.are_stops_stale = true;
         }
-        (0..count).try_for_each(|_| self.fire_dyn_code_hooks(address))
+        (0..count).try_for_each(|_| self.fire_dyn_code_hooks(address, 1))
     }
 
     /// Call the invalid memory hooks. A hook that returns `false` stops the hooks after it.

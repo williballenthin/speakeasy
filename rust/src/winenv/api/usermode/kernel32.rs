@@ -1277,11 +1277,8 @@ async fn enum_resources(
             }
         };
         let args: Vec<u64> = args.iter().map(|arg| arg.unwrap_or(value)).collect();
-        let rv = co.guest_call(func, &args).await;
-        if buf != 0 {
-            co.emu().mem_free(buf)?;
-        }
-        if rv as u32 == 0 {
+        let _memory = (buf != 0).then(|| co.free_on_exit(&[buf]));
+        if co.guest_call(func, &args).await as u32 == 0 {
             co.emu().set_last_error(windefs::ERROR_RESOURCE_ENUM_USER_STOP)?;
             return Ok(0);
         }
@@ -1506,13 +1503,13 @@ fn divide_as_double(numerator: u128, denominator: u64) -> u64 {
 async fn enum_locales(co: &mut Coroutine, cw: usize, proc: u64, names: &[&str], args: &[u64]) -> Result<u32> {
     let size = names.iter().map(|name| name.len()).max().unwrap_or(0) + 1;
     let buf = co.emu().mem_alloc((size * cw) as u64, "api.enum_locales")?;
+    let _memory = co.free_on_exit(&[buf]);
     for name in names {
         co.emu().write_mem_string(name, buf, cw)?;
         if co.guest_call(proc, &[&[buf], args].concat()).await as u32 == 0 {
             break;
         }
     }
-    co.emu().mem_free(buf)?;
     Ok(1)
 }
 
