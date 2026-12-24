@@ -518,7 +518,9 @@ impl Profiler {
         let Some(artifact_ref) = artifact_ref else {
             return Ok(self.put_binary_data(data, limit));
         };
-        if data.is_empty() {
+        let size = self.artifact_store.get_size(artifact_ref);
+        let is_full = limit.is_some_and(|limit| size == Some(limit as u64));
+        if data.is_empty() || is_full {
             return Ok(Some(artifact_ref.to_string()));
         }
         let mut merged = self.artifact_store.get_bytes(artifact_ref)?;

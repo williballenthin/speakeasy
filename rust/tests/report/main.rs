@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use speakeasy::{
     artifacts,
+    binemu::{get_ansi_strings, get_unicode_strings},
     config::{CodeConfig, DynamicCodeContentsConfig, MemoryConfig, SpeakeasyConfig},
     profiler::{
         AccessDetails, AccessKind, ApiLoopTracker, ExceptionDetails, InputMetadata, ProcessEventDetails,
@@ -27,7 +28,7 @@ use speakeasy::{
         objman::{Process, ProcessOptions, Thread},
         winemu::{EmulatorOptions, WindowsEmulator},
     },
-    winenv::arch::ARCH_X86,
+    winenv::{arch::ARCH_X86, codepage::encode_utf16},
 };
 
 fn directory() -> PathBuf {
@@ -484,6 +485,46 @@ fn payloads_keep_their_content() {
         let key = store.put_bytes(&data);
         assert_eq!(key, artifacts::get_sha256(&data));
         assert_eq!(store.get_bytes(&key).unwrap(), data);
+    }
+}
+
+#[test]
+fn sparse_payloads_are_the_same_as_whole_payloads() {
+    const MIB: usize = 1 << 20;
+    let noise = Random::new(1).randbytes(100_000).unwrap();
+    // The payload ends in data, starts with zeros, and has runs of zeros around the sizes that the encoder replaces.
+    let offsets = [70_000, 200_000, 300_000 + MIB, 400_000 + MIB + 0x8000, 500_000 + 5 * MIB];
+    let size = offsets[4] + noise.len();
+    let mut data = vec![0; size + 3 * MIB];
+    for offset in offsets {
+        data[offset..offset + noise.len()].copy_from_slice(&noise);
+    }
+    for size in [size, size + 1, size + MIB + 0x7FFF, size + MIB + 0x8000, data.len()] {
+        let mut store = artifacts::ArtifactStore::new();
+        let key = store.put_sparse(size as u64, || offsets.iter().map(|&offset| (offset as u64, &noise[..])));
+        assert_eq!(key, artifacts::get_sha256(&data[..size]));
+        assert!(store.get_bytes(&key).unwrap() == data[..size]);
+        assert_eq!(store.put_bytes(&data[..size]), key);
+    }
+}
+
+#[test]
+fn strings_are_the_matches_of_the_patterns() {
+    let find = |pattern: &str, data: &[u8]| -> Vec<(usize, Vec<u8>)> {
+        let pattern = regex::bytes::Regex::new(pattern).unwrap();
+        pattern.find_iter(data).map(|found| (found.start(), found.as_bytes().to_vec())).collect()
+    };
+    let mut random = Random::new(1);
+    for size in (0..40).chain([20_000]) {
+        for alphabet in [&b"A\0"[..], b"\x1F\x20\x7F\x80\0\0", b"AAAAAAAAA\0", b"A\0\0\x01"] {
+            let bytes = random.randbytes(size).unwrap();
+            let data: Vec<u8> = bytes.iter().map(|byte| alphabet[*byte as usize % alphabet.len()]).collect();
+            let ansi = get_ansi_strings(&data).into_iter().map(|(offset, text)| (offset, text.into_bytes()));
+            assert_eq!(ansi.collect::<Vec<_>>(), find(r"(?-u)[\x20-\x7f]{4,}", &data));
+            let unicode = get_unicode_strings(&data).into_iter();
+            let unicode = unicode.map(|(offset, text)| (offset, encode_utf16(&text)));
+            assert_eq!(unicode.collect::<Vec<_>>(), find(r"(?-u)(?:[\x20-\x7f]\x00){4,}", &data));
+        }
     }
 }
 

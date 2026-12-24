@@ -1,8 +1,6 @@
 //! The part of the emulator that is only for user mode processes.
 use std::{sync::Arc, time::Instant};
 
-use sha2::{Digest, Sha256};
-
 use crate::{
     artifacts::get_sha256,
     bail,
@@ -895,27 +893,13 @@ impl WindowsEmulator {
         module.is_some_and(|module| module.borrow().image.source != ImageSource::Synthetic)
     }
 
-    /// Hash the size and the written pages of mapped memory. A region that is mostly untouched is much cheaper to
-    /// hash this way than as a whole.
-    fn hash_memory_content(&self, address: u64, size: u64) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(size.to_le_bytes());
-        for (start, data) in self.emu_eng.written_pages(address, size).into_iter().flatten() {
-            hasher.update((start - address).to_le_bytes());
-            hasher.update(data);
-        }
-        hasher.finalize().into()
-    }
-
     /// Get the key of the contents of mapped memory in the data of the report.
     fn store_memory_content(&mut self, address: u64, size: u64) -> String {
-        let content = self.hash_memory_content(address, size);
-        if let Some(data_ref) = self.profiler.artifact_store.memory_refs.get(&content) {
-            return data_ref.clone();
-        }
-        let data_ref = self.profiler.artifact_store.put_chunks(|| self.emu_eng.mem_chunks(address, size));
-        self.profiler.artifact_store.memory_refs.insert(content, data_ref.clone());
-        data_ref
+        let get_pages = || {
+            let pages = self.emu_eng.written_pages(address, size).into_iter().flatten();
+            pages.map(|(page, data)| (page - address, data))
+        };
+        self.profiler.artifact_store.put_sparse(size, get_pages)
     }
 
     /// Get the regions of the report in a memory map, with their contents if `has_contents` is set.

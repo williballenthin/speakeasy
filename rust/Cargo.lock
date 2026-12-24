@@ -1502,6 +1502,7 @@ dependencies = [
  "serde_path_to_error",
  "sha1",
  "sha2",
+ "simd-adler32",
  "sleigh-compile",
  "sleigh-parse",
  "sleigh-runtime",
@@ -1509,6 +1510,7 @@ dependencies = [
  "speakeasy-macros",
  "target-lexicon",
  "thiserror",
+ "twox-hash",
  "zip",
  "zydis",
 ]

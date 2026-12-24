@@ -43,6 +43,8 @@ aes = "0.8"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 num-bigint = "0.4"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+simd-adler32 = "0.3"
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 rustc-hash = "2"
 base64 = "0.22"
 target-lexicon = "0.13"

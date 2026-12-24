@@ -1,10 +1,10 @@
 //! The operations on registers, the stack, strings and hooks that do not depend on Windows.
-use std::{cell::RefCell, rc::Rc, sync::LazyLock};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use indexmap::{IndexMap, IndexSet};
-use regex::bytes::Regex;
 
 use crate::{
+    artifacts::is_zero,
     common::{ApiHook, Hook, HookId, HookKind, InstructionCallback, MemAccessKind, OriginalApi, PERM_MEM_RW},
     errors::Result,
     memmgr::{MapOptions, MemMap, PAGE_SIZE},
@@ -80,19 +80,74 @@ pub struct DynCodeWatches {
     entries: Vec<(u64, u64)>,
 }
 
+const MIN_STRING_LENGTH: usize = 4;
+
+fn is_printable(byte: u8) -> bool {
+    (0x20..=0x7F).contains(&byte)
+}
+
+/// Find the ranges of the ANSI strings of at least 4 characters in a buffer.
+pub(crate) fn find_ansi_strings(data: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        // A string that starts in the next 4 bytes contains the byte at `middle`.
+        while let Some(&byte) = data.get(start + MIN_STRING_LENGTH - 1) {
+            let middle = start + MIN_STRING_LENGTH - 1;
+            if !is_printable(byte) {
+                start = middle + 1;
+                continue;
+            }
+            let before = data[start..middle].iter().rev().take_while(|byte| is_printable(**byte)).count();
+            let after = data[middle..].iter().take_while(|byte| is_printable(**byte)).count();
+            let found = middle - before..middle + after;
+            start = found.end;
+            if found.len() >= MIN_STRING_LENGTH {
+                return Some(found);
+            }
+        }
+        None
+    })
+}
+
+/// Find the ranges of the UTF-16LE strings of at least 4 characters in a buffer.
+pub(crate) fn find_unicode_strings(data: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    const MIN_SIZE: usize = 2 * MIN_STRING_LENGTH;
+    let is_character = |bytes: &[u8]| is_printable(bytes[0]) && bytes[1] == 0;
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start + MIN_SIZE <= data.len() {
+            // A string that starts in the next 8 bytes contains the byte at `middle`.
+            let middle = start + MIN_SIZE - 1;
+            let character = if data[middle] == 0 { middle - 1 } else { middle };
+            if !data.get(character..character + 2).is_some_and(is_character) {
+                start = middle + 1;
+                continue;
+            }
+            let before =
+                data[start..character].rchunks_exact(2).take_while(|bytes| is_character(bytes)).count();
+            let after = data[character..].chunks_exact(2).take_while(|bytes| is_character(bytes)).count();
+            let found = character - 2 * before..character + 2 * after;
+            start = found.end;
+            if found.len() >= MIN_SIZE {
+                return Some(found);
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn decode_unicode_string(data: &[u8]) -> String {
+    data.iter().step_by(2).map(|byte| *byte as char).collect()
+}
+
 /// Get the offset and the text of each ANSI string of at least 4 characters in a buffer.
 pub fn get_ansi_strings(data: &[u8]) -> Vec<(usize, String)> {
-    static PATTERN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?-u)[\x20-\x7f]{4,}").expect("a valid pattern"));
-    PATTERN.find_iter(data).map(|found| (found.start(), decode_ansi(found.as_bytes()))).collect()
+    find_ansi_strings(data).map(|range| (range.start, decode_ansi(&data[range]))).collect()
 }
 
 /// Get the offset and the text of each UTF-16LE string of at least 4 characters in a buffer.
 pub fn get_unicode_strings(data: &[u8]) -> Vec<(usize, String)> {
-    static PATTERN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?-u)(?:[\x20-\x7f]\x00){4,}").expect("a valid pattern"));
-    let decode = |bytes: &[u8]| bytes.iter().step_by(2).map(|byte| *byte as char).collect();
-    PATTERN.find_iter(data).map(|found| (found.start(), decode(found.as_bytes()))).collect()
+    find_unicode_strings(data).map(|range| (range.start, decode_unicode_string(&data[range]))).collect()
 }
 
 /// The offsets and texts of the ANSI strings, and of the UTF-16 strings.
@@ -603,7 +658,7 @@ impl WindowsEmulator {
     fn get_written_spans(&self, address: u64, size: u64) -> Vec<(usize, Vec<u8>)> {
         let mut spans: Vec<(usize, Vec<u8>)> = Vec::new();
         for (start, page) in self.emu_eng.written_pages(address, size).into_iter().flatten() {
-            if page.iter().all(|byte| *byte == 0) {
+            if is_zero(page) {
                 continue;
             }
             let offset = (start - address) as usize;

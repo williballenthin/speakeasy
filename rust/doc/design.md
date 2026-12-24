@@ -33,6 +33,22 @@ The counts of instructions, blocks and memory accesses need no hook. The engine 
 
 The report has all memory regions at the end of each run. A program that starts many processes has thousands of regions, and most of them do not change between two runs. The emulator keeps the regions of a map with the map (`ReportedRegions`), and the runs share them until the map or its contents change. The report also shares the events with the run.
 
+## The payloads of the report
+
+`artifacts.rs` stores each payload once, compressed, by the SHA-256 of its bytes. At the end of each run, the emulator stores the contents of all guest memory. Most of it is the same as at the end of the previous run, so the store first looks for the data with a fast hash of 128 bits, XXH3 with a random seed. Only new data gets a SHA-256 and a compressed copy.
+
+A region can have gigabytes that the guest never wrote. The engine gives only the pages that have memory of the host, and the store knows that the rest is zero. It writes a copy of compressed blocks for each mebibyte of zeros. The SHA-256 has no such shortcut, so a new content of a region costs about 0.6 seconds for each gigabyte of the size of the region.
+
+By default, a child process runs the emulation, and the parent stops it at the time limit. The child sends a line of JSON with its errors and the size of the report, and then the text of the report. The parent also asks glibc to use huge pages in the child, because large guests then cost fewer page faults and TLB misses.
+
+## The data in the binary
+
+The build script converts the data that each start needs to forms that need little work at run time, and the binary contains them without compression. An emulation reads the export names of about 50 modules and some signatures.
+
+- `engines/sleigh_data.rs`: the compiled SLEIGH specifications.
+- `winenv/api/signature_tables.rs`: the API signatures as integer tables. A lookup reads the rows in place.
+- `windows/export_format.rs`: the export manifests and the ordinal names as lines of text. The names of the exports refer to this text. The build fails if a manifest is not valid.
+
 ## PE files
 
 `pe.rs` reads each PE file. The crate `object` supplies the layout of the structures. `Pe::parse` checks the headers and maps the file to its image as the Windows loader does. The tables come from the mapped image and are found by RVA, because this is the memory that Windows and the guest see. A read past the data of a section gives zeros.

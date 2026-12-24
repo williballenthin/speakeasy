@@ -1,11 +1,15 @@
 //! The Windows structures of the machine, the images in memory and the exports.
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
 
 use indexmap::IndexMap;
 
 use crate::{
     artifacts::get_sha256,
     bail,
+    binemu::{decode_unicode_string, find_ansi_strings, find_unicode_strings},
     common::{PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
@@ -36,6 +40,7 @@ use crate::{
     winenv::{
         api::{api::setup_callback, sigdb, winapi},
         arch::{self, ARCH_AMD64, ARCH_X86},
+        codepage::decode_ansi,
         defs::windows::windows as windefs,
     },
 };
@@ -473,15 +478,11 @@ impl WindowsEmulator {
             if data == *loaded {
                 continue;
             }
-            let is_changed = |offset: usize, size: usize| {
-                let end = (offset + size).min(data.len());
-                data[offset..end] != loaded[offset..end]
-            };
-            let ansi = crate::binemu::get_ansi_strings(&data).into_iter();
-            ansi_strings.extend(ansi.filter(|(offset, string)| is_changed(*offset, string.chars().count())));
-            let unicode = crate::binemu::get_unicode_strings(&data).into_iter();
-            unicode_strings
-                .extend(unicode.filter(|(offset, string)| is_changed(*offset, 2 * string.chars().count())));
+            let is_changed = |range: &Range<usize>| data[range.clone()] != loaded[range.clone()];
+            let ansi = find_ansi_strings(&data).filter(is_changed);
+            ansi_strings.extend(ansi.map(|range| (range.start, decode_ansi(&data[range]))));
+            let unicode = find_unicode_strings(&data).filter(is_changed);
+            unicode_strings.extend(unicode.map(|range| (range.start, decode_unicode_string(&data[range]))));
         }
         let remove_duplicates = |strings: Vec<(usize, String)>| {
             let unique: indexmap::IndexSet<_> = strings.into_iter().collect();
