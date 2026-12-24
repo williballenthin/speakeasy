@@ -608,6 +608,7 @@ impl WindowsEmulator {
         let budget = if debugger.is_some() { self.config.limits.instructions } else { count };
         let mut limits = RunLimits::from_run(&run.borrow(), timeout, budget, self.execution_budget.as_ref());
         let result = self.execute_until_stop(address, &run, &mut limits, debugger, is_stepping);
+        self.emu_eng.finish();
         self.finish_current_run_execution(&run, &limits, debugger);
         result
     }
@@ -629,9 +630,7 @@ impl WindowsEmulator {
                 if let Some(reached) = limits.get_reached_limit() {
                     return self.stop_at_limit(reached, run, limits, debugger);
                 }
-                let result = self.start_engine(address, run, limits, debugger, is_stepping);
-                self.emu_eng.finish();
-                result?;
+                self.start_engine(address, run, limits, debugger, is_stepping)?;
                 if self.native_exit.is_none() && self.pending_fault_stop.is_some() {
                     return Ok(());
                 }
@@ -702,6 +701,7 @@ impl WindowsEmulator {
                 || self.pending_fault_stop.is_some()
                 || has_immediate_stop()
             {
+                self.count_executed_instructions(run, limits);
                 return Ok(());
             }
             self.update_engine_stops();
