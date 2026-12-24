@@ -2599,12 +2599,8 @@ impl Msvcrt {
         let Some(total) = num.checked_mul(size).filter(|total| *total <= Self::get_max_int(emu)) else {
             return Ok(0);
         };
-        let old = if memblock == 0 { 0 } else { Self::get_block_size(emu, memblock) };
-        let copy = Self::realloc(emu, &[memblock, total], ctx)?;
-        if copy != 0 && total > old {
-            api::fill_memory(emu, copy + old, 0, total - old)?;
-        }
-        Ok(copy)
+        // The new part of the block has only zeros.
+        Self::realloc(emu, &[memblock, total], ctx)
     }
 
     fn find_env(emu: &WindowsEmulator, name: &str) -> Option<String> {
@@ -2761,11 +2757,8 @@ impl Msvcrt {
         let Some(total) = number.checked_mul(size).filter(|total| *total <= Self::get_max_int(emu)) else {
             return Ok(0);
         };
-        let chunk = emu.heap_alloc(total, "HeapAlloc")?;
-        if chunk != 0 {
-            api::fill_memory(emu, chunk, 0, total)?;
-        }
-        Ok(chunk)
+        // A new block has only zeros.
+        emu.heap_alloc(total, "HeapAlloc")
     }
 
     #[apihook("free", argc = 1, conv = arch::CALL_CONV_CDECL)]

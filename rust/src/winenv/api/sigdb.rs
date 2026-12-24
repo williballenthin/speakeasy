@@ -608,20 +608,6 @@ impl Win32MetadataSource {
         self.get_tables().map_or(0, |tables| tables.get_rows::<2>(Table::Functions).len())
     }
 
-    fn get_source_string(&self, column: usize) -> Option<&'static str> {
-        let tables = self.get_tables()?;
-        tables.get_optional_string(tables.get_rows::<2>(Table::Source)[0][column])
-    }
-
-    /// Get the version of the metadata.
-    pub fn get_version(&self) -> Option<&'static str> {
-        self.get_source_string(0)
-    }
-
-    pub fn get_commit(&self) -> Option<&'static str> {
-        self.get_source_string(1)
-    }
-
     pub fn canonical_dll(&self, dll: &str) -> String {
         let dll = normalize_dll(dll);
         let alias = self.get_tables().and_then(|tables| {
@@ -799,10 +785,6 @@ impl SignatureDatabase {
     /// Get a number that identifies the database and its sources.
     pub fn get_id(&self) -> u64 {
         self.id
-    }
-
-    pub fn get_sources(&self) -> &[Box<dyn SignatureSource>] {
-        &self.sources
     }
 
     pub fn add_source(&mut self, source: Box<dyn SignatureSource>, is_first: bool) {

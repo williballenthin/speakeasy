@@ -45,8 +45,16 @@ impl Conversion<'_> {
 
     /// `%u`, `%o`, `%x` and `%X`.
     pub fn format_unsigned(&self, value: u64, conversion: char) -> String {
+        if conversion == 'o' && self.has('#') {
+            // The prefix is a digit, so it counts for the precision.
+            let precision = self.precision.unwrap_or(0);
+            let digits = if value == 0 { String::new() } else { format!("{value:o}") };
+            let digits = format!("{digits:0>precision$}");
+            let prefix = if digits.starts_with('0') { "" } else { "0" };
+            return self.pad_number(prefix, &digits, self.precision.is_none());
+        }
         let (digits, prefix) = match conversion {
-            'o' => (format!("{value:o}"), "0"),
+            'o' => (format!("{value:o}"), ""),
             'X' => (format!("{value:X}"), "0X"),
             'x' => (format!("{value:x}"), "0x"),
             _ => (value.to_string(), ""),

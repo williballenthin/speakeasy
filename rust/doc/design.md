@@ -58,6 +58,8 @@ An instruction counts once when it runs. A write to code takes effect from the n
 
 The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.
 
+Mapped memory costs memory of the host only when the guest or a handler writes it, so an allocation of terabytes succeeds, for which the Python version ends the run with `UC_ERR_NOMEM`. The report has no contents of a region of more than 4 GB.
+
 In kernel mode, the report gives the base of `KUSER_SHARED_DATA` as `0xfffff78000000000`. The Python version gives `0xff78000000000`, because it removes the upper bits.
 
 A run that Ctrl-C or the time limit of the parent process stops has a `per_run_time_limit` error, a return value and its final memory. The Python version omits them if a code or memory hook sees the stop first.

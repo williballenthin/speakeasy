@@ -34,6 +34,8 @@ use crate::{
 
 /// The base of the placeholder arguments of a run.
 const ARGS_BASE: u64 = 0x4142_0000;
+/// The report has no contents of a larger region, because a reservation can have terabytes.
+const MAX_CONTENT_SIZE: u64 = 0x1_0000_0000;
 
 /// The state of the emulator that only user mode uses.
 #[derive(Default)]
@@ -923,7 +925,8 @@ impl WindowsEmulator {
             for part in self.get_region_parts(&shared) {
                 let start = (part.base - base).min(size);
                 let end = start.saturating_add(part.size).min(size);
-                let content = is_guest.then(|| self.hash_memory_content(base + start, end - start));
+                let has_content = is_guest && end - start <= MAX_CONTENT_SIZE;
+                let content = has_content.then(|| self.hash_memory_content(base + start, end - start));
                 let data_ref =
                     content.map(|content| match self.profiler.artifact_store.memory_refs.get(&content) {
                         Some(data_ref) => data_ref.clone(),

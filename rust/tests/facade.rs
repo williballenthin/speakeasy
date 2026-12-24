@@ -433,6 +433,21 @@ fn a_hook_stops_the_emulation_and_a_resume_continues_it() {
 }
 
 #[test]
+fn a_huge_allocation_costs_only_its_written_pages() {
+    const SIZE: u64 = 1 << 42;
+    let mut se = make_speakeasy(&[]);
+    let code = se.load_shellcode(None, "amd64", Some(vec![0xC3]), None).unwrap();
+    let base = se.mem_alloc(SIZE, None, Some("api.test")).unwrap();
+    se.mem_write(base + SIZE - 0x10, b"written text").unwrap();
+    assert_eq!(se.mem_read(base + SIZE - 0x1010, 0x100C).unwrap()[0x1000..], *b"written text");
+    se.run_shellcode(code, DEFAULT_STACK_COMMIT, 0).unwrap();
+    let report = se.get_report().unwrap();
+    let layout = &report.runs[0].memory.as_ref().unwrap().layout;
+    let region = layout.iter().find(|region| region.base == base).unwrap();
+    assert_eq!((region.size, &region.data_ref), (SIZE, &None));
+}
+
+#[test]
 fn a_call_runs_a_function_with_its_arguments_as_a_new_run() {
     let mut se = make_speakeasy(&[]);
     // mov eax, [esp + 4]; add eax, [esp + 8]; ret 8

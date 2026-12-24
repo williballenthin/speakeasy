@@ -89,6 +89,9 @@ pub(crate) fn crack_url(
         "file" => inetdefs::INTERNET_SCHEME_FILE,
         "news" => inetdefs::INTERNET_SCHEME_NEWS,
         "mailto" => inetdefs::INTERNET_SCHEME_MAILTO,
+        "javascript" => inetdefs::INTERNET_SCHEME_JAVASCRIPT,
+        "vbscript" => inetdefs::INTERNET_SCHEME_VBSCRIPT,
+        "res" => inetdefs::INTERNET_SCHEME_RES,
         _ => inetdefs::INTERNET_SCHEME_UNKNOWN,
     };
     if !parts.port.is_empty() && parts.get_port().is_none() {

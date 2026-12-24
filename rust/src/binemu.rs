@@ -595,10 +595,6 @@ impl WindowsEmulator {
         self.mem_write(address, &value.to_le_bytes())
     }
 
-    pub fn write_u64(&mut self, address: u64, value: u64) -> Result<()> {
-        self.mem_write(address, &value.to_le_bytes())
-    }
-
     pub fn get_ptr_size(&self) -> usize {
         self.ptr_size
     }

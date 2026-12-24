@@ -1191,7 +1191,20 @@ impl Vm {
     ///
     /// The first and the last item hold only the part of the page in the range.
     pub fn written_pages(&self, begin: u64, end: u64) -> impl Iterator<Item = (u64, &[u8])> {
-        (begin >> 12..=end >> 12).filter_map(move |page| {
+        // Only a page with memory of the host and a view of a shared page can have data. The mapping gives its ranges from
+        // the last to the first.
+        let ranges = self.cpu.mem.get_mapping().overlapping_iter((begin & !0xfff, end | 0xfff));
+        let ranges: Vec<_> = ranges
+            .map(|(start, size, mapping)| {
+                (start, start + (size - 1), matches!(mapping, Some(MemoryMapping::Physical(_))))
+            })
+            .collect();
+        let pages = ranges.into_iter().rev().flat_map(|(start, last, is_physical)| {
+            let physical = is_physical.then_some(start >> 12..=last >> 12).into_iter().flatten();
+            let shared = (!is_physical).then(|| self.shared_pages.range(start..=last));
+            physical.chain(shared.into_iter().flatten().map(|(page, _)| page >> 12))
+        });
+        pages.filter_map(move |page| {
             let index = self.find_physical(self.active_address(page << 12))?;
             let from = if page == begin >> 12 { begin & 0xfff } else { 0 };
             let to = if page == end >> 12 { end & 0xfff } else { 0xfff };

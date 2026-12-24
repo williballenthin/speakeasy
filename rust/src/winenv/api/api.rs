@@ -48,6 +48,8 @@ static FORMAT_SPEC: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// `format!` panics for a precision of more than 0xFFFF digits.
 const MAX_FORMAT_FIELD: usize = 0x8000;
+/// Memory that the emulator writes also needs memory of the host.
+const MAX_FILL_SIZE: u64 = 0x1_0000_0000;
 const VIRTUAL_ALLOC_TAGS: [&str; 2] = ["api.VirtualAlloc", "api.ZwAllocateVirtualMemory"];
 
 /// The return value of an API. `None` leaves the return register as it is.
@@ -652,11 +654,15 @@ pub fn decode_string(data: &[u8], width: usize) -> Result<String> {
 ///
 /// # Errors
 /// `Memory`: if the range is not mapped. The function checks a large range before it allocates the data.
+/// `OutOfMemory`: if the range has more than `MAX_FILL_SIZE` bytes.
 pub fn fill_memory(emu: &mut WindowsEmulator, address: u64, value: u8, size: u64) -> Result<()> {
     let is_mapped =
         emu.get_mem_region(address).is_some() && get_first_unmapped(emu, address, size) == address;
     if size > PAGE_SIZE && !is_mapped {
         return Err(EmuError::Memory { access: InvalidAccess::Write, address, size });
+    }
+    if size > MAX_FILL_SIZE {
+        bail!(OutOfMemory, "cannot fill 0x{size:x} bytes");
     }
     emu.mem_write(address, &vec![value; size as usize])
 }

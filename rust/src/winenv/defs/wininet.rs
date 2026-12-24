@@ -26,6 +26,9 @@ pub const INTERNET_SCHEME_HTTPS: u32 = 4;
 pub const INTERNET_SCHEME_FILE: u32 = 5;
 pub const INTERNET_SCHEME_NEWS: u32 = 6;
 pub const INTERNET_SCHEME_MAILTO: u32 = 7;
+pub const INTERNET_SCHEME_JAVASCRIPT: u32 = 9;
+pub const INTERNET_SCHEME_VBSCRIPT: u32 = 10;
+pub const INTERNET_SCHEME_RES: u32 = 11;
 /// winhttp.h gives its own values to the names INTERNET_SCHEME_HTTP and INTERNET_SCHEME_HTTPS.
 pub const WINHTTP_SCHEME_HTTP: u32 = 1;
 pub const WINHTTP_SCHEME_HTTPS: u32 = 2;

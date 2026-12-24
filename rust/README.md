@@ -14,7 +14,7 @@ $ python3 scripts/gen_win32_signatures.py
 $ python3 scripts/gen_phnt_signatures.py
 ```
 
-Without the databases, the build prints a warning, and an API that has no handler ends the run with an `unsupported_api` error. Then build the program:
+Without the databases, the build prints a warning, and the program knows the arguments only of an API that has a handler. A call of any other API returns 1 with guessed arguments, or ends the run with an `unsupported_api` error if the option `--no-apis-stubs` is set. Then build the program:
 
 ```console
 $ cd rust
