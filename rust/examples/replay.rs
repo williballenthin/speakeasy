@@ -62,9 +62,9 @@ impl Case {
         self.result.registers[if self.bits == 64 { "RIP" } else { "EIP" }]
     }
 
-    /// Whether the case is a program that did not get to its end.
-    fn is_interrupted(&self) -> bool {
-        self.count > 1 && self.pc() != CODE + self.code.len() as u64 / 2
+    /// Whether the case is a program that writes to its own code.
+    fn changes_code(&self) -> bool {
+        self.count > 1 && self.result.accesses.iter().any(|(address, is_write)| *is_write != 0 && address & !0xFFF == CODE)
     }
 }
 
@@ -102,7 +102,8 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const MMX: &str =
         "Unicorn resets the top of the stack before an MMX instruction fails, and Intel changes nothing";
 
-    const FLAGS: &str = "Unicorn does not always have all flags of the last instruction when it stops";
+    const OWN_CODE: &str = "Unicorn starts an instruction a second time if it changes the code of its own block";
+    const FLAGS: &str = "Unicorn does not always report the carry, adjust and overflow flags correctly after it stops";
     const FLOAT_STATE: &str = "Unicorn does not stop the instructions that store an 80-bit value or the x87 state at a failed \
                                access, and changes the registers";
 
@@ -144,7 +145,8 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         _ if matches!(part, "FPSW" | "FPTAG") && last_event("memory") && code.map != OpcodeMap::OneByte => {
             Some(MMX)
         }
-        _ if part == "EFLAGS" && case.is_interrupted() && difference & !0x811 == 0 => Some(FLAGS),
+        _ if case.changes_code() => Some(OWN_CODE),
+        _ if part == "EFLAGS" && case.count > 1 && difference & !0x811 == 0 => Some(FLAGS),
         _ if last_event("memory") && is_float_store(code) => Some(FLOAT_STATE),
         _ => None,
     }
