@@ -1,6 +1,6 @@
 //! The command line.
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -26,6 +26,8 @@ use crate::{
 
 /// Set for the process that runs the emulation, see `emulate_in_child`.
 const CHILD_VARIABLE: &str = "SPEAKEASY_EMULATION_PROCESS";
+/// The settings of the allocator of glibc.
+const ALLOCATOR_VARIABLE: &str = "GLIBC_TUNABLES";
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(5);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// The exit code of a shell for a program that Ctrl-C stopped.
@@ -112,15 +114,40 @@ struct Job {
 }
 
 /// The result of an emulation. The report can exist also if the emulation failed.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 struct Outcome {
     report: Option<String>,
+    errors: Vec<String>,
+}
+
+/// The first line of the output of the child process, as JSON. The text of the report follows it.
+#[derive(Serialize, Deserialize)]
+struct OutcomeHeader {
+    report_size: Option<usize>,
     errors: Vec<String>,
 }
 
 impl Outcome {
     fn from_error(error: String) -> Self {
         Self { report: None, errors: vec![error] }
+    }
+
+    fn send(self, output: &mut impl Write) -> io::Result<()> {
+        let header =
+            OutcomeHeader { report_size: self.report.as_ref().map(String::len), errors: self.errors };
+        writeln!(output, "{}", serde_json::to_string(&header)?)?;
+        output.write_all(self.report.unwrap_or_default().as_bytes())?;
+        output.flush()
+    }
+
+    /// Read the output of `send`. Return `None` if it is not complete.
+    fn receive(mut input: impl BufRead) -> Option<Self> {
+        let mut line = String::new();
+        input.read_line(&mut line).ok()?;
+        let OutcomeHeader { report_size, errors } = serde_json::from_str(&line).ok()?;
+        let mut text = String::with_capacity(report_size.unwrap_or(0));
+        input.read_to_string(&mut text).ok()?;
+        (text.len() == report_size.unwrap_or(0)).then(|| Self { report: report_size.map(|_| text), errors })
     }
 }
 
@@ -193,6 +220,8 @@ fn emulate_binary(job: Job, exit_event: Option<ExitEvent>) -> Outcome {
     {
         outcome.errors.push(format!("failed to write the dropped files archive: {error}"));
     }
+    // The program ends after the emulation. The end of the process frees gigabytes of guest memory much faster than `drop`.
+    std::mem::forget(speakeasy);
     outcome
 }
 
@@ -268,7 +297,7 @@ fn emulate_in_child() -> i32 {
         event.set();
     });
     let outcome = emulate_binary(job, Some(exit_event));
-    i32::from(serde_json::to_writer(io::stdout().lock(), &outcome).is_err())
+    i32::from(outcome.send(&mut io::stdout().lock()).is_err())
 }
 
 enum ChildEvent {
@@ -287,16 +316,17 @@ impl EmulationProcess {
     fn start(job: &Job) -> io::Result<Self> {
         let (sender, events) = channel();
         Self::forward_interrupts(sender.clone());
-        let mut child = Command::new(std::env::current_exe()?)
-            .env(CHILD_VARIABLE, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command.env(CHILD_VARIABLE, "1").stdin(Stdio::piped()).stdout(Stdio::piped());
+        // With huge pages, the memory of large guests costs fewer page faults and TLB misses. glibc reads its settings only
+        // at the start of a process.
+        if cfg!(target_env = "gnu") && std::env::var_os(ALLOCATOR_VARIABLE).is_none() {
+            command.env(ALLOCATOR_VARIABLE, "glibc.malloc.hugetlb=1");
+        }
+        let mut child = command.spawn()?;
+        let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
         std::thread::spawn(move || {
-            let mut data = Vec::new();
-            let result = output.read_to_end(&mut data).ok().and_then(|_| serde_json::from_slice(&data).ok());
-            let _ = sender.send(ChildEvent::Result(result));
+            let _ = sender.send(ChildEvent::Result(Outcome::receive(BufReader::new(output))));
         });
         let mut text = serde_json::to_string(job)?;
         text.push('\n');
