@@ -16,14 +16,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 
 use crate::{
     common::{HookId, PERM_MEM_WRITE},
+    engines::{
+        icicle_eng::EngineExit,
+        vm::{CodeEntry, CodeRange},
+    },
     errors::{EmuError, Result},
     windows::winemu::{ExitEvent, ResumeAction, StopReason, WindowsEmulator},
     winenv::arch,
 };
+
+mod conditions;
 
 const PACKET_SIZE: usize = 0x10000;
 /// The signal number of an interrupt with Ctrl-C.
@@ -39,9 +45,14 @@ const WRITE_WATCHPOINT: u32 = 2;
 const READ_WATCHPOINT: u32 = 3;
 const ACCESS_WATCHPOINT: u32 = 4;
 
+/// The trace state variables that a condition can read.
+const INSTRUCTION_COUNT_VARIABLE: u16 = 1;
+const PREVIOUS_PC_VARIABLE: u16 = 2;
+
 const FEATURES: &[u8] = b"PacketSize=10000;qXfer:features:read+;qXfer:libraries:read+;\
     qXfer:exec-file:read+;qXfer:threads:read+;qXfer:memory-map:read+;\
-    QStartNoAckMode+;binary-upload+;vContSupported+;swbreak+;hwbreak+";
+    QStartNoAckMode+;binary-upload+;vContSupported+;swbreak+;hwbreak+;\
+    ConditionalBreakpoints+;QCatchSyscalls+;QSpeakeasy.CodeRanges+;QSpeakeasy.NewCode+;QSpeakeasy.CatchApi+";
 
 const VECTOR_TYPES: &str = concat!(
     r#"<vector id="v4f" type="ieee_single" count="4"/>"#,
@@ -459,12 +470,15 @@ impl Packet {
 
 /// An address and a size.
 type Range = (u64, u64);
+/// The address, the size and the type of an execution breakpoint.
+type ExecutionBreakpoint = (u64, u64, u32);
+/// Expressions of `conditions::evaluate`. The breakpoint stops if there is none, or if one of them is true.
+type Conditions = Vec<Vec<u8>>;
 
 /// The breakpoints of the client. The hooks of the emulator check them.
 #[derive(Default)]
 struct BreakpointState {
-    /// The address, the size and the type of each execution breakpoint.
-    execution: IndexSet<(u64, u64, u32)>,
+    execution: IndexMap<ExecutionBreakpoint, Conditions>,
     /// The types of the breakpoints with a size of 1, by address, so that `on_code` scans only the larger breakpoints.
     execution_addresses: HashMap<u64, u32>,
     write_watchpoints: IndexSet<Range>,
@@ -491,7 +505,7 @@ fn merge_ranges(ranges: impl Iterator<Item = Range>) -> Vec<Range> {
 }
 
 impl BreakpointState {
-    fn change(&mut self, kind: u32, address: u64, size: u64, is_set: bool) {
+    fn change(&mut self, kind: u32, address: u64, size: u64, conditions: Option<Conditions>) {
         fn update<T: std::hash::Hash + Eq>(set: &mut IndexSet<T>, value: T, is_set: bool) {
             if is_set {
                 set.insert(value);
@@ -500,14 +514,18 @@ impl BreakpointState {
             }
         }
         self.has_changed = true;
+        let is_set = conditions.is_some();
         match kind {
             WRITE_WATCHPOINT => update(&mut self.write_watchpoints, (address, size), is_set),
             READ_WATCHPOINT => update(&mut self.read_watchpoints, (address, size), is_set),
             ACCESS_WATCHPOINT => update(&mut self.access_watchpoints, (address, size), is_set),
             _ => {
-                update(&mut self.execution, (address, size, kind), is_set);
+                match conditions {
+                    Some(conditions) => self.execution.insert((address, size, kind), conditions),
+                    None => self.execution.shift_remove(&(address, size, kind)),
+                };
                 let kinds = [SOFTWARE_BREAKPOINT, HARDWARE_BREAKPOINT];
-                match kinds.into_iter().find(|kind| self.execution.contains(&(address, 1, *kind))) {
+                match kinds.into_iter().find(|kind| self.execution.contains_key(&(address, 1, *kind))) {
                     Some(kind) => self.execution_addresses.insert(address, kind),
                     None => self.execution_addresses.remove(&address),
                 };
@@ -517,7 +535,7 @@ impl BreakpointState {
 
     /// Get the inclusive address ranges of the hooks that the breakpoints and the watchpoints need.
     fn get_hook_ranges(&self) -> HashSet<(Event, Range)> {
-        let execution = merge_ranges(self.execution.iter().map(|(begin, size, _)| (*begin, *size)));
+        let execution = merge_ranges(self.execution.keys().map(|(begin, size, _)| (*begin, *size)));
         let with_access =
             |ranges: &IndexSet<Range>| merge_ranges(ranges.iter().chain(&self.access_watchpoints).copied());
         let events = [
@@ -531,12 +549,24 @@ impl BreakpointState {
             .collect()
     }
 
-    fn find_execution_breakpoint(&self, address: u64) -> Option<u32> {
-        let contains = |(begin, size, _): &&(u64, u64, u32)| *begin <= address && address - begin < *size;
-        let find = || {
-            self.execution.iter().filter(|(_, size, _)| *size > 1).find(contains).map(|(_, _, kind)| *kind)
-        };
-        self.execution_addresses.get(&address).copied().or_else(find)
+    /// Find a breakpoint at an address whose conditions `is_met` accepts, and get its type.
+    fn find_execution_breakpoint(
+        &self,
+        address: u64,
+        mut is_met: impl FnMut(&Conditions) -> bool,
+    ) -> Option<u32> {
+        let single = self.execution_addresses.contains_key(&address).then(|| {
+            [SOFTWARE_BREAKPOINT, HARDWARE_BREAKPOINT]
+                .into_iter()
+                .find(|kind| self.execution.get(&(address, 1, *kind)).is_some_and(&mut is_met))
+        });
+        single.flatten().or_else(|| {
+            let mut large = self
+                .execution
+                .iter()
+                .filter(|((begin, size, _), _)| *size > 1 && *begin <= address && address - begin < *size);
+            large.find(|(_, conditions)| is_met(conditions)).map(|((_, _, kind), _)| *kind)
+        })
     }
 
     /// Get the stop of a memory access that a watchpoint covers.
@@ -569,15 +599,62 @@ struct Target {
     /// The pc where the client resumed. The first instruction there does not hit its breakpoint, so a resume from a
     /// breakpoint stop does not stop again at once.
     resume_pc: Cell<Option<u64>>,
+    /// The number and the size of each register in the target description, for the conditions.
+    registers: Vec<RegisterInfo>,
+    /// The conditions of the code ranges whose entries stop the target, by the begin of the range.
+    range_conditions: RefCell<HashMap<u64, Conditions>>,
+    /// The APIs whose calls stop the target, as `dll.name` or `name` in lower case. An empty set has all APIs.
+    caught_apis: RefCell<Option<HashSet<String>>>,
+    /// The numbers of the system calls that stop the target. An empty set has all system calls.
+    caught_syscalls: RefCell<Option<HashSet<u64>>>,
+    /// The address of the API or of the `syscall` instruction where the target stopped. The call runs at the next resume.
+    reported_call: Cell<Option<u64>>,
+    /// The records of new code that the client did not read yet.
+    new_code: RefCell<VecDeque<CodeEntry>>,
+}
+
+/// The state that a condition reads.
+struct ConditionSource<'a> {
+    emu: &'a mut WindowsEmulator,
+    registers: &'a [RegisterInfo],
+}
+
+impl conditions::ValueSource for ConditionSource<'_> {
+    fn read_register(&self, index: u16) -> Option<u64> {
+        let register = self.registers.get(usize::from(index))?;
+        let RegisterSource::Id(id) = register.source else { return None };
+        self.emu.emu_eng.reg_read(id).ok()
+    }
+
+    fn read_variable(&self, index: u16) -> Option<u64> {
+        match index {
+            INSTRUCTION_COUNT_VARIABLE => Some(self.emu.emu_eng.instruction_count()),
+            PREVIOUS_PC_VARIABLE => self.emu.emu_eng.last_instruction(),
+            _ => None,
+        }
+    }
+
+    fn read_memory(&mut self, address: u64, size: usize) -> Option<Vec<u8>> {
+        self.emu.mem_read(address, size).ok()
+    }
 }
 
 impl Target {
-    fn on_code(&self, connection: &Connection, address: u64) {
+    /// Whether a breakpoint with these conditions stops the target. A condition that fails stops it too, so that the client
+    /// sees the problem.
+    fn is_met(&self, emu: &mut WindowsEmulator, conditions: &Conditions) -> bool {
+        let mut source = ConditionSource { emu, registers: &self.registers };
+        conditions.is_empty()
+            || conditions.iter().any(|code| conditions::evaluate(code, &mut source) != Some(0))
+    }
+
+    fn on_code(&self, connection: &Connection, emu: &mut WindowsEmulator, address: u64) {
         if self.resume_pc.get() == Some(address) {
             self.resume_pc.set(None);
             return;
         }
-        let kind = self.breakpoints.borrow().find_execution_breakpoint(address);
+        let breakpoints = self.breakpoints.borrow();
+        let kind = breakpoints.find_execution_breakpoint(address, |conditions| self.is_met(emu, conditions));
         if let Some(kind) = kind {
             let kind = if kind == SOFTWARE_BREAKPOINT { "swbreak" } else { "hwbreak" };
             connection.request_stop(StopReason { address: Some(address), ..StopReason::new(kind) });
@@ -617,7 +694,6 @@ pub struct GdbServer {
     target: Rc<Target>,
     /// The socket stays open until `close`.
     listener: RefCell<Option<TcpListener>>,
-    registers: Vec<RegisterInfo>,
     hooks: RefCell<ServerHooks>,
     module_listener: HookId,
 }
@@ -658,7 +734,16 @@ impl GdbServer {
             last_packet: Mutex::default(),
             exit_event: emu.exit_event.clone(),
         });
-        let target = Rc::new(Target { breakpoints: RefCell::default(), resume_pc: Cell::default() });
+        let target = Rc::new(Target {
+            breakpoints: RefCell::default(),
+            resume_pc: Cell::default(),
+            registers: make_registers(emu.is_x64()),
+            range_conditions: RefCell::default(),
+            caught_apis: RefCell::default(),
+            caught_syscalls: RefCell::default(),
+            reported_call: Cell::default(),
+            new_code: RefCell::default(),
+        });
 
         emu.next_hook_id += 1;
         let module_listener = HookId(emu.next_hook_id);
@@ -678,7 +763,6 @@ impl GdbServer {
             connection,
             target,
             listener: RefCell::new(Some(listener)),
-            registers: make_registers(emu.is_x64()),
             hooks: RefCell::default(),
             module_listener,
         })
@@ -688,8 +772,8 @@ impl GdbServer {
     fn add_hook(&self, emu: &mut WindowsEmulator, event: Event, (begin, end): Range) -> HookId {
         let (connection, target) = (self.connection.clone(), self.target.clone());
         if event == Event::Execution {
-            let on_code = move |_: &mut WindowsEmulator, address, _| {
-                target.on_code(&connection, address);
+            let on_code = move |emu: &mut WindowsEmulator, address, _| {
+                target.on_code(&connection, emu, address);
                 Ok(())
             };
             return emu.add_code_hook(on_code, begin, end);
@@ -808,6 +892,9 @@ impl GdbServer {
             // A run that starts at another pc, such as the run after a fault, skips no breakpoint.
             self.target.resume_pc.set(None);
         }
+        if self.target.reported_call.get() != Some(emu.get_pc()) {
+            self.target.reported_call.set(None);
+        }
         self.refresh_hooks(emu);
         true
     }
@@ -822,6 +909,68 @@ impl GdbServer {
             return Some(stop.reason.clone());
         }
         action.step.then(|| StopReason::new("step"))
+    }
+
+    /// Stop the target at an exit of the engine that the client asked for. Return `false` if it does not stop.
+    pub fn stop_at_engine_exit(&self, emu: &mut WindowsEmulator, exit: &EngineExit) -> bool {
+        let reason = match *exit {
+            EngineExit::EnteredRange { address } => {
+                let conditions = self.target.range_conditions.borrow();
+                let ranges = emu.emu_eng.code_ranges();
+                let range = ranges.iter().find(|(range, ..)| range.begin <= address && address <= range.end);
+                let begin = range.map(|(range, ..)| range.begin);
+                if !begin
+                    .and_then(|begin| conditions.get(&begin))
+                    .is_none_or(|conditions| self.target.is_met(emu, conditions))
+                {
+                    return false;
+                }
+                StopReason::at("entered", address)
+            }
+            EngineExit::NewCode { address } => StopReason::at("newcode", address),
+            EngineExit::Syscall | EngineExit::Sysenter => {
+                let number = emu.emu_eng.reg_read(arch::X86_REG_EAX).unwrap_or_default();
+                let is_caught = self
+                    .target
+                    .caught_syscalls
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|numbers| numbers.is_empty() || numbers.contains(&number));
+                if !self.report_call(emu.get_pc(), is_caught) {
+                    return false;
+                }
+                StopReason::at("syscall_entry", number)
+            }
+            _ => return false,
+        };
+        self.request_stop(reason);
+        true
+    }
+
+    /// Stop the target at the call of an API that the client catches. Return `false` if it does not stop.
+    pub fn stop_at_api(&self, emu: &WindowsEmulator, dll: &str, name: &str, address: u64) -> bool {
+        let is_caught = self.target.caught_apis.borrow().as_ref().is_some_and(|names| {
+            let name = name.to_lowercase();
+            names.is_empty()
+                || names.contains(&name)
+                || names.contains(&format!("{dll}.{name}").to_lowercase())
+        });
+        if !self.report_call(address, is_caught) {
+            return false;
+        }
+        let detail = Some(format!("{dll}.{name},{:x}", emu.emu_eng.instruction_count()));
+        self.request_stop(StopReason { detail, ..StopReason::at("api", address) });
+        true
+    }
+
+    /// Whether a call that the client catches must stop now, because it did not stop yet.
+    fn report_call(&self, address: u64, is_caught: bool) -> bool {
+        let is_reported = self.target.reported_call.take() == Some(address);
+        if is_reported || !is_caught {
+            return false;
+        }
+        self.target.reported_call.set(Some(address));
+        true
     }
 
     /// Request a stop of the target, if it runs and has no other stop.
@@ -899,6 +1048,35 @@ impl GdbServer {
                 return self.reply_result(Some(format!("{:x}", get_teb_address(emu)).into_bytes()));
             }
             _ if payload.starts_with(b"qSymbol") => OK,
+            _ if payload.starts_with(b"QCatchSyscalls:") => {
+                let caught = parse_catch(&payload[15..], |number| parse_hex(number));
+                return self.reply_result(caught.map(|caught| {
+                    self.target.caught_syscalls.replace(caught);
+                    OK.to_vec()
+                }));
+            }
+            _ if payload.starts_with(b"QSpeakeasy.CatchApi:") => {
+                let parse_name = |name: &[u8]| Some(String::from_utf8_lossy(name).to_lowercase());
+                let caught = parse_catch(&payload[20..], parse_name);
+                return self.reply_result(caught.map(|caught| {
+                    self.target.caught_apis.replace(caught);
+                    OK.to_vec()
+                }));
+            }
+            _ if payload.starts_with(b"QSpeakeasy.CodeRanges:") => {
+                return self.reply_result(self.set_code_ranges(emu, &payload[22..]));
+            }
+            b"qSpeakeasy.CodeRanges" => return self.reply_result(Some(render_code_ranges(emu))),
+            _ if payload.starts_with(b"QSpeakeasy.NewCode:") => {
+                let mode = &payload[19..];
+                if [&b"off"[..], b"record", b"stop"].contains(&mode) {
+                    emu.emu_eng.track_new_code(mode != b"off", mode == b"stop");
+                    OK
+                } else {
+                    b"E01"
+                }
+            }
+            b"qSpeakeasy.NewCode" => return self.reply_result(Some(self.take_new_code(emu))),
             [b'H', operation, thread @ ..] => {
                 get_status(b"gc".contains(operation) && [b"0", b"1", &b"-1"[..]].contains(&thread))
             }
@@ -955,8 +1133,11 @@ impl GdbServer {
     /// Set or remove a breakpoint or a watchpoint. An unknown type gives an empty reply.
     fn change_breakpoint(&self, payload: &[u8]) -> Option<Vec<u8>> {
         let (kind, rest) = split_once(&payload[1..], b',')?;
-        let (address, size) = split_once(rest, b',')?;
-        let size = size.split(|byte| *byte == b';').next()?;
+        let (address, options) = split_once(rest, b',')?;
+        let mut options = options.split(|byte| *byte == b';');
+        let size = options.next()?;
+        let conditions = options.filter(|option| option.starts_with(b"X")).map(parse_condition);
+        let conditions = conditions.collect::<Option<Conditions>>()?;
         let (kind, address, size) = (parse_hex(kind)?, parse_hex(address)?, parse_hex(size)?);
         let kind = u32::try_from(kind).ok().filter(|kind| *kind <= ACCESS_WATCHPOINT);
         let is_execution = matches!(kind, Some(SOFTWARE_BREAKPOINT | HARDWARE_BREAKPOINT));
@@ -967,25 +1148,65 @@ impl GdbServer {
             return None;
         }
         let Some(kind) = kind else { return Some(Vec::new()) };
-        self.target.breakpoints.borrow_mut().change(kind, address, size, payload[0] == b'Z');
+        self.target.breakpoints.borrow_mut().change(
+            kind,
+            address,
+            size,
+            (payload[0] == b'Z').then_some(conditions),
+        );
         Some(b"OK".to_vec())
+    }
+
+    /// Set the code ranges: `<mode>,<begin>,<size>` for each, with a `;` between them. The mode is `s` for a range whose
+    /// entries stop the target, and `r` for one that only records them. A condition can follow, as in a `Z` packet.
+    fn set_code_ranges(&self, emu: &mut WindowsEmulator, text: &[u8]) -> Option<Vec<u8>> {
+        let mut ranges: Vec<CodeRange> = Vec::new();
+        let mut range_conditions: HashMap<u64, Conditions> = HashMap::new();
+        for item in text.split(|byte| *byte == b';').filter(|item| !item.is_empty()) {
+            if item.starts_with(b"X") {
+                range_conditions.entry(ranges.last()?.begin).or_default().push(parse_condition(item)?);
+                continue;
+            }
+            let (mode, range) = split_once(item, b',')?;
+            let (begin, size) = parse_range(range).filter(|(_, size)| *size > 0)?;
+            let end = begin.checked_add(size as u64 - 1)?;
+            ranges.push(CodeRange { begin, end, is_stop: mode == b"s" });
+        }
+        ranges.sort_unstable_by_key(|range| range.begin);
+        if ranges.windows(2).any(|pair| pair[1].begin <= pair[0].end) {
+            return None;
+        }
+        emu.emu_eng.set_code_ranges(ranges);
+        self.target.range_conditions.replace(range_conditions);
+        Some(b"OK".to_vec())
+    }
+
+    /// Get the oldest records of new code. The reply starts with `m` if there are more, and with `l` if not.
+    fn take_new_code(&self, emu: &mut WindowsEmulator) -> Vec<u8> {
+        const MAX_ENTRIES: usize = 1000;
+        let mut entries = self.target.new_code.borrow_mut();
+        entries.extend(emu.emu_eng.drain_new_code());
+        let size = entries.len().min(MAX_ENTRIES);
+        let first: Vec<String> = entries.drain(..size).map(|entry| render_entry(&entry)).collect();
+        let marker = if entries.is_empty() { 'l' } else { 'm' };
+        format!("{marker}{}", first.join(";")).into_bytes()
     }
 
     // Registers and memory
 
     fn get_register(&self, index: &[u8]) -> Option<&RegisterInfo> {
-        self.registers.get(usize::try_from(parse_hex(index)?).ok()?)
+        self.target.registers.get(usize::try_from(parse_hex(index)?).ok()?)
     }
 
     fn read_registers(&self, emu: &WindowsEmulator) -> Option<Vec<u8>> {
-        let values = self.registers.iter().map(|register| read_register_value(emu, register));
+        let values = self.target.registers.iter().map(|register| read_register_value(emu, register));
         Some(values.collect::<Option<Vec<_>>>()?.concat())
     }
 
     fn write_registers(&self, emu: &mut WindowsEmulator, encoded: &[u8]) -> Option<Vec<u8>> {
         let data = decode_hex(encoded)?;
         let mut rest = data.as_slice();
-        for register in &self.registers {
+        for register in &self.target.registers {
             let (value, next) = rest.split_at_checked(register.size)?;
             write_register_value(emu, register, value)?;
             rest = next;
@@ -1060,7 +1281,7 @@ impl GdbServer {
         let architecture = if emu.is_x64() { "i386:x86-64" } else { "i386" };
         let mut core = String::new();
         let mut vectors = String::new();
-        for RegisterInfo { name, size, group, .. } in &self.registers {
+        for RegisterInfo { name, size, group, .. } in &self.target.registers {
             let attributes = format!(r#"<reg name="{name}" bitsize="{}""#, size * 8);
             match group {
                 RegisterGroup::None => core.push_str(&format!("{attributes}/>")),
@@ -1085,7 +1306,7 @@ impl GdbServer {
     fn render_stop_reply(&self, emu: &WindowsEmulator, reason: &StopReason) -> Vec<u8> {
         let mut reply = format!("T{:02x}thread:1;", reason.signal);
         // Clients read these registers at each stop, so send them with it.
-        for (index, register) in self.registers.iter().enumerate() {
+        for (index, register) in self.target.registers.iter().enumerate() {
             let name = &register.name[1..];
             if ["bp", "sp", "ip"].contains(&name)
                 && let Some(value) = read_register_value(emu, register)
@@ -1096,6 +1317,12 @@ impl GdbServer {
         match reason.address {
             _ if ["swbreak", "hwbreak"].contains(&reason.kind) => {
                 reply.push_str(&format!("{}:;", reason.kind))
+            }
+            Some(address) if ["entered", "newcode", "syscall_entry"].contains(&reason.kind) => {
+                reply.push_str(&format!("{}:{address:x};", reason.kind));
+            }
+            Some(_) if let Some(detail) = &reason.detail => {
+                reply.push_str(&format!("{}:{detail};", reason.kind));
             }
             Some(address) if is_watch(reason) => reply.push_str(&format!("{}:{address:x};", reason.kind)),
             _ => {}
@@ -1108,6 +1335,39 @@ impl GdbServer {
         }
         reply.into_bytes()
     }
+}
+
+/// Parse `X<size>,<bytecode>`.
+fn parse_condition(text: &[u8]) -> Option<Vec<u8>> {
+    let (size, code) = split_once(&text[1..], b',')?;
+    decode_hex(code).filter(|code| parse_hex(size) == Some(code.len() as u64))
+}
+
+/// Parse `0`, or `1` with a list of items that each start with `;`. The result is `Some(None)` for `0`.
+fn parse_catch<T: std::hash::Hash + Eq>(
+    text: &[u8],
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<Option<HashSet<T>>> {
+    let mut items = text.split(|byte| *byte == b';');
+    match items.next()? {
+        b"0" => Some(None),
+        b"1" => items.map(parse).collect::<Option<_>>().map(Some),
+        _ => None,
+    }
+}
+
+/// Render the address, the previous instruction and the instruction count of an entry.
+fn render_entry(entry: &CodeEntry) -> String {
+    format!("{:x},{:x},{:x}", entry.address, entry.from.unwrap_or(0), entry.time)
+}
+
+/// Render the number of entries and the last entry of each code range, in the order of the addresses.
+fn render_code_ranges(emu: &WindowsEmulator) -> Vec<u8> {
+    let render = |(_, last, count): &(CodeRange, Option<CodeEntry>, u64)| match last {
+        Some(last) => format!("{count:x},{}", render_entry(last)),
+        None => "0".to_owned(),
+    };
+    emu.emu_eng.code_ranges().iter().map(render).collect::<Vec<_>>().join(";").into_bytes()
 }
 
 /// Get the value of a register as hex text.

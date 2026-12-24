@@ -18,7 +18,7 @@ use pcode::VarNode;
 use super::{
     softfloat::F80,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, GENERAL_PROTECTION, Progress},
-    vm::{AccessWatch, Vm, VmExit, overlaps_sorted},
+    vm::{AccessWatch, CodeEntry, CodeRange, Vm, VmExit, overlaps_sorted},
     x87::X87,
 };
 use crate::{
@@ -99,6 +99,14 @@ pub enum EngineExit {
     },
     /// The guest goes from other code into a range of `set_block_stops`.
     WatchedBlock {
+        address: u64,
+    },
+    /// The guest goes into a range of `set_code_ranges`.
+    EnteredRange {
+        address: u64,
+    },
+    /// The guest is about to run new code, see `track_new_code`.
+    NewCode {
         address: u64,
     },
     /// The engine cannot run the instruction at the PC.
@@ -672,6 +680,32 @@ impl EmuEngine {
         self.stops_after_instruction = true;
     }
 
+    /// Record the entries of the guest into ranges of code, see `Vm::set_code_ranges`. The code in the ranges keeps its
+    /// speed.
+    pub fn set_code_ranges(&mut self, ranges: Vec<CodeRange>) {
+        self.vm.set_code_ranges(ranges);
+    }
+
+    /// Get each range of `set_code_ranges` with its last entry and the number of its entries.
+    pub fn code_ranges(&self) -> &[(CodeRange, Option<CodeEntry>, u64)] {
+        self.vm.code_ranges()
+    }
+
+    /// Record the first run of code that the guest wrote or changed, see `Vm::track_new_code`.
+    pub fn track_new_code(&mut self, is_enabled: bool, is_stop: bool) {
+        self.vm.track_new_code(is_enabled, is_stop);
+    }
+
+    /// Take the current data of a range as known code. `end` is inclusive.
+    pub fn add_known_code(&mut self, begin: u64, end: u64) {
+        self.vm.add_known_code(begin, end);
+    }
+
+    /// Take the records of `track_new_code` since the last call.
+    pub fn drain_new_code(&mut self) -> Vec<CodeEntry> {
+        self.vm.drain_new_code()
+    }
+
     /// Stop before the guest writes to a range. `end` is inclusive.
     pub fn watch_writes(&mut self, begin: u64, end: u64) {
         self.vm.watch_writes(begin, end);
@@ -876,6 +910,8 @@ impl EmuEngine {
                 let access = if is_mapped { InvalidAccess::PermExec } else { InvalidAccess::Exec };
                 EngineExit::InvalidMemory { access, address, size: 1, value: 0 }
             }
+            VmExit::EnteredRange { address } => EngineExit::EnteredRange { address },
+            VmExit::NewCode { address } => EngineExit::NewCode { address },
             VmExit::DivideError => EngineExit::Interrupt(DIVIDE_ERROR),
             VmExit::Misaligned => EngineExit::Interrupt(GENERAL_PROTECTION),
             VmExit::Unsupported(code) => {

@@ -502,3 +502,91 @@ fn a_patch_of_an_api_entry_replaces_the_api() {
     let runs = target.finish();
     assert_eq!((runs[0].api_call_count, runs[0].return_value), (0, Some(42)));
 }
+
+#[test]
+fn a_conditional_breakpoint_stops_only_when_its_condition_is_true() {
+    // mov ecx, 0x1000; loop: dec ecx; jnz loop; ret
+    let code = "b9001000004975fdc3";
+    let mut target = Target::start_code(code);
+    let dec = target.addresses[0] + 5;
+    target.client.insert(&format!("Z0,{dec:x},1;Xa,26000124000001231327"));
+    target.client.resume("c", "T05", "swbreak:;");
+    assert_eq!(target.client.read_register(1), 0x123);
+    // The new condition replaces the old one.
+    target.client.insert(&format!("Z0,{dec:x},1;X7,26000122051327"));
+    target.client.resume("c", "T05", "swbreak:;");
+    assert_eq!(target.client.read_register(1), 5);
+    let runs = target.finish();
+    assert_eq!(get_error_types(&runs), [None]);
+}
+
+#[test]
+fn a_code_range_stops_at_each_entry_from_another_range() {
+    // mov ecx, 3; loop: call f; dec ecx; jnz loop; ret; at 0x40, f: nop; call $+5; pop eax; ret
+    let mut code = "b903000000e8360000004975f8c3".to_owned();
+    while code.len() < 0x80 {
+        code += "90";
+    }
+    code += "90e80000000058c3";
+    let mut target = Target::start_code(&code);
+    let address = target.addresses[0];
+    let function = address + 0x40;
+    target.client.insert(&format!("QSpeakeasy.CodeRanges:r,{address:x},40;s,{function:x},40"));
+    for _ in 0..3 {
+        target.client.resume("c", "T05", &format!("entered:{function:x};"));
+        assert_eq!(target.client.read_register(EIP), function);
+    }
+    let reply = target.client.query("qSpeakeasy.CodeRanges");
+    let counts: Vec<&str> = reply.split(';').map(|range| range.split(',').next().unwrap()).collect();
+    assert_eq!(counts, ["3", "3"]);
+    // The last entry into the first range is the return from the second call.
+    let entry: Vec<&str> = reply.split([',', ';']).skip(1).take(2).collect();
+    assert_eq!(entry, [format!("{:x}", address + 10), format!("{:x}", function + 7)]);
+    target.finish();
+}
+
+#[test]
+fn changed_code_stops_before_it_runs() {
+    // Three times: write the first byte of f, and call f. The bytes are inc eax, inc eax and dec eax.
+    let write = |value: &str| format!("c60511111111{value}");
+    let mut code = format!("{}e834000000{}e828000000{}e81c000000c3", write("40"), write("40"), write("48"));
+    while code.len() < 0x80 {
+        code += "90";
+    }
+    code += "90c3";
+    let mut target = Target::start_code(&code);
+    let function = target.addresses[0] + 0x40;
+    target.client.insert("QSpeakeasy.NewCode:stop");
+    // The second write does not change the code, so there are two stops.
+    for eax in [0u32, 2] {
+        target.client.resume("c", "T05", &format!("newcode:{function:x};"));
+        assert_eq!(target.client.read_register(EIP), function);
+        assert_eq!(target.client.read_registers()[EAX], eax);
+    }
+    let reply = target.client.query("qSpeakeasy.NewCode");
+    assert_eq!(reply.matches(&format!("{function:x},")).count(), 2, "{reply}");
+    let runs = target.finish();
+    assert_eq!(runs[0].return_value, Some(1));
+}
+
+#[test]
+fn a_client_can_run_or_replace_an_api_that_it_catches() {
+    let mut target = Target::start(&[], load_api_caller);
+    let entry = target.addresses[1];
+    target.client.insert("QSpeakeasy.CatchApi:1;kernel32.gettickcount");
+    target.client.resume("c", "T05", "api:kernel32.GetTickCount,");
+    assert_eq!(target.client.read_register(EIP), entry);
+    let runs = target.finish();
+    assert_eq!((runs[0].api_call_count, runs[0].return_value), (1, Some(0x13579)));
+
+    let mut target = Target::start(&[], load_api_caller);
+    let address = target.addresses[0];
+    target.client.insert("QSpeakeasy.CatchApi:1");
+    target.client.resume("c", "T05", "api:kernel32.GetTickCount,");
+    let esp = target.client.read_register(ESP) as u32;
+    for (register, value) in [(EAX, 42), (ESP, esp + 4), (EIP, address as u32 + 7)] {
+        target.client.insert(&format!("P{register:x}={:08x}", value.swap_bytes()));
+    }
+    let runs = target.finish();
+    assert_eq!((runs[0].api_call_count, runs[0].return_value), (0, Some(42)));
+}

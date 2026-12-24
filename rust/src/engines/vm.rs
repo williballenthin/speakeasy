@@ -96,6 +96,10 @@ pub enum VmExit {
     Fetch { address: u64, is_mapped: bool },
     /// The PC is at an instruction that the engine runs, or that the processor does not know, see `system`.
     System,
+    /// The guest goes from other code into a range that stops it, see `Vm::set_code_ranges`.
+    EnteredRange { address: u64 },
+    /// The PC is at code that did not run before in its current form, see `Vm::track_new_code`.
+    NewCode { address: u64 },
     /// The PC is at a division that fails.
     DivideError,
     /// The PC is at an instruction whose memory operand must have an aligned address.
@@ -206,6 +210,46 @@ pub struct Region {
     pub perms: u8,
 }
 
+/// A range of code, with an inclusive end, whose entries from other ranges the VM records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRange {
+    pub begin: u64,
+    pub end: u64,
+    /// Whether an entry stops the guest.
+    pub is_stop: bool,
+}
+
+/// A place where the guest went into a code range or into new code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeEntry {
+    pub address: u64,
+    /// The instruction that ran before.
+    pub from: Option<u64>,
+    /// The number of instructions that started before.
+    pub time: u64,
+}
+
+/// The addresses where the current code range does not change, as the first address and the distance to the last.
+type Span = (u64, u64);
+const ALL_ADDRESSES: Span = (0, u64::MAX);
+
+/// The code ranges, in the order of their addresses.
+struct CodeRanges {
+    /// Each range, with its last entry and the number of its entries.
+    ranges: Vec<(CodeRange, Option<CodeEntry>, u64)>,
+    /// The begin of the range that the guest entered last. Code outside all ranges does not change it.
+    current: Option<u64>,
+    span: Span,
+}
+
+/// The memory where the VM looks for new code.
+struct NewCode {
+    /// The data of the pages when the VM looked at them last.
+    known: HashMap<u64, Box<[u8]>>,
+    entries: Vec<CodeEntry>,
+    is_stop: bool,
+}
+
 pub struct Vm {
     pub cpu: Box<Cpu>,
     lifter: BlockLifter,
@@ -235,6 +279,8 @@ pub struct Vm {
     watched_code: Vec<(u64, u64)>,
     watched_writes: Vec<(u64, u64)>,
     watched_accesses: Vec<AccessWatch>,
+    code_ranges: CodeRanges,
+    new_code: Option<NewCode>,
     /// Whether the memory of `watched_accesses` has its usual permissions, while a watched access runs.
     is_watch_paused: bool,
     /// The pages that the guest can run without execute permission.
@@ -357,6 +403,8 @@ impl Vm {
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
             watched_accesses: Vec::new(),
+            code_ranges: CodeRanges { ranges: Vec::new(), current: None, span: ALL_ADDRESSES },
+            new_code: None,
             is_watch_paused: false,
             executable_pages: BTreeSet::new(),
             regions: Vec::new(),
@@ -440,7 +488,8 @@ impl Vm {
             self.resume(suspended)
         } else {
             self.cpu.update_fuel(1);
-            match self.get_or_lift((self.pc(), true)) {
+            let entered = if self.is_in_span(self.pc()) { None } else { self.enter_span(self.pc()) };
+            match entered.map_or_else(|| self.get_or_lift((self.pc(), true)), Err) {
                 Ok(group) => self.interpret(group.blocks.0, 0, 0),
                 Err(exit) => Some(exit),
             }
@@ -521,6 +570,11 @@ impl Vm {
                 return VmExit::Fuel;
             }
             let pc = self.pc();
+            if !self.is_in_span(pc)
+                && let Some(exit) = self.enter_span(pc)
+            {
+                return exit;
+            }
             if self.find_compiled(pc) {
                 if let Some(exit) = self.run_compiled(pc) {
                     return exit;
@@ -544,6 +598,30 @@ impl Vm {
                 return exit;
             }
         }
+    }
+
+    #[inline(always)]
+    fn is_in_span(&self, pc: u64) -> bool {
+        pc.wrapping_sub(self.code_ranges.span.0) <= self.code_ranges.span.1
+    }
+
+    /// Find the code range of an address, and record an entry into it. Return an exit if the entry stops the guest.
+    fn enter_span(&mut self, pc: u64) -> Option<VmExit> {
+        let entry = CodeEntry { address: pc, from: self.last_instruction, time: self.instruction_count() };
+        let CodeRanges { ranges, current, span } = &mut self.code_ranges;
+        let index = ranges.partition_point(|(range, ..)| range.end < pc);
+        let begin = if index == 0 { 0 } else { ranges[index - 1].0.end + 1 };
+        let Some((range, last, count)) = ranges.get_mut(index).filter(|(range, ..)| range.begin <= pc) else {
+            let end = ranges.get(index).map_or(u64::MAX, |(range, ..)| range.begin - 1);
+            *span = (begin, end - begin);
+            return None;
+        };
+        *span = (range.begin, range.end - range.begin);
+        if current.replace(range.begin) == Some(range.begin) {
+            return None;
+        }
+        (*last, *count) = (Some(entry), *count + 1);
+        range.is_stop.then_some(VmExit::EnteredRange { address: pc })
     }
 
     /// Run a block group in the interpreter. The registers are correct only at some places in a block, see
@@ -588,7 +666,9 @@ impl Vm {
         }
         self.cpu.exception.clear();
         let mut next = pc;
-        while let Some(function) = self.jit.lookup_fast(next) {
+        while self.is_in_span(next)
+            && let Some(function) = self.jit.lookup_fast(next)
+        {
             // Safety: the JIT compiled the function for this CPU, and `invalidate_code` removes stale functions.
             next = unsafe { function(self.cpu.as_mut(), next) };
             if self.cpu.exception.code != ExceptionCode::None as u32 {
@@ -939,12 +1019,35 @@ impl Vm {
             }
         }
         let last = group.end.wrapping_sub(1);
+        if self.find_new_code(address, last) {
+            self.dead_blocks += group.range().len();
+            return Err(VmExit::NewCode { address });
+        }
         let is_watched = overlaps_sorted(&self.watched_code, address, last);
         self.entries.insert(key, Entry { group, runs: 0, is_watched });
         for page in address >> PAGE_SHIFT..=last >> PAGE_SHIFT {
             self.entries_by_page.entry(page).or_default().push(key);
         }
         Ok(group)
+    }
+
+    /// Record the code of a new translation if it differs from the known data. `last` is inclusive. Return whether it
+    /// stops the guest.
+    fn find_new_code(&mut self, address: u64, last: u64) -> bool {
+        let Some(mut new_code) = self.new_code.take() else { return false };
+        let pages: Vec<(u64, &[u8])> = self.written_pages(address & !0xfff, last | 0xfff).collect();
+        let is_new = pages.iter().any(|(page, data)| {
+            let range = (address.max(*page) - page) as usize..=(last.min(page | 0xfff) - page) as usize;
+            new_code.known.get(page).is_none_or(|known| known[range.clone()] != data[range])
+        });
+        if is_new {
+            new_code.known.extend(pages.into_iter().map(|(page, data)| (page, data.into())));
+            let (from, time) = (self.last_instruction, self.instruction_count());
+            new_code.entries.push(CodeEntry { address, from, time });
+        }
+        let is_stop = is_new && new_code.is_stop;
+        self.new_code = Some(new_code);
+        is_stop
     }
 
     /// Add a block for an instruction that the specification does not have.
@@ -1188,6 +1291,55 @@ impl Vm {
         for AccessWatch { begin, end, .. } in changed.copied().collect::<Vec<_>>() {
             self.update_protection(begin & !0xfff, end | 0xfff);
         }
+    }
+
+    /// Set the ranges of code whose entries the VM records. They are in the order of their addresses and do not overlap.
+    /// A range that the VM had before keeps its entries.
+    ///
+    /// The guest enters a range when it comes from another range, also if it ran code outside all ranges in between.
+    pub fn set_code_ranges(&mut self, ranges: Vec<CodeRange>) {
+        let previous = std::mem::take(&mut self.code_ranges.ranges);
+        let find = |range: &CodeRange| {
+            previous.iter().find(|(other, ..)| (other.begin, other.end) == (range.begin, range.end))
+        };
+        let with_entries =
+            |range| find(&range).map_or((range, None, 0), |(_, last, count)| (range, *last, *count));
+        self.code_ranges.span =
+            if ranges.is_empty() { ALL_ADDRESSES } else { (self.pc().wrapping_add(1), 0) };
+        self.code_ranges.ranges = ranges.into_iter().map(with_entries).collect();
+    }
+
+    /// Get each code range with its last entry and the number of its entries.
+    pub fn code_ranges(&self) -> &[(CodeRange, Option<CodeEntry>, u64)] {
+        &self.code_ranges.ranges
+    }
+
+    /// Record the first run of code that changed since now or since the last record for its page, or stop doing so. With
+    /// `is_stop`, the guest stops before it runs the code.
+    pub fn track_new_code(&mut self, is_enabled: bool, is_stop: bool) {
+        if !is_enabled {
+            self.new_code = None;
+        } else if let Some(new_code) = &mut self.new_code {
+            new_code.is_stop = is_stop;
+        } else {
+            self.new_code = Some(NewCode { known: HashMap::new(), entries: Vec::new(), is_stop });
+            self.add_known_code(0, u64::MAX);
+        }
+    }
+
+    /// Take the current data of a range as known, so that its code is not new. `end` is inclusive.
+    pub fn add_known_code(&mut self, begin: u64, end: u64) {
+        let Some(mut new_code) = self.new_code.take() else { return };
+        for region in self.regions.iter().filter(|region| region.begin <= end && begin <= region.end) {
+            let pages = self.written_pages(region.begin.max(begin) & !0xfff, region.end.min(end) | 0xfff);
+            new_code.known.extend(pages.map(|(page, data)| (page, data.into())));
+        }
+        self.new_code = Some(new_code);
+    }
+
+    /// Take the records of `track_new_code` since the last call.
+    pub fn drain_new_code(&mut self) -> Vec<CodeEntry> {
+        self.new_code.as_mut().map(|new_code| std::mem::take(&mut new_code.entries)).unwrap_or_default()
     }
 
     /// Let the guest run the code of a page, and keep the permissions of its region.

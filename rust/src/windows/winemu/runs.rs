@@ -56,6 +56,8 @@ pub struct StopReason {
     pub signal: u8,
     pub kind: &'static str,
     pub address: Option<u64>,
+    /// More about the stop, for example the name of the API.
+    pub detail: Option<String>,
 }
 
 impl StopReason {
@@ -63,14 +65,14 @@ impl StopReason {
         Self { kind, ..Self::default() }
     }
 
-    fn at(kind: &'static str, address: u64) -> Self {
+    pub fn at(kind: &'static str, address: u64) -> Self {
         Self { address: Some(address), ..Self::new(kind) }
     }
 }
 
 impl Default for StopReason {
     fn default() -> Self {
-        Self { signal: 5, kind: "", address: None }
+        Self { signal: 5, kind: "", address: None, detail: None }
     }
 }
 
@@ -347,8 +349,7 @@ impl WindowsEmulator {
             self.end_run(None, false);
             return;
         }
-        self.pending_fault_stop =
-            Some(StopReason { signal: GDB_SIGSEGV, kind: "exception", address: Some(pc) });
+        self.pending_fault_stop = Some(StopReason { signal: GDB_SIGSEGV, ..StopReason::at("exception", pc) });
         self.stop_requested = true;
     }
 
@@ -689,6 +690,9 @@ impl WindowsEmulator {
                 _ => self.emu_eng.last_instruction(),
             };
             self.count_executed_instructions(run, limits, last);
+            if debugger.is_some_and(|debugger| debugger.stop_at_engine_exit(self, &exit)) {
+                return Ok(());
+            }
             match exit {
                 EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent => return Ok(()),
                 exit => {
@@ -879,6 +883,10 @@ impl WindowsEmulator {
         {
             self.set_pc(address);
             debugger.request_stop(StopReason::at("unsupported_api", address));
+            return Ok(false);
+        }
+        if debugger.is_some_and(|debugger| debugger.stop_at_api(self, &dll, &name, address)) {
+            self.set_pc(address);
             return Ok(false);
         }
         self.native_exit = None;
@@ -1115,7 +1123,7 @@ impl WindowsEmulator {
                 // finish_run keeps a pending Ctrl-C. Then report the fault while the registers of the fault are available.
                 server.finish_run(action);
                 let reason =
-                    StopReason { signal: terminal_signal, kind: "exception", address: Some(self.get_pc()) };
+                    StopReason { signal: terminal_signal, ..StopReason::at("exception", self.get_pc()) };
                 action = server.command_loop(self, Some(reason));
                 if action.kill {
                     return Ok(true);
