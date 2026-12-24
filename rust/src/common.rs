@@ -18,7 +18,7 @@ pub const PERM_MEM_RWX: u32 = PERM_MEM_READ | PERM_MEM_WRITE | PERM_MEM_EXEC;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidAccess {
     /// Unmapped memory.
-    Exec,
+    Exec = 2000,
     Read,
     Write,
     /// Mapped memory with a protection that does not allow the access.
@@ -80,7 +80,6 @@ pub enum InstructionCallback {
     In(Callback<InHookCallback>),
     Out(Callback<OutHookCallback>),
     Syscall(Callback<SyscallHookCallback>),
-    Sysenter(Callback<SyscallHookCallback>),
 }
 
 /// The type and the callback of a hook.

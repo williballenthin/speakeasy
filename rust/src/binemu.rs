@@ -724,9 +724,13 @@ impl WindowsEmulator {
     pub fn add_hook(&mut self, kind: HookKind, begin: u64, end: u64) -> HookId {
         self.next_hook_id += 1;
         let id = HookId(self.next_hook_id);
+        self.add_hook_with_id(id, kind, begin, end);
+        id
+    }
+
+    pub(crate) fn add_hook_with_id(&mut self, id: HookId, kind: HookKind, begin: u64, end: u64) {
         self.hooks.push(Hook { id, kind, begin, end, is_enabled: true });
         self.are_stops_stale = true;
-        id
     }
 
     /// Remove a hook, so that its callback is not called again. An unknown hook is an error.

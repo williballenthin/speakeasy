@@ -1,9 +1,13 @@
 //! The hooks and the errors of the `Speakeasy` object.
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use common::{decode_hex, get_config};
 use speakeasy::{
-    speakeasy::{ConfigSource, DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyHook, SpeakeasyOptions},
+    common::HookId,
+    speakeasy::{ConfigSource, DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
     windows::winemu::ExitEvent,
 };
 
@@ -26,7 +30,7 @@ fn get_tick_count_code(se: &mut Speakeasy) -> Vec<u8> {
     [&[0xB8], &entry.to_le_bytes()[..], &[0xFF, 0xD0, 0xC3]].concat()
 }
 
-type AddHook = fn(&mut Speakeasy, Calls) -> SpeakeasyHook;
+type AddHook = fn(&mut Speakeasy, Calls) -> HookId;
 
 const HOOKS: [(&str, AddHook, &str); 9] = [
     (
@@ -403,4 +407,24 @@ fn a_call_runs_a_function_with_its_arguments_as_a_new_run() {
     let run = &report.runs[1];
     assert_eq!((run.r#type.as_str(), run.start_address, run.return_value), ("call", address, Some(0x42)));
     assert_eq!(run.args, [0x30, 0x12]);
+}
+
+#[test]
+fn a_hook_can_remove_itself() {
+    let calls = Calls::default();
+    let mut se = make_speakeasy(&[]);
+    let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    let hook = Rc::new(Cell::new(None));
+    let (seen, own) = (calls.clone(), hook.clone());
+    let id = se.add_code_hook(
+        move |emu, address, size| {
+            seen.borrow_mut().push((address, size as u64));
+            emu.remove_hook(own.get().unwrap())
+        },
+        1,
+        0,
+    );
+    hook.set(Some(id));
+    run_code(&mut se, address, &decode_hex("9090c3"));
+    assert_eq!(*calls.borrow(), [(address, 1)]);
 }

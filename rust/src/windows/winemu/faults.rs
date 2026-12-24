@@ -123,10 +123,7 @@ impl WindowsEmulator {
             }
             EngineExit::In { port, size } => self.dispatch_in(port, size)?,
             EngineExit::Out { port, size, value } => self.dispatch_out(port, size, value)?,
-            EngineExit::Syscall | EngineExit::Sysenter => {
-                let is_syscall = matches!(exit, EngineExit::Syscall);
-                self.dispatch_syscall(is_syscall)?;
-            }
+            EngineExit::Syscall | EngineExit::Sysenter => self.dispatch_syscall()?,
             EngineExit::Halt => self.handle_halt(),
             EngineExit::Code { address } => self.hook_code(address)?,
             EngineExit::Access { is_write, address, size, value } => {
@@ -141,11 +138,16 @@ impl WindowsEmulator {
 
     /// Handle the first instruction of a block that comes from other code into a watched range.
     fn hook_block(&mut self, address: u64) -> Result<()> {
+        self.record_api_call_site(address);
+        self.enter_changed_dyn_code(address)
+    }
+
+    /// Keep the last instruction as the call site, if an API starts at `address`.
+    fn record_api_call_site(&mut self, address: u64) {
         let is_api = self.api_registry.get_entry(address).is_some_and(|entry| entry.borrow().trap.is_some());
         if is_api && self.prev_pc != 0 {
             self.api_call_site = Some((address, self.prev_pc));
         }
-        self.enter_changed_dyn_code(address)
     }
 
     fn hook_code(&mut self, address: u64) -> Result<()> {
@@ -162,6 +164,7 @@ impl WindowsEmulator {
         if self.hit_hardware_breakpoint(address)? {
             return Ok(());
         }
+        self.record_api_call_site(address);
         self.enter_new_dyn_code(address)?;
         // The engine also stops at the exit address of the run, which has no instruction.
         if self.logs_execution() && self.get_mem_region(address).is_some() {
@@ -405,7 +408,7 @@ impl WindowsEmulator {
     ///
     /// Return whether the engine can complete the access.
     fn hook_mem_unmapped(&mut self, access: InvalidAccess, address: u64, size: u32) -> Result<bool> {
-        log::debug!("mem_unmapped: access={access:?} addr=0x{address:x} size=0x{size:x}");
+        log::debug!("mem_unmapped: access={} addr=0x{address:x} size=0x{size:x}", access as u32);
         if access != InvalidAccess::Exec {
             self.prev_pc = self.get_pc();
         }
@@ -621,18 +624,13 @@ impl WindowsEmulator {
         is_privileged
     }
 
-    fn dispatch_syscall(&mut self, is_syscall: bool) -> Result<()> {
+    fn dispatch_syscall(&mut self) -> Result<()> {
         let pc = self.get_pc();
         for id in self.get_hook_ids(|kind| matches!(kind, HookKind::Instruction(_))) {
-            let Some(hook) = self.get_enabled_hook(id).filter(|hook| hook.covers(pc, 1)) else { continue };
-            match &hook.kind {
-                HookKind::Instruction(InstructionCallback::Syscall(callback)) if is_syscall => {
-                    (callback.borrow_mut())(self)?;
-                }
-                HookKind::Instruction(InstructionCallback::Sysenter(callback)) if !is_syscall => {
-                    (callback.borrow_mut())(self)?;
-                }
-                _ => {}
+            if let Some(hook) = self.get_enabled_hook(id).filter(|hook| hook.covers(pc, 1))
+                && let HookKind::Instruction(InstructionCallback::Syscall(callback)) = &hook.kind
+            {
+                (callback.borrow_mut())(self)?;
             }
         }
         if self.get_pc() == pc {

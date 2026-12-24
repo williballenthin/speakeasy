@@ -133,19 +133,17 @@ impl ShellcodeArch<'_> {
     }
 }
 
-/// A hook that an `add_*_hook` method of `Speakeasy` returned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SpeakeasyHook(u64);
+/// The IDs of the hooks of `Speakeasy` start here, so they differ from the IDs that the emulator gives to its own hooks.
+const FIRST_HOOK: u64 = 1 << 32;
 
 struct HookEntry {
-    hook: SpeakeasyHook,
-    /// The hooks of the emulator that this hook needs.
-    kinds: Vec<HookKind>,
+    hook: HookId,
+    kind: HookKind,
     begin: u64,
     end: u64,
     is_enabled: bool,
-    /// The hooks in the emulator, or none before a load creates the emulator.
-    ids: Vec<HookId>,
+    /// Whether the emulator has the hook. A load creates the emulator.
+    is_added: bool,
 }
 
 /// The contents of a memory map.
@@ -322,55 +320,48 @@ impl Speakeasy {
     /// Add the hooks that the user registered before the emulator existed.
     fn init_hooks(&mut self) {
         let Some(emu) = &mut self.emu else { return };
-        for entry in self.hooks.iter_mut().filter(|entry| entry.ids.is_empty()) {
-            for kind in &entry.kinds {
-                let id = emu.add_hook(kind.clone(), entry.begin, entry.end);
-                emu.enable_hook(id, entry.is_enabled);
-                entry.ids.push(id);
-            }
+        for entry in self.hooks.iter_mut().filter(|entry| !entry.is_added) {
+            emu.add_hook_with_id(entry.hook, entry.kind.clone(), entry.begin, entry.end);
+            emu.enable_hook(entry.hook, entry.is_enabled);
+            entry.is_added = true;
         }
     }
 
-    fn add_hook(&mut self, kinds: Vec<HookKind>, begin: u64, end: u64) -> SpeakeasyHook {
+    fn add_hook(&mut self, kind: HookKind, begin: u64, end: u64) -> HookId {
+        let hook = HookId(FIRST_HOOK + self.next_hook);
         self.next_hook += 1;
-        let hook = SpeakeasyHook(self.next_hook);
-        self.hooks.push(HookEntry { hook, kinds, begin, end, is_enabled: true, ids: Vec::new() });
+        self.hooks.push(HookEntry { hook, kind, begin, end, is_enabled: true, is_added: false });
         self.init_hooks();
         hook
     }
 
     /// Remove a hook that an `add_*_hook` method returned, so that its callback is not called again.
     ///
+    /// A callback uses the `remove_hook` method of the emulator that it gets.
+    ///
     /// # Errors
     /// `Value`: if the hook is not added, for example because it is already removed.
-    pub fn remove_hook(&mut self, hook: SpeakeasyHook) -> Result<()> {
+    pub fn remove_hook(&mut self, hook: HookId) -> Result<()> {
         let index = self.hooks.iter().position(|entry| entry.hook == hook);
-        let entry = match (index, &self.emu) {
+        match (index, &self.emu) {
             (Some(index), _) => self.hooks.remove(index),
             (None, Some(_)) => bail!(Value, "The emulator does not have this hook"),
             (None, None) => bail!(Value, "Speakeasy does not have this hook"),
         };
-        if let Some(emu) = &mut self.emu {
-            for id in entry.ids {
-                emu.remove_hook(id)?;
-            }
-        }
-        Ok(())
+        self.emu.as_mut().map_or(Ok(()), |emu| emu.remove_hook(hook))
     }
 
     /// Enable or disable a hook. The callback of a disabled hook does not run.
     ///
     /// # Errors
     /// `Value`: if the hook is not added.
-    pub fn enable_hook(&mut self, hook: SpeakeasyHook, is_enabled: bool) -> Result<()> {
+    pub fn enable_hook(&mut self, hook: HookId, is_enabled: bool) -> Result<()> {
         let Some(entry) = self.hooks.iter_mut().find(|entry| entry.hook == hook) else {
             bail!(Value, "Speakeasy does not have this hook");
         };
         entry.is_enabled = is_enabled;
         if let Some(emu) = &mut self.emu {
-            for id in &entry.ids {
-                emu.enable_hook(*id, is_enabled);
-            }
+            emu.enable_hook(hook, is_enabled);
         }
         Ok(())
     }
@@ -625,7 +616,7 @@ impl Speakeasy {
         api_name: &str,
         argc: usize,
         call_conv: Option<u32>,
-    ) -> SpeakeasyHook {
+    ) -> HookId {
         let hook = ApiHook {
             module: module.to_lowercase(),
             api_name: api_name.to_lowercase(),
@@ -633,7 +624,7 @@ impl Speakeasy {
             call_conv,
             callback: Rc::new(RefCell::new(callback)),
         };
-        self.add_hook(vec![HookKind::Api(hook)], 1, 0)
+        self.add_hook(HookKind::Api(hook), 1, 0)
     }
 
     /// Start emulation at an address in the current run. `count` is the number of instructions, or `None` for no limit.
@@ -682,8 +673,8 @@ impl Speakeasy {
         callback: impl FnMut(&mut WindowsEmulator, u64, u32) -> Result<()> + 'static,
         begin: u64,
         end: u64,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::Code(Rc::new(RefCell::new(callback)))], begin, end)
+    ) -> HookId {
+        self.add_hook(HookKind::Code(Rc::new(RefCell::new(callback))), begin, end)
     }
 
     /// Set a callback to fire when the guest runs code in memory that `VirtualAlloc` or a similar API allocated.
@@ -693,8 +684,8 @@ impl Speakeasy {
     pub fn add_dyn_code_hook(
         &mut self,
         callback: impl FnMut(&mut WindowsEmulator, &Shared<MemMap>) -> Result<()> + 'static,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::DynCode(Rc::new(RefCell::new(callback)))], 1, 0)
+    ) -> HookId {
+        self.add_hook(HookKind::DynCode(Rc::new(RefCell::new(callback))), 1, 0)
     }
 
     /// Set a callback to fire when the guest reads mapped memory. The return value of the callback is not used.
@@ -703,8 +694,8 @@ impl Speakeasy {
         callback: impl FnMut(&mut WindowsEmulator, MemAccessKind, u64, u32, u64) -> Result<bool> + 'static,
         begin: u64,
         end: u64,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::ReadMem(Rc::new(RefCell::new(callback)))], begin, end)
+    ) -> HookId {
+        self.add_hook(HookKind::ReadMem(Rc::new(RefCell::new(callback))), begin, end)
     }
 
     /// Set a callback to fire when the guest writes mapped memory. The return value of the callback is not used.
@@ -713,8 +704,8 @@ impl Speakeasy {
         callback: impl FnMut(&mut WindowsEmulator, MemAccessKind, u64, u32, u64) -> Result<bool> + 'static,
         begin: u64,
         end: u64,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::WriteMem(Rc::new(RefCell::new(callback)))], begin, end)
+    ) -> HookId {
+        self.add_hook(HookKind::WriteMem(Rc::new(RefCell::new(callback))), begin, end)
     }
 
     /// Set a callback to fire when an IN instruction executes.
@@ -729,9 +720,9 @@ impl Speakeasy {
         callback: impl FnMut(&mut WindowsEmulator, u32, u32) -> Result<u32> + 'static,
         begin: u64,
         end: u64,
-    ) -> SpeakeasyHook {
+    ) -> HookId {
         let callback = InstructionCallback::In(Rc::new(RefCell::new(callback)));
-        self.add_hook(vec![HookKind::Instruction(callback)], begin, end)
+        self.add_hook(HookKind::Instruction(callback), begin, end)
     }
 
     /// Set a callback to fire when a SYSCALL or SYSENTER instruction executes.
@@ -742,13 +733,9 @@ impl Speakeasy {
         callback: impl FnMut(&mut WindowsEmulator) -> Result<()> + 'static,
         begin: u64,
         end: u64,
-    ) -> SpeakeasyHook {
+    ) -> HookId {
         let callback = Rc::new(RefCell::new(callback));
-        let kinds = vec![
-            HookKind::Instruction(InstructionCallback::Syscall(callback.clone())),
-            HookKind::Instruction(InstructionCallback::Sysenter(callback)),
-        ];
-        self.add_hook(kinds, begin, end)
+        self.add_hook(HookKind::Instruction(InstructionCallback::Syscall(callback)), begin, end)
     }
 
     /// Set a callback to fire when the guest runs an invalid instruction.
@@ -758,8 +745,8 @@ impl Speakeasy {
     pub fn add_invalid_instruction_hook(
         &mut self,
         callback: impl FnMut(&mut WindowsEmulator) -> Result<bool> + 'static,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::InvalidInstruction(Rc::new(RefCell::new(callback)))], 1, 0)
+    ) -> HookId {
+        self.add_hook(HookKind::InvalidInstruction(Rc::new(RefCell::new(callback))), 1, 0)
     }
 
     /// Set a callback to fire when the guest accesses unmapped or protected memory.
@@ -769,16 +756,16 @@ impl Speakeasy {
     pub fn add_mem_invalid_hook(
         &mut self,
         callback: impl FnMut(&mut WindowsEmulator, MemAccessKind, u64, u32, u64) -> Result<bool> + 'static,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::InvalidMem(Rc::new(RefCell::new(callback)))], 1, 0)
+    ) -> HookId {
+        self.add_hook(HookKind::InvalidMem(Rc::new(RefCell::new(callback))), 1, 0)
     }
 
     /// Set a callback to fire for interrupts and CPU exceptions. The callback gets the interrupt number.
     pub fn add_interrupt_hook(
         &mut self,
         callback: impl FnMut(&mut WindowsEmulator, u32) -> Result<bool> + 'static,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::Interrupt(Rc::new(RefCell::new(callback)))], 1, 0)
+    ) -> HookId {
+        self.add_hook(HookKind::Interrupt(Rc::new(RefCell::new(callback))), 1, 0)
     }
 
     /// Set a callback to fire when the emulator maps memory.
@@ -790,8 +777,8 @@ impl Speakeasy {
         callback: impl FnMut(&mut WindowsEmulator, u64, u64, Option<&str>, u32, u32) -> Result<()> + 'static,
         begin: u64,
         end: u64,
-    ) -> SpeakeasyHook {
-        self.add_hook(vec![HookKind::MapMem(Rc::new(RefCell::new(callback)))], begin, end)
+    ) -> HookId {
+        self.add_hook(HookKind::MapMem(Rc::new(RefCell::new(callback))), begin, end)
     }
 
     /// Get a registry key by path, or by handle if `path` is empty.
