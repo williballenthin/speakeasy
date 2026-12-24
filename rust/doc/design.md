@@ -46,6 +46,12 @@ The content of `traceback` in a report error names Rust errors, because it descr
 
 In kernel mode, the report gives the base of `KUSER_SHARED_DATA` as `0xfffff78000000000`. The Python version gives `0xff78000000000`, because it removes the upper bits.
 
-The library has the current names only. The deprecated aliases `add_IN_hook` and `add_SYSCALL_hook` do not exist.
+A run that Ctrl-C or the time limit of the parent process stops has a `per_run_time_limit` error, a return value and its final memory. The Python version omits them if a code or memory hook sees the stop first.
+
+Unicorn translates a whole block before it runs the block. When straight-line code runs into unmapped memory, Python therefore faults before the last instructions of the block, and the engine here runs them. The `cvtps2pd` instruction with a memory operand reads 8 bytes, and Unicorn reads 16.
+
+Numbers in the config and on the command line must fit in 64 bits. Paths on the host must be UTF-8. A Python string can hold half of a UTF-16 surrogate pair, and a Rust string shows U+FFFD in its place.
+
+A hook callback that removes a hook calls `remove_hook` of the emulator that it gets, because the `Speakeasy` object is borrowed while the guest runs. The deprecated aliases `add_IN_instruction_hook` and `add_SYSCALL_instruction_hook` do not exist.
 
 Where the Python version has a defect that the report or the guest shows, the Rust version has the same behavior.
