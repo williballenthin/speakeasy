@@ -144,12 +144,18 @@ fn get_service_path(name: &str) -> String {
     format!("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{name}")
 }
 
+/// Test if a service is one of EnumServicesStatus, and the guest did not delete it.
+fn is_usual_service(emu: &WindowsEmulator, name: &str) -> bool {
+    !emu.regman.deleted_paths.contains(&get_service_path(name).to_lowercase())
+        && adv32defs::EMULATED_SERVICES.iter().any(|(known, ..)| known.eq_ignore_ascii_case(name))
+}
+
 /// Test if a service is one of EnumServicesStatus or has a registry key, and the guest did not delete it.
 fn has_service(emu: &WindowsEmulator, name: &str) -> bool {
     let path = get_service_path(name).to_lowercase();
-    !emu.regman.deleted_paths.contains(&path)
-        && (adv32defs::EMULATED_SERVICES.iter().any(|(known, ..)| known.eq_ignore_ascii_case(name))
-            || emu.regman.get_key_paths().iter().any(|known| known.to_lowercase() == path))
+    is_usual_service(emu, name)
+        || !emu.regman.deleted_paths.contains(&path)
+            && emu.regman.get_key_paths().iter().any(|known| known.to_lowercase() == path)
 }
 
 /// Set the last error and return 0.
@@ -849,12 +855,14 @@ impl AdvApi32 {
 
         let path = get_service_path(&sname);
         if lpServiceName != 0 {
-            if has_service(emu, &sname) {
+            let is_usual = is_usual_service(emu, &sname);
+            let key = emu.regman.create_key(&path)?;
+            let mut key = key.borrow_mut();
+            // A program can create the registry key of its service before the service.
+            if is_usual || key.get_value("ImagePath").is_some() {
                 emu.set_last_error(windefs::ERROR_SERVICE_EXISTS)?;
                 return Ok(0);
             }
-            let key = emu.regman.create_key(&path)?;
-            let mut key = key.borrow_mut();
             for (name, value) in
                 [("Type", dwServiceType), ("Start", dwStartType), ("ErrorControl", dwErrorControl)]
             {

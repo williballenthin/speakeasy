@@ -322,6 +322,25 @@ fn an_image_view_can_be_larger_than_its_file() {
 }
 
 #[test]
+fn only_an_existing_service_prevents_its_creation() {
+    let create = |name| {
+        json!(["call", "r", "advapi32!CreateServiceA", [1, name, name, 0, 16, 2, 1, name, 0, 0, 0, 0, 0]])
+    };
+    let results = run_steps(json!([
+        ["alloc", "usual", encode_text("WinDefend")],
+        ["alloc", "new", encode_text("svc")],
+        ["alloc", "path", encode_text("SYSTEM\\CurrentControlSet\\Services\\svc")],
+        ["alloc", "key", "00000000"],
+        ["call", "r", "advapi32!RegCreateKeyA", [0x8000_0002_u32, "path", "key"]],
+        create("usual"),
+        create("new"),
+        create("new"),
+    ]));
+    let errors = [1, 2, 3].map(|index: usize| results[index]["last_error"].as_u64().unwrap());
+    assert_eq!(errors, [1073, 0, 1073]);
+}
+
+#[test]
 fn a_service_exists_from_its_creation_to_its_deletion() {
     let results = run_steps(json!([
         ["alloc", "name", encode_text("svc")],
