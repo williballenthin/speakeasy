@@ -35,6 +35,8 @@ $ python tests/compare/baseline.py --corpus samples --out baseline
 $ python tests/compare/compare.py --corpus samples --baseline baseline --command target/release/speakeasy
 ```
 
+The differences of the Python version from Windows that change most reports have corrections in `corrected.py`. With `--command "python tests/compare/corrected.py"`, `baseline.py` runs the Python version with these corrections, so that `compare.py` shows the remaining differences. The corrected reports of the programs in `tests/bins` are the expected values of `tests/reports`.
+
 `handler_diff.py` calls single API handlers in both versions, `cli_diff.py` compares the exit codes and the reports of command lines, and `gdb_diff.py` compares GDB sessions packet by packet. Each script has a `--help` page.
 
 [doc/design.md](doc/design.md) describes how the code follows the Python version and where the two are different.

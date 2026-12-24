@@ -5,8 +5,8 @@ For each sample, print the first difference of each run and of the other parts o
 samples that are equal and groups the first differences.
 
 The text of a traceback describes the source code of one version, and the two versions have different disassemblers. So
-the content of these fields is not compared. Instruction counts can differ, so the counts and the ticks that come from
-them are not compared either. The order of the events must be the same.
+the content of these fields is not compared. The numbers of instructions and memory accesses can differ, so these numbers
+and the ticks that come from them are not compared either. The order of the events must be the same.
 
 With --second-baseline, a value that is different in the two runs of the Python version is not compared, for example
 data that depends on the time stamp counter.
@@ -25,7 +25,7 @@ from pathlib import Path
 from baseline import LIMITS
 
 IGNORED = {"timestamp", "emulation_total_runtime", "path"}
-COUNTS = {"instruction_count", "tick", "execs"}
+COUNTS = {"instruction_count", "tick", "execs", "reads", "writes"}
 TEXTS = {"traceback", "instruction"}
 
 

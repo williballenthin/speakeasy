@@ -203,6 +203,8 @@ pub struct WininetRequest {
     pub verb: String,
     /// The path of the object name, without the query and the fragment.
     pub path: String,
+    /// The query of the object name with the `?` at the start, or an empty text.
+    pub query: String,
     pub session: Shared<WininetSession>,
     pub ver: String,
     pub referrer: Option<String>,
@@ -240,7 +242,8 @@ impl WininetRequest {
 
     /// Get the request line and the headers. `headers` are the header lines of the caller.
     pub fn format_http_request(&self, headers: Option<&str>) -> String {
-        let mut request = format!("{} {} {}\n", self.verb.to_uppercase(), self.path, self.ver.to_uppercase());
+        let (verb, ver) = (self.verb.to_uppercase(), self.ver.to_uppercase());
+        let mut request = format!("{verb} {}{} {ver}\n", self.path, self.query);
         request.push_str(headers.unwrap_or_default());
         request.push_str(&format!("Host: {}\n", self.get_server()));
         if let Some(user_agent) =
@@ -462,10 +465,13 @@ impl NetworkManager {
         params: RequestParams,
     ) -> Shared<WininetRequest> {
         let RequestParams { verb, objname, ver, referrer, accept_types, flags, ctx } = params;
+        let url = Url::parse(objname.as_deref().unwrap_or_default());
+        let query = url.extra_info.split('#').next().unwrap_or_default();
         let request = Shared::new(WininetRequest {
             handle: 0,
             verb: verb.filter(|verb| !verb.is_empty()).map_or("get".to_string(), |verb| verb.to_lowercase()),
-            path: Url::parse(objname.as_deref().unwrap_or_default()).path.to_owned(),
+            path: url.path.to_owned(),
+            query: query.to_owned(),
             session: session.clone(),
             ver: ver.filter(|ver| !ver.is_empty()).unwrap_or_else(|| "HTTP/1.1".to_string()),
             referrer,

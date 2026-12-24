@@ -52,7 +52,7 @@ An instruction counts once when it runs. A write to code takes effect from the n
 
 `tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, the order of accesses and exits. `replay.rs` has the list of the results of Unicorn that are wrong, with a reason for each. It does not compare the numbers of instructions and accesses with Unicorn.
 
-`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
+`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/reports` uses the Python version with the corrections of `tests/compare/corrected.py`. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The numbers of instructions and memory accesses, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
 ## Known differences
 
@@ -66,7 +66,7 @@ Unicorn translates a whole block before it runs the block. When straight-line co
 
 Where Unicorn does not follow the manual of the processor, the engine follows the manual. Examples are the `int1` instruction, the exact remainder of `fprem`, `cvtps2pd` with a memory operand of 8 bytes, and the flags of an x87 comparison. The flags that the manual leaves undefined, such as the zero flag of `imul`, are those of an Intel processor. The state of the x87 unit and of `MXCSR` at the start is the one that Windows gives to a thread.
 
-The number of instructions and the numbers of memory accesses in the report are not those of the Python version. Unicorn counts some instructions two times when they change their own code, and splits an access of 16 bytes. The time stamp counter gets one tick for each instruction, at a rate of 1 GHz, so that two runs of a sample give the same report.
+The number of instructions and the numbers of memory accesses in the report are not those of the Python version. Unicorn counts some instructions two times when they change their own code, and splits an access of 16 bytes. The report has no accesses to the descriptor table, which the processor reads when a segment register changes. The coverage omits an instruction that the run only reaches but does not execute, such as the one after `int 0x29`. The time stamp counter gets one tick for each instruction, at a rate of 1 GHz, so that two runs of a sample give the same report.
 
 The text of the help, of the errors of the command line and of the errors of the config comes from `clap`, `serde` and `serde_json`. The exit codes are the same as in Python. An error of the config gives the path of the first wrong field, and the log has no colors and no line wrapping.
 
@@ -78,7 +78,7 @@ pefile rejects some files with a malformed table and drops some export names tha
 
 The date and time pictures of `GetDateFormat` and `GetTimeFormat` follow Windows, and the years go up to 30827. The Python version knows only some of the pictures, and its years stop at 9999. A wildcard in a file name has only `*` and `?`, and brackets are normal characters. The name of a registry key is not a pattern.
 
-A URL needs no valid host or port. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote. The recorded HTTP request does not contain the query of the URL.
+A URL needs no valid host or port. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote. The recorded HTTP request contains the query of the URL, which the Python version drops.
 
 The object of a driver has the name of its file, for example `\Driver\sample`. The Python version uses the whole path of the file.
 

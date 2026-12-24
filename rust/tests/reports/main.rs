@@ -24,12 +24,14 @@ fn get_payload_size(key: &str, payload: &Value) -> usize {
     content.len()
 }
 
-/// Remove the instruction counts, which can differ from those of the Python version, and hide the texts that come from the
-/// source code of the emulator and from the disassembler.
+/// The numbers of instructions and accesses, and the ticks that come from them, are not those of the Python version.
+const COUNTS: [&str; 5] = ["instruction_count", "tick", "execs", "reads", "writes"];
+
+/// Remove the counts, and hide the texts that come from the source code of the emulator and from the disassembler.
 fn normalize(value: &mut Value) {
     match value {
         Value::Object(items) => {
-            items.retain(|key, _| !["instruction_count", "tick", "execs"].contains(&key.as_str()));
+            items.retain(|key, _| !COUNTS.contains(&key.as_str()));
             for (key, item) in items {
                 let is_text = ["traceback", "instruction"].contains(&key.as_str());
                 if is_text && item.as_str().is_some_and(|text| !text.is_empty()) {

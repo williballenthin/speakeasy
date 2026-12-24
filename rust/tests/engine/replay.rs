@@ -267,7 +267,9 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
 /// Whether the last event is the fetch of an instruction that the count does not have.
 fn is_fetch_after_the_end(case: &Case, actual: &str) -> bool {
     let Some((last, first)) = case.result.events.split_last() else { return false };
-    last[0] == "memory" && last[1] == "exec" && json!(first).to_string() == actual
+    last[0] == "memory"
+        && last[1] == "exec"
+        && serde_json::to_string(first).is_ok_and(|first| first == actual)
 }
 
 /// Whether the only difference is that the expected addresses have 52 bits.

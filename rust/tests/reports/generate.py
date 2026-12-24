@@ -6,12 +6,11 @@ Each case has its program, its configuration and its report. The report has thes
 - `timestamp` and `emulation_total_runtime` are removed.
 - The text of each `traceback` and `instruction` is replaced by "present": it comes from the source code of the emulator
   and from the disassembler.
-- The instruction counts are removed (`instruction_count`, `tick` and `execs`), because the versions can count
-  differently. The order of the events stays.
+- The numbers of instructions and memory accesses are removed, and the ticks that come from them, because the versions
+  count differently. The order of the events stays.
 - Each payload in `data` is replaced by its size. Its key is the SHA-256 of its content, so the content is compared too.
 
-The Python version takes the whole path of a driver as its name in `\\Driver`, because it splits a Windows path as a
-path of the host. The generator corrects this, because the Rust version uses the name of the file, as Windows does.
+The Python version runs with the corrections of tests/compare/corrected.py.
 
 Each case runs two times, in processes with a different time zone and hash seed. A value that differs between the two is
 an error.
@@ -24,22 +23,18 @@ import hashlib
 import json
 import logging
 import lzma
-import ntpath
 import os
 import subprocess
 import sys
 import zlib
 from pathlib import Path
-from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(HERE.parent / "compare")]
 
+import corrected  # noqa: E402, F401
 from speakeasy import Speakeasy  # noqa: E402
-from speakeasy.windows import objman  # noqa: E402
-
-objman.os = SimpleNamespace(path=ntpath)
 
 # No program reaches this limit.
 INSTRUCTIONS = 20_000_000
@@ -54,7 +49,7 @@ SMALL_REPORT = {
     },
     "code": {"coverage": False},
 }
-COUNTS = {"instruction_count", "tick", "execs"}
+COUNTS = {"instruction_count", "tick", "execs", "reads", "writes"}
 TEXTS = {"traceback", "instruction"}
 VARIANTS = {
     "small": SMALL_REPORT,

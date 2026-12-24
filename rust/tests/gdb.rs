@@ -2,7 +2,10 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -19,6 +22,17 @@ mod common;
 const EIP: usize = 8;
 const ESP: usize = 4;
 const EAX: usize = 0;
+
+/// Get a port that no other test gets. The ports are below the range that the system gives to connections.
+fn find_free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(20000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
 
 struct Client(TcpStream);
 
@@ -122,7 +136,7 @@ impl Target {
         limits: &'static [(&'static str, f64)],
         setup: impl FnOnce(&mut Speakeasy) -> Vec<u64> + Send + 'static,
     ) -> Self {
-        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let port = find_free_port();
         let exit_event = ExitEvent::default();
         let event = exit_event.clone();
         let (sender, receiver) = mpsc::channel();
