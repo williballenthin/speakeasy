@@ -373,6 +373,63 @@ fn stops_before_a_write_to_a_watched_range() {
 }
 
 #[test]
+fn stops_before_each_access_to_watched_memory() {
+    // 1: mov [edi], ecx; add edi, 4; dec ecx; jnz 1b; movsd; movdqu xmm0, [ebx]; push dword [ebx]; push fs; hlt
+    let code = "890f 83c704 49 75f8 a5 f30f6f03 ff33 0fa0 f4";
+    for tier in TIERS {
+        let mut guest = Guest::new(code, tier);
+        let stack = guest.get(arch::X86_REG_ESP);
+        guest.set(arch::X86_REG_EDI, DATA);
+        guest.set(arch::X86_REG_ECX, 100);
+        guest.set(arch::X86_REG_ESI, DATA + 0x200);
+        guest.set(arch::X86_REG_EBX, DATA + 0x208);
+        guest.engine.watch_accesses(&[
+            (DATA + 42, DATA + 45, true),
+            (DATA + 40, DATA + 43, false),
+            // the destination and the source of movsd
+            (DATA + 400, DATA + 403, true),
+            (DATA + 0x200, DATA + 0x200, false),
+            // the second half of the source of movdqu, and the source of push
+            (DATA + 0x208, DATA + 0x217, false),
+            // the place of the selector
+            (stack - 8, stack - 7, true),
+        ]);
+        let mut stops = Vec::new();
+        let mut exit = guest.engine.start(CODE, None, 0);
+        while let EngineExit::Access { is_write, address, size, value } = exit {
+            stops.push((guest.engine.pc() - CODE, is_write, address, size, value));
+            exit = guest.engine.resume();
+        }
+        assert_eq!(exit, EngineExit::Halt);
+        assert_eq!(
+            stops,
+            [
+                (0, true, DATA + 40, 4, 90),
+                (0, true, DATA + 44, 4, 89),
+                (8, false, DATA + 0x200, 4, 0),
+                (8, true, DATA + 400, 4, 0),
+                (9, false, DATA + 0x208, 8, 0),
+                (9, false, DATA + 0x210, 8, 0),
+                (13, false, DATA + 0x208, 4, 0),
+                (15, true, stack - 8, 4, guest.get(arch::X86_REG_FS)),
+            ]
+        );
+        assert_eq!(guest.engine.get_region(DATA).unwrap().perms, PERM_MEM_RW);
+
+        // The stop after the instruction comes when the access is complete.
+        guest.set(arch::X86_REG_EDI, DATA + 40);
+        guest.set(arch::X86_REG_ECX, 7);
+        assert!(matches!(guest.engine.start(CODE, None, 0), EngineExit::Access { .. }));
+        guest.engine.stop_after_instruction();
+        assert_eq!(guest.engine.resume(), EngineExit::Count);
+        assert_eq!(guest.engine.pc(), CODE + 2);
+        let mut data = [0; 4];
+        guest.engine.mem_read_into(DATA + 40, &mut data).unwrap();
+        assert_eq!(u32::from_le_bytes(data), 7);
+    }
+}
+
+#[test]
 fn runs_the_code_before_a_page_that_is_not_mapped() {
     for tier in TIERS {
         let mut guest = Guest::new("", tier);

@@ -556,7 +556,7 @@ impl EmuEngine {
         if index >= self.progress.announced {
             self.progress.announced = index + 1;
             self.vm.count_access(address, is_write);
-            if self.stops_at_accesses {
+            if self.stops_at_accesses || self.vm.is_access_watched(address, last, is_write) {
                 return Err(EngineExit::Access { is_write, address, size, value });
             }
         }
