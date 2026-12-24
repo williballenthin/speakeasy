@@ -257,6 +257,25 @@ fn a_section_keeps_its_contents_without_a_view() {
 }
 
 #[test]
+fn a_named_section_exists_until_its_last_handle_closes() {
+    let create = |handle| {
+        json!(["call", handle, "kernel32!CreateFileMappingA", [0xffff_ffff_u32, 0, 4, 0, 0x1000, "name"]])
+    };
+    let results = run_steps(json!([
+        ["alloc", "name", encode_text("Local\\section")],
+        create("a"),
+        create("b"),
+        ["call", "r", "kernel32!CloseHandle", ["a"]],
+        create("c"),
+        ["call", "r", "kernel32!CloseHandle", ["b"]],
+        ["call", "r", "kernel32!CloseHandle", ["c"]],
+        create("d"),
+    ]));
+    let errors = [0, 1, 3, 6].map(|index: usize| results[index]["last_error"].as_u64().unwrap());
+    assert_eq!(errors, [0, 183, 183, 0]);
+}
+
+#[test]
 fn a_file_and_its_shared_view_have_the_same_contents() {
     let results = run_steps(json!([
         ["alloc", "name", encode_text("C:\\view.bin")],

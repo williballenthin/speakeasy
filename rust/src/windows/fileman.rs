@@ -543,6 +543,8 @@ impl FileManager {
 
     /// Open a new handle to the named file mapping. Returns None when no mapping has the name.
     pub fn open_mapping(emu: &mut WindowsEmulator, name: &str) -> Option<u64> {
+        // A mapping exists until its last handle closes and its last view is unmapped.
+        emu.fileman.mappings.retain(|mapping| mapping.is_shared() || !mapping.borrow().views.is_empty());
         let key = get_object_name_key(name);
         let has_name = |mapping: &&Shared<FileMap>| {
             let mapping = mapping.borrow();

@@ -3450,8 +3450,6 @@ impl Kernel32 {
         Self::GetSystemDirectory(emu, argv, ctx)
     }
 
-    /// Speakeasy does not look up a named mapping that exists. Each call makes a new mapping and sets the last error to
-    /// ERROR_SUCCESS, never to ERROR_ALREADY_EXISTS.
     #[apihook("CreateFileMapping", argc = 6)]
     fn CreateFileMapping(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<Option<u64>> {
         let &[hFile, _lpFileMappingAttributes, flProtect, dwMaximumSizeHigh, dwMaximumSizeLow, lpName] = argv
@@ -3476,6 +3474,9 @@ impl Kernel32 {
             if Pe::parse(&data).is_err() {
                 fail!(emu, ERROR_BAD_EXE_FORMAT, Some(0));
             }
+        }
+        if let Some(handle) = FileManager::open_mapping(emu, &name) {
+            fail!(emu, ERROR_ALREADY_EXISTS, Some(handle));
         }
         emu.set_last_error(windefs::ERROR_SUCCESS)?;
         Ok(FileManager::file_create_mapping(emu, hFile, Some(name), size, flProtect as u32))

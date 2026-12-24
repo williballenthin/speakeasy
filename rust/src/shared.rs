@@ -35,6 +35,11 @@ impl<T: ?Sized> Shared<T> {
         self.0.try_borrow_mut().ok()
     }
 
+    /// Test if another reference to the value exists.
+    pub fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+
     pub fn downgrade(&self) -> WeakShared<T> {
         WeakShared(Rc::downgrade(&self.0))
     }
