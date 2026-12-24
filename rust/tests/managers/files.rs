@@ -44,9 +44,16 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
                 return Ok(Value::Null);
             };
             match op {
-                "read" => return Ok(json!(FileManager::read_file(emu, &file, args.signed(1), 7)?)),
+                "read" => return Ok(json!(FileManager::read_file(emu, &file, args.signed(1) as u64, 7)?)),
                 "write" => FileManager::write_file(emu, &file, &args.bytes(1), 9, args.flag(2))?,
-                "seek" => file.borrow_mut().seek(args.signed(1), args.number(2) as u32)?,
+                "seek" => {
+                    let start = match args.number(2) {
+                        1 => file.borrow().tell(),
+                        2 => file.borrow_mut().get_size()?,
+                        _ => 0,
+                    };
+                    file.borrow_mut().seek(start.saturating_add_signed(args.signed(1)));
+                }
                 "append" => {
                     let append = file.borrow().append;
                     file.borrow_mut().append = !append;

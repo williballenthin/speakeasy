@@ -16,7 +16,7 @@ fn run_socket(emu: &mut WindowsEmulator, op: &str, args: &Args) -> Result<Value>
         "connect" => NetworkManager::connect(emu, &socket, args.text(1), args.number(2)),
         "bind" => NetworkManager::bind(emu, &socket, args.text(1), args.number(2)),
         "send" => NetworkManager::send(emu, &socket, &args.bytes(1)),
-        "recv" => return Ok(json!(NetworkManager::recv(emu, &socket, args.signed(1), args.flag(2))?)),
+        "recv" => return Ok(json!(NetworkManager::recv(emu, &socket, args.signed(1) as u64, args.flag(2))?)),
         _ => {
             let socket = NetworkManager::accept(emu, &socket)?;
             let socket = socket.borrow();
@@ -77,7 +77,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
             flags: args.number(4),
             ..Default::default()
         };
-        return Ok(json!(emu.netman.new_request(&session, params)?.borrow().get_handle()));
+        return Ok(json!(emu.netman.new_request(&session, params).borrow().get_handle()));
     }
     let Some(request) = emu.netman.get_wininet::<Shared<WininetRequest>>(handle) else { return Ok(other) };
     Ok(match op {
@@ -85,7 +85,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
             NetworkManager::send_request(emu, &request, args.optional_text(1).as_deref(), &args.bytes(2))?;
             Value::Null
         }
-        "response" => json!(request.borrow_mut().get_response()?.borrow_mut().read(args.signed(1))),
+        "response" => json!(request.borrow_mut().read_response(args.signed(1) as u64)?),
         "headers" => json!(request.borrow_mut().get_response_headers()?),
         _ => json!(request.borrow_mut().get_response_size()?),
     })

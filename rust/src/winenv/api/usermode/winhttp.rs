@@ -89,7 +89,7 @@ impl WinHttp {
             flags: dwFlags,
             ctx: 0,
         };
-        let req = emu.netman.new_request(&sess, params)?;
+        let req = emu.netman.new_request(&sess, params);
         let hdl = req.borrow().get_handle();
         Ok(hdl)
     }

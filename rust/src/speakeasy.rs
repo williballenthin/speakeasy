@@ -18,10 +18,10 @@ use crate::{
     errors::{EmuError, Result},
     memmgr::{MapOptions, MemMap},
     pe::Pe,
-    pyutil::{ntpath, pathlib::PureWindowsPath, repr_str},
     report::{FileManifestEntry, Report},
     report_types::model_dump_json,
     shared::Shared,
+    util::winpath,
     volumes::{apply_volumes, make_entry},
     windows::{
         fileman::File,
@@ -104,7 +104,7 @@ impl ShellcodeArch<'_> {
             Self::Name(name) => match name.to_lowercase().as_str() {
                 "x86" => Ok(ARCH_X86),
                 "x64" | "amd64" => Ok(ARCH_AMD64),
-                _ => bail!(Input, "Unsupported shellcode architecture: {}", repr_str(name)),
+                _ => bail!(Input, "Unsupported shellcode architecture: {name:?}"),
             },
         }
     }
@@ -164,7 +164,7 @@ pub(crate) fn describe_errno(error: &std::io::Error) -> String {
 
 /// Get the message of a host file error, with the number of the error and the path.
 pub(crate) fn describe_io_error(error: &std::io::Error, path: &str) -> String {
-    format!("{}: {}", describe_errno(error), repr_str(path))
+    format!("{}: {path:?}", describe_errno(error))
 }
 
 fn read_start_of_file(path: &str) -> Result<Vec<u8>> {
@@ -352,7 +352,7 @@ impl Speakeasy {
             return Ok(());
         };
 
-        let guest_cd = PureWindowsPath::new(&self.config.process.current_dir);
+        let guest_cd = winpath::normalize(&self.config.process.current_dir);
         let children = std::fs::read_dir(target_dir).map_err(|error| to_error(error, target_dir))?;
         let mut children: Vec<PathBuf> = children
             .map(|child| child.map(|child| child.path()))
@@ -369,7 +369,7 @@ impl Speakeasy {
             target_dir.display()
         );
         let entries = children.iter().map(|child| {
-            let emu_path = guest_cd.join(&child.file_name().unwrap_or_default().to_string_lossy());
+            let emu_path = winpath::join(&guest_cd, &child.file_name().unwrap_or_default().to_string_lossy());
             log::debug!("  {emu_path} -> {}", child.display());
             make_entry(&emu_path, child)
         });
@@ -792,7 +792,7 @@ impl Speakeasy {
             let mut file = file.borrow_mut();
             let entry = FileManifestEntry {
                 path: file.path.clone(),
-                file_name: ntpath::basename(&file.path).to_owned(),
+                file_name: winpath::basename(&file.path).to_owned(),
                 size: file.get_size()?,
                 sha256: file.get_hash()?,
             };

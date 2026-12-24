@@ -4,21 +4,21 @@ use speakeasy_macros::api_handler;
 use super::wininet::read_string_arg;
 use crate::{
     errors::Result,
-    pyutil::urllib::{ParseResult, urlparse},
+    util::url::Url,
     windows::{fileman::FileManager, netman::NetworkManager, winemu::WindowsEmulator},
     winenv::{api::api::ApiContext, defs::windows::windows as windefs},
 };
 
-/// Read the URL of a download, look up the name of its host, and return the parts of the URL.
-fn read_url(emu: &mut WindowsEmulator, ctx: &ApiContext, szURL: u64) -> Result<Option<ParseResult>> {
+/// Read the URL of a download, look up the name of its host, and return the path of the URL.
+fn read_url(emu: &mut WindowsEmulator, ctx: &ApiContext, szURL: u64) -> Result<String> {
     let Some(url) = read_string_arg(emu, ctx, "szURL", ctx.get_char_width(), szURL)? else {
-        return Ok(None);
+        return Ok(String::new());
     };
-    let parsed = urlparse(&url, "")?;
-    if let Some(hostname) = parsed.hostname().filter(|hostname| !hostname.is_empty()) {
-        NetworkManager::name_lookup(emu, &hostname);
+    let Url { host, path, .. } = Url::parse(&url);
+    if !host.is_empty() {
+        NetworkManager::name_lookup(emu, &host.trim_matches(['[', ']']).to_lowercase());
     }
-    Ok(Some(parsed))
+    Ok(path.to_owned())
 }
 
 pub struct Urlmon;
@@ -44,8 +44,7 @@ impl Urlmon {
             unreachable!()
         };
 
-        let parsed = read_url(emu, ctx, szURL)?;
-        let path = parsed.map(|parsed| parsed.path).unwrap_or_default();
+        let path = read_url(emu, ctx, szURL)?;
         let tail = path.rsplit('/').next().filter(|tail| !tail.is_empty()).unwrap_or("urlcache.bin");
         let cache_name = format!("C:\\Windows\\Temp\\{tail}");
 

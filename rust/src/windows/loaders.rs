@@ -15,9 +15,9 @@ use crate::{
     common::{PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
     errors::Result,
     pe::{Pe, get_section_name},
-    pyutil::{ntpath, posixpath, repr_str, rpartition},
     shared::Shared,
     string_enum,
+    util::winpath,
     winenv::arch::ARCH_X86,
 };
 
@@ -32,7 +32,7 @@ pub fn validate_forwarder(value: &str) -> Result<()> {
     if !value.is_ascii() {
         bail!(Value, "Non-ASCII forwarder");
     }
-    let (dll, _, symbol) = rpartition(value, ".");
+    let Some((dll, symbol)) = value.rsplit_once('.') else { bail!(Value, "Invalid forwarder target") };
     if dll.is_empty() || symbol.is_empty() || value.bytes().any(|c| c <= b' ' || c == 127) {
         bail!(Value, "Invalid forwarder target");
     }
@@ -425,7 +425,7 @@ impl RuntimeModule {
             stack_commit: image.stack_size,
             visible_in_peb: image.visible_in_peb,
             name: image.name.clone(),
-            file_stem: posixpath::splitext(ntpath::basename(&image.emu_path)).0.to_lowercase(),
+            file_stem: winpath::file_stem(&image.emu_path).to_lowercase(),
             sections: image.sections.clone(),
             loaded_data: None,
             image,
@@ -445,7 +445,7 @@ impl RuntimeModule {
     }
 
     pub fn get_base_name(&self) -> &str {
-        ntpath::basename(&self.emu_path)
+        winpath::basename(&self.emu_path)
     }
 
     pub fn get_ep(&self) -> u64 {
@@ -488,7 +488,7 @@ impl RuntimeModule {
 
 impl fmt::Display for RuntimeModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RuntimeModule({} at 0x{:x}, {})", repr_str(&self.image.name), self.base, self.image.source)
+        write!(f, "RuntimeModule('{}' at 0x{:x}, {})", self.image.name, self.base, self.image.source)
     }
 }
 

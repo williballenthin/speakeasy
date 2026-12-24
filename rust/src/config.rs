@@ -4,6 +4,7 @@
 //! field is the help text of its flag, and a field with `schemars(skip)` has no flag.
 use std::sync::LazyLock;
 
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use regex::Regex;
 use schemars::JsonSchema;
@@ -13,9 +14,9 @@ use smart_default::SmartDefault;
 
 use crate::{
     errors::{EmuError, Result},
-    pyutil::{datetime::DateTime, parse_int_with_prefix, repr_str},
     report_types::hex_int,
     string_enum,
+    util::parse_integer,
 };
 
 const DEFAULT_ENV: &[(&str, &str)] = &[
@@ -404,15 +405,9 @@ fn parse_default<T: DeserializeOwned>(value: Value) -> T {
 }
 
 /// Parse an ISO 8601 time with a time zone, such as 2026-10-31T15:15:00Z.
-pub fn parse_start_time(text: &str) -> Result<DateTime> {
-    let when = match text.strip_suffix('Z') {
-        Some(time) => DateTime::fromisoformat(&format!("{time}+00:00"))?,
-        None => DateTime::fromisoformat(text)?,
-    };
-    if when.utc_offset.is_none() {
-        crate::bail!(Value, "start time {} has no time zone", repr_str(text));
-    }
-    Ok(when)
+pub fn parse_start_time(text: &str) -> Result<DateTime<Utc>> {
+    let time = text.parse().map_err(|error| EmuError::Value(format!("start time {text:?}: {error}")))?;
+    Ok(time)
 }
 
 fn read_start_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -475,8 +470,7 @@ fn read_registry_values<'de, D: Deserializer<'de>>(
 ) -> Result<Vec<RegistryValueConfig>, D::Error> {
     let values = Vec::<RegistryValueConfig>::deserialize(deserializer)?;
     for (index, RegistryValueConfig { r#type, data, .. }) in values.iter().enumerate() {
-        if matches!(r#type, RegistryType::Dword | RegistryType::Qword) && parse_int_with_prefix(data).is_err()
-        {
+        if matches!(r#type, RegistryType::Dword | RegistryType::Qword) && parse_integer(data).is_none() {
             let message =
                 format!("the {type} data {data:?} of entry {index} is not a number, such as 3 or 0x3");
             return Err(D::Error::custom(message));

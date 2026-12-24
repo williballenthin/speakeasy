@@ -1,9 +1,11 @@
 //! The API handlers of ntoskrnl.exe.
 //!
 //! A Zw function and its Nt function have the same handler, because the emulator does not model `PreviousMode`.
+use chrono::{Datelike, Timelike};
 use speakeasy_macros::api_handler;
 
 use super::lznt1;
+
 use crate::{
     bail,
     emu_struct::EmuStruct,
@@ -12,10 +14,11 @@ use crate::{
     pe::Headers,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
-    pyutil::{datetime::DateTime, ntpath},
     report::{ErrorType, RunType},
     shared::Shared,
+    util::winpath,
     windows::{
+        common::get_datetime_from_filetime,
         fileman::{File, FileManager, OpenOptions},
         guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult, get_first_unmapped},
         kernel::DeviceOptions,
@@ -443,7 +446,10 @@ fn seek_to_byte_offset(emu: &mut WindowsEmulator, file: &Shared<File>, offset: u
         return Ok(());
     }
     let position = emu.read_u64(offset)? as i64;
-    if position >= 0 { file.borrow_mut().seek(position, 0) } else { Ok(()) }
+    if let Ok(position) = position.try_into() {
+        file.borrow_mut().seek(position);
+    }
+    Ok(())
 }
 
 fn write_io_status(emu: &mut WindowsEmulator, address: u64, status: u32, information: u64) -> Result<()> {
@@ -1728,12 +1734,9 @@ impl Ntoskrnl {
     // VOID RtlTimeToTimeFields(PLARGE_INTEGER Time, PTIME_FIELDS TimeFields);
     #[apihook("RtlTimeToTimeFields", argc = 2)]
     pub fn RtlTimeToTimeFields(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
-        /// The microseconds from 1601-01-01 to 1970-01-01.
-        const EPOCH_DIFFERENCE: i64 = 11_644_473_600_000_000;
         let &[Time, TimeFields] = argv else { unreachable!() };
         let quad = emu.read_u64(Time)?;
-        // The handler does not support a time after the year 9999.
-        let Ok(dt) = DateTime::from_unix_micros((quad / 10) as i64 - EPOCH_DIFFERENCE) else { return Ok(()) };
+        let Ok(dt) = get_datetime_from_filetime(quad) else { return Ok(()) };
         let mut tf = ntos::TIME_FIELDS::new(emu.ptr_size);
         tf.Year = dt.year() as u16;
         tf.Month = dt.month() as u16;
@@ -1742,8 +1745,7 @@ impl Ntoskrnl {
         tf.Minute = dt.minute() as u16;
         tf.Second = dt.second() as u16;
         tf.Milliseconds = (quad / 10000 % 1000) as u16;
-        // Sunday is 0.
-        tf.Weekday = ((dt.weekday() + 1) % 7) as u16;
+        tf.Weekday = dt.weekday().num_days_from_sunday() as u16;
         write_struct(emu, TimeFields, &tf)
     }
 
@@ -2993,7 +2995,7 @@ impl Ntoskrnl {
                 section.borrow_mut().add_view(buf, offset, size, access);
             }
             let file_name = file.map(|file| {
-                let file_name = ntpath::basename(&file.borrow().path).replace('.', "_");
+                let file_name = winpath::basename(&file.borrow().path).replace('.', "_");
                 format!("{file_name}.")
             });
             if let Some(map) = emu.get_address_map(buf) {

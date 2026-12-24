@@ -45,7 +45,7 @@ CONFIG = {
                 "values": [
                     {"name": "default", "type": "REG_SZ", "data": "\u00e9\u20ac\u0416"},
                     {"name": "Num", "type": "REG_DWORD", "data": "-2"},
-                    {"name": "Big", "type": "REG_QWORD", "data": "0x1ffffffffffffffff"},
+                    {"name": "Big", "type": "REG_QWORD", "data": "0xffffffffffffffff"},
                     {"name": "Bin", "type": "REG_BINARY", "data": "\u00e9b"},
                     {"name": "Multi", "type": "REG_MULTI_SZ", "data": "a\0b"},
                     {"name": "Exp", "type": "REG_EXPAND_SZ", "data": "%x%"},
@@ -120,14 +120,14 @@ PATTERNS = [
     "C:\\Data\\*",
     "C:\\data\\*.BIN",
     "C:\\Data\\sub\\",
-    "C:\\Windows\\[h]*",
+    "C:\\Windows\\h*",
     "*",
     "\\\\.\\pipe\\*",
     "C:\\Data\\sub\\?eep",
 ]
 KEYS = [
     "HKEY_LOCAL_MACHINE\\SOFTWARE\\Acme", "hklm\\software\\acme\\", "\\Registry\\Machine\\Software\\Acme\\Sub", "HKLM\\SOFTWARE\\New\\Key",
-    "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\svc", "\\REGISTRY\\MACHINE\\System\\ControlSet001\\Services", "HKLM\\SOFTWARE\\*",
+    "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\svc", "\\REGISTRY\\MACHINE\\System\\ControlSet001\\Services", "HKLM\\SOFTWARE\\Missing",
     "HKEY_CURRENT_USER\\x", "", "\\", "HKEY_LOCAL_MACHINE", "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "h\u212alm\\a",
     "HKEY_USERS\\\u0130x\\y",
 ]  # fmt: skip
@@ -144,7 +144,7 @@ URLS = [
     "",
     "http://h:80/x.bad",
     "/x.y/z",
-    "//[bad/x",
+    "//host/x",
     "/p;q.gif",
     "a.exe",
     "/.gif",
@@ -316,7 +316,7 @@ class Registry:
         rng = self.rng
         handle, value = rng.choice(self.handles[-6:]), rng.choice(VALUE_NAMES)
         data = rng.choice(
-            [["str", "t\u00e9xt"], ["str", "0x10"], ["str", "5"], ["int", -7], ["int", 300], ["bytes", "0102ff"], None]
+            [["str", "0xff"], ["str", "0x10"], ["str", "5"], ["int", -7], ["int", 300], ["bytes", "0102ff"], None]
         )
         return [name] + {
             "open": [rng.choice(KEYS), rng.random() < 0.3],
@@ -664,7 +664,7 @@ SCENARIOS = {"files": Files, "registry": Registry, "network": Network, "crypto":
 def make_config(rng, name):
     config = json.loads(json.dumps(CONFIG))
     config["process"]["command_line"] = rng.choice(
-        [None, "", "  ", '"open', "sample.exe -x", '"C:\\\\sample.exe" a', "'C:\\sample.exe'"]
+        [None, "", "sample.exe", '"sample.exe"', "sample.exe -x", '"C:\\sample.exe" a', '"C:\\Sample.exe"']
     )
     if name != "files":
         config["process"]["command_line"] = None

@@ -1,9 +1,8 @@
 //! The API handlers of kernel32.dll.
 use std::collections::HashMap;
 
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike, Utc};
 use indexmap::IndexMap;
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use speakeasy_macros::api_handler;
 
 use crate::{
@@ -15,8 +14,8 @@ use crate::{
     pe::Pe,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
-    pyutil::{datetime::DateTime, ntpath, parse_int, posixpath, repr_str, to_decimal},
     shared::Shared,
+    util::{text, winpath},
     windows::{
         api_registry::{SymbolRef, module_name},
         common as winemu,
@@ -202,7 +201,7 @@ fn get_raw_smbios_data() -> Vec<u8> {
 /// Compare two resource types or names as Windows does: integer IDs by value, strings without case.
 fn is_same_res_identifier(a: &ResourceIdentifier, b: &ResourceId) -> bool {
     match (a, b) {
-        (ResourceIdentifier::Id(a), ResourceId::Id(b)) => *a == i128::from(*b),
+        (ResourceIdentifier::Id(a), ResourceId::Id(b)) => *a == u64::from(*b),
         (ResourceIdentifier::Name(a), ResourceId::Name(b)) => a.to_uppercase() == b.to_uppercase(),
         _ => false,
     }
@@ -272,7 +271,7 @@ pub fn get_system_time(emu: &mut WindowsEmulator) -> Result<u64> {
 /// Advance the tick count by 1 ms and return the local time.
 ///
 /// The time zone that GetTimeZoneInformation reports has no bias.
-pub fn get_local_time(emu: &mut WindowsEmulator) -> Result<DateTime> {
+pub fn get_local_time(emu: &mut WindowsEmulator) -> Result<DateTime<Utc>> {
     winemu::get_datetime_from_filetime(get_system_time(emu)?)
 }
 
@@ -315,7 +314,7 @@ pub fn get_system_time_struct(emu: &WindowsEmulator, quad: u64) -> Result<k32def
     let dt = winemu::get_datetime_from_filetime(quad)?;
     st.wYear = dt.year() as u16;
     st.wMonth = dt.month() as u16;
-    st.wDayOfWeek = ((dt.weekday() + 1) % 7) as u16;
+    st.wDayOfWeek = dt.weekday().num_days_from_sunday() as u16;
     st.wDay = dt.day() as u16;
     st.wHour = dt.hour() as u16;
     st.wMinute = dt.minute() as u16;
@@ -324,11 +323,22 @@ pub fn get_system_time_struct(emu: &WindowsEmulator, quad: u64) -> Result<k32def
     Ok(st)
 }
 
+fn get_date(st: &k32defs::SYSTEMTIME) -> Option<NaiveDate> {
+    // The first and the last year of a FILETIME that Windows converts.
+    let year = Some(st.wYear).filter(|year| (1601..=30827).contains(year))?;
+    NaiveDate::from_ymd_opt(year.into(), st.wMonth.into(), st.wDay.into())
+}
+
 /// Get the time of a SYSTEMTIME, or `None` if a field is out of range.
-fn get_datetime(st: &k32defs::SYSTEMTIME) -> Option<DateTime> {
-    let date = [st.wYear, st.wMonth, st.wDay].map(u32::from);
-    let time = [st.wHour, st.wMinute, st.wSecond].map(u32::from);
-    DateTime::new(date, time, u32::from(st.wMilliseconds) * 1000).ok()
+fn get_datetime(st: &k32defs::SYSTEMTIME) -> Option<DateTime<Utc>> {
+    let millisecond = Some(st.wMilliseconds).filter(|millisecond| *millisecond < 1000)?;
+    let time = get_date(st)?.and_hms_milli_opt(
+        st.wHour.into(),
+        st.wMinute.into(),
+        st.wSecond.into(),
+        millisecond.into(),
+    )?;
+    Some(time.and_utc())
 }
 
 fn get_filetime_struct(emu: &WindowsEmulator, time: u64) -> k32defs::FILETIME {
@@ -646,15 +656,6 @@ fn virtual_protect(
     Ok(1)
 }
 
-/// Whether a character has the Unicode property of a digit, but no decimal value, for example a superscript.
-fn is_other_digit(c: char) -> bool {
-    matches!(u32::from(c),
-        0xb2..=0xb3 | 0xb9 | 0x1369..=0x1371 | 0x19da | 0x2070 | 0x2074..=0x2079 | 0x2080..=0x2089
-        | 0x2460..=0x2468 | 0x2474..=0x247c | 0x2488..=0x2490 | 0x24ea | 0x24f5..=0x24fd | 0x24ff
-        | 0x2776..=0x277e | 0x2780..=0x2788 | 0x278a..=0x2792 | 0x10a40..=0x10a43 | 0x10e60..=0x10e68
-        | 0x11052..=0x1105a | 0x1f100..=0x1f10a)
-}
-
 /// Expand the inserts and escapes of a message definition.
 ///
 /// Return `None` for a definition that ends with a lone % or has inserts but no arguments.
@@ -690,14 +691,9 @@ fn expand_message(
         match esc {
             '1'..='9' if !ignore => {
                 let mut number = u64::from(esc) - u64::from('0');
-                if let Some(next) = chars.clone().next() {
-                    if is_other_digit(next) {
-                        bail!(Value, "invalid literal for int() with base 10: '{next}'");
-                    }
-                    if let Some(digit) = to_decimal(next) {
-                        number = number * 10 + u64::from(digit);
-                        chars.next();
-                    }
+                if let Some(digit) = chars.clone().next().and_then(|next| next.to_digit(10)) {
+                    number = number * 10 + u64::from(digit);
+                    chars.next();
                 }
                 let mut spec = "s";
                 if let Some((format, rest)) =
@@ -802,7 +798,8 @@ fn compare_locale_strings(
 ///
 /// Return `None` when the path has no drive letter or the drive is not known.
 fn get_final_path(emu: &WindowsEmulator, path: &str, flags: u64) -> Option<String> {
-    let (drive, rest) = ntpath::splitdrive(path);
+    let drive = winpath::get_drive(path);
+    let rest = &path[drive.len()..];
     if drive.chars().count() != 2 || !rest.starts_with('\\') {
         return None;
     }
@@ -963,7 +960,7 @@ fn map_view(emu: &mut WindowsEmulator, argv: &[u64], base_address: u64) -> Resul
         if bytes_to_map != 0 {
             data.truncate(usize::try_from(bytes_to_map).unwrap_or(usize::MAX));
         }
-        let fname = ntpath::basename(&file.borrow().path).replace('.', "_");
+        let fname = winpath::basename(&file.borrow().path).replace('.', "_");
 
         // SEC_IMAGE maps the file as an image, and not as the bytes of the file.
         if prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0 {
@@ -1052,18 +1049,6 @@ fn read_file_names(
     Ok(Some((existing_name, new_name)))
 }
 
-/// Get the size argument of a file read. A read at the end of the file accepts each size.
-fn get_read_size(file: &Shared<File>, size: u64) -> Result<i64> {
-    if let Ok(size) = i64::try_from(size) {
-        return Ok(size);
-    }
-    let mut file = file.borrow_mut();
-    if file.is_null_device() || file.tell() == file.get_size()? {
-        return Ok(0);
-    }
-    Err(EmuError::Value("cannot fit 'int' into an index-sized integer".to_owned()))
-}
-
 /// Move the file pointer by `distance` from the start point of a method, and return the new position, or `None` with
 /// the last error set for a position before the start of the file.
 fn move_file_pointer(
@@ -1077,16 +1062,11 @@ fn move_file_pointer(
         Ok(windefs::FILE_END) => file.borrow_mut().get_size()?,
         _ => 0,
     };
-    let offset = i128::from(distance) + i128::from(start);
-    if offset < 0 {
-        fail!(emu, ERROR_NEGATIVE_SEEK, None);
-    }
-    let Ok(offset) = i64::try_from(offset) else {
-        bail!(Value, "Python int too large to convert to C ssize_t");
-    };
-    let mut file = file.borrow_mut();
-    file.seek(offset, windefs::FILE_BEGIN)?;
-    Ok(Some(file.tell()))
+    // A position is a signed 64-bit integer.
+    let offset = start.checked_add_signed(distance).filter(|offset| i64::try_from(*offset).is_ok());
+    let Some(offset) = offset else { fail!(emu, ERROR_NEGATIVE_SEEK, None) };
+    file.borrow_mut().seek(offset);
+    Ok(Some(offset))
 }
 
 fn create_event(
@@ -1468,13 +1448,8 @@ fn is_large_address_aware(emu: &mut WindowsEmulator) -> Result<bool> {
 }
 
 /// Get the number of the atom of a string such as `#123`, or `None` if the string is a name.
-fn get_integer_atom(s: &str) -> Result<Option<u64>> {
-    let Some(digits) = s.strip_prefix('#') else { return Ok(None) };
-    let number = parse_int(digits, 10)?;
-    if number >= ATOM_RESERVED.into() {
-        return Ok(None);
-    }
-    Ok((number & BigInt::from(u64::MAX)).to_u64())
+fn get_integer_atom(s: &str) -> Option<u64> {
+    s.strip_prefix('#')?.parse().ok().filter(|number| *number < ATOM_RESERVED)
 }
 
 /// Get the low 64 bits of the quotient of two integers as a double-precision division rounds it, without its fraction.
@@ -1524,22 +1499,83 @@ fn get_short_name(name: &str) -> String {
     short
 }
 
-/// Read the format of GetDateFormat or GetTimeFormat, and replace its pictures with the directives of `strftime`.
+/// Read the format of GetDateFormat or GetTimeFormat.
 fn read_time_format(
     emu: &mut WindowsEmulator,
     ctx: &ApiContext,
     lpFormat: u64,
     default: &str,
-    pictures: &[(&str, &str)],
 ) -> Result<String> {
-    let mut format = default.to_owned();
-    if lpFormat != 0 {
-        format = emu.read_mem_string(lpFormat, ctx.get_char_width(), 0)?;
-        if !format.is_empty() {
-            ctx.arg("lpFormat").set_display(&format);
+    if lpFormat == 0 {
+        return Ok(default.to_owned());
+    }
+    let format = emu.read_mem_string(lpFormat, ctx.get_char_width(), 0)?;
+    if !format.is_empty() {
+        ctx.arg("lpFormat").set_display(&format);
+    }
+    Ok(format)
+}
+
+/// Replace the pictures of a format such as `ddd, dd MMM yyyy`, and remove the quotes around literal text.
+///
+/// `render` gets the letter of a picture and the number of letters. It returns `None` for a letter that is not a picture.
+fn render_time_pictures(format: &str, render: impl Fn(char, usize) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            // In quoted text, two quotes are one quote.
+            while let Some(c) = chars.next() {
+                if c == '\'' && chars.next_if_eq(&'\'').is_none() {
+                    break;
+                }
+                out.push(c);
+            }
+            continue;
+        }
+        let mut count = 1;
+        while chars.next_if_eq(&c).is_some() {
+            count += 1;
+        }
+        match render(c, count) {
+            Some(text) => out += &text,
+            None => out.extend(std::iter::repeat_n(c, count)),
         }
     }
-    Ok(pictures.iter().fold(format, |format, (picture, directive)| format.replace(picture, directive)))
+    out
+}
+
+fn render_date_picture(date: NaiveDate, letter: char, count: usize) -> Option<String> {
+    let directive = match (letter, count) {
+        ('d', 1) => "%-d",
+        ('d', 2) => "%d",
+        ('d', 3) => "%a",
+        ('d', _) => "%A",
+        ('M', 1) => "%-m",
+        ('M', 2) => "%m",
+        ('M', 3) => "%b",
+        ('M', _) => "%B",
+        ('y', 1) => "%-y",
+        ('y', 2) => "%y",
+        ('y', _) => return Some(date.year().to_string()),
+        _ => return None,
+    };
+    Some(date.format(directive).to_string())
+}
+
+fn render_time_picture(time: NaiveTime, letter: char, count: usize) -> Option<String> {
+    let number = match letter {
+        'h' => time.hour12().1,
+        'H' => time.hour(),
+        'm' => time.minute(),
+        's' => time.second(),
+        't' => {
+            let marker = if time.hour() < 12 { "AM" } else { "PM" };
+            return Some(marker[..count.min(2)].to_owned());
+        }
+        _ => return None,
+    };
+    Some(if count == 1 { number.to_string() } else { format!("{number:02}") })
 }
 
 /// Write the result of GetDateFormat or GetTimeFormat, and return its length with the terminator.
@@ -1954,7 +1990,7 @@ impl Kernel32 {
         ctx.arg("flProtect").set_display(decode(&PAGE_PROTECTION_FLAGS::TABLE, flProtect));
         let tag = format!(
             "api.VirtualAllocEx.{}.{}",
-            ntpath::basename(&proc_path).replace('.', "_"),
+            winpath::basename(&proc_path).replace('.', "_"),
             obj.borrow().pid()
         );
         let (status, buf, _) = api::allocate_virtual_memory(
@@ -2053,7 +2089,7 @@ impl Kernel32 {
         let Some(proc_obj) = get_process(emu, hProcess) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
         let path = proc_obj.borrow().path.clone();
         ctx.arg("hProcess").set_display(&path);
-        let run_name = is_remote.then(|| ntpath::basename(&path));
+        let run_name = is_remote.then(|| winpath::basename(&path));
         let evt_type = if is_remote { EventType::ThreadInject } else { EventType::ThreadCreate };
         start_thread(emu, &proc_obj, lpStartAddress, lpParameter, lpThreadId, run_name, false, evt_type)
     }
@@ -2328,7 +2364,7 @@ impl Kernel32 {
         let &[lpSystemTime, lpFileTime] = argv else { unreachable!() };
         let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
         emu.mem_cast(&mut st, lpSystemTime)?;
-        let Some(dt) = get_datetime(&st).filter(|dt| dt.year() >= 1601) else {
+        let Some(dt) = get_datetime(&st) else {
             fail!(emu, ERROR_INVALID_PARAMETER, false);
         };
         api::write_qword(emu, lpFileTime, winemu::get_filetime(&dt) as u64)?;
@@ -2584,14 +2620,14 @@ impl Kernel32 {
             let mut path = lib.replace('/', "\\");
             if path.ends_with('.') {
                 path.pop();
-            } else if ntpath::splitext(&path).1.is_empty() {
+            } else if winpath::split_extension(&path).1.is_empty() {
                 path.push_str(".dll");
             }
             let path = path.to_lowercase();
             return Ok(find(&|emu_path| emu_path.to_lowercase() == path));
         }
-        let sname = winemu::normalize_dll_name(posixpath::splitext(&lib).0).to_lowercase();
-        Ok(find(&|emu_path| posixpath::splitext(ntpath::basename(emu_path)).0.to_lowercase() == sname))
+        let sname = winemu::normalize_dll_name(winpath::file_stem(&lib)).to_lowercase();
+        Ok(find(&|emu_path| winpath::file_stem(emu_path).to_lowercase() == sname))
     }
 
     #[apihook("GetProcAddress", argc = 2)]
@@ -3083,7 +3119,7 @@ impl Kernel32 {
             return Ok(0);
         }
         let name = emu.read_mem_string(lpFileName, cw, 0)?;
-        let base_name = ntpath::basename(&name);
+        let base_name = winpath::basename(&name);
         let length = count_chars(&name);
         if lpBuffer == 0 || nBufferLength < length + 1 {
             return Ok(length + 1);
@@ -3844,12 +3880,11 @@ impl Kernel32 {
         let Some(file) = emu.get_handle_object::<Shared<File>>(hFile) else {
             fail!(emu, ERROR_INVALID_HANDLE, false);
         };
-        let size = get_read_size(&file, nNumberOfBytesToRead)?;
         let is_pipe = file.borrow().is_pipe();
         let data = if is_pipe || lpBuffer == 0 {
-            file.borrow_mut().get_data(size, false)?
+            file.borrow_mut().get_data(nNumberOfBytesToRead)?
         } else {
-            FileManager::read_file(emu, &file, size, lpBuffer)?
+            FileManager::read_file(emu, &file, nNumberOfBytesToRead, lpBuffer)?
         };
         if lpBuffer != 0 && !(is_pipe && data.is_empty()) {
             api::mem_write(emu, lpBuffer, &data)?;
@@ -4248,7 +4283,7 @@ impl Kernel32 {
         let cw = ctx.get_char_width();
         if lpBuffer != 0 && nNumberOfCharsToWrite != 0 {
             let data = emu.mem_read(lpBuffer, nNumberOfCharsToWrite.saturating_mul(cw as u64) as usize)?;
-            ctx.arg("lpBuffer").set_display(repr_str(&api::decode_string(&data, cw)?));
+            ctx.arg("lpBuffer").set_display(text::quote(&api::decode_string(&data, cw)?));
         }
         if lpNumberOfCharsWritten != 0 {
             api::write_dword(emu, lpNumberOfCharsWritten, nNumberOfCharsToWrite as u32)?;
@@ -5040,7 +5075,7 @@ impl Kernel32 {
         let &[lpRootPathName] = argv else { unreachable!() };
         let mut name = if lpRootPathName == 0 {
             // A NULL path means the root of the current directory.
-            format!("{}\\", ntpath::splitdrive(&emu.get_cd()).0)
+            format!("{}\\", winpath::get_drive(&emu.get_cd()))
         } else {
             let name = emu.read_mem_string(lpRootPathName, ctx.get_char_width(), 0)?;
             if !name.is_empty() {
@@ -5219,7 +5254,7 @@ impl Kernel32 {
             fail!(emu, ERROR_INVALID_PARAMETER, 0);
         }
         ctx.arg("lpString").set_display(&s);
-        match get_integer_atom(&s)? {
+        match get_integer_atom(&s) {
             Some(atom) => Ok(atom),
             None => Ok(add_local_atom(emu, &s)),
         }
@@ -5233,7 +5268,7 @@ impl Kernel32 {
             fail!(emu, ERROR_INVALID_PARAMETER, 0);
         }
         ctx.arg("lpString").set_display(&s);
-        if let Some(atom) = get_integer_atom(&s)? {
+        if let Some(atom) = get_integer_atom(&s) {
             return Ok(atom);
         }
         let Some(atom) = find_local_atom(emu, &s) else { fail!(emu, ERROR_FILE_NOT_FOUND, 0) };
@@ -5507,24 +5542,20 @@ impl Kernel32 {
         Ok(1)
     }
 
-    /// The handler knows only the pictures of a format such as `ddd, dd MMM yyyy`.
     #[apihook("GetDateFormat", argc = 6)]
     fn GetDateFormat(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
-        const PICTURES: &[(&str, &str)] =
-            &[("ddd", "%a"), ("dd", "%d"), ("MMM", "%b"), ("MM", "%m"), ("yyyy", "%Y")];
         let &[Locale, _dwFlags, lpDate, lpFormat, lpDateStr, cchDate] = argv else { unreachable!() };
         ctx.arg("Locale").set_display(decode(&LCID::TABLE, Locale));
-        let format = read_time_format(emu, ctx, lpFormat, "MM/dd/yyyy", PICTURES)?;
+        let format = read_time_format(emu, ctx, lpFormat, "MM/dd/yyyy")?;
         let date = if lpDate != 0 {
             let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
-            emu.mem_cast(&mut st, lpDate)
-                .and_then(|()| DateTime::new([st.wYear, st.wMonth, st.wDay].map(u32::from), [0; 3], 0))
+            emu.mem_cast(&mut st, lpDate).ok().and_then(|()| get_date(&st))
         } else {
-            get_local_time(emu)
-                .and_then(|time| DateTime::new([time.year(), time.month(), time.day()], [0; 3], 0))
+            Some(get_local_time(emu)?.date_naive())
         };
-        let Ok(date) = date else { fail!(emu, ERROR_INVALID_PARAMETER, 0) };
-        write_time_text(emu, ctx, "lpDateStr", &date.strftime(&format), lpDateStr, cchDate)
+        let Some(date) = date else { fail!(emu, ERROR_INVALID_PARAMETER, 0) };
+        let text = render_time_pictures(&format, |letter, count| render_date_picture(date, letter, count));
+        write_time_text(emu, ctx, "lpDateStr", &text, lpDateStr, cchDate)
     }
 
     #[apihook("DeviceIoControl", argc = 8)]
@@ -5573,25 +5604,22 @@ impl Kernel32 {
         }
     }
 
-    /// The handler knows only the pictures `hh`, `HH`, `mm` and `ss`.
     #[apihook("GetTimeFormat", argc = 6)]
     fn GetTimeFormat(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
-        const PICTURES: &[(&str, &str)] = &[("hh", "%I"), ("HH", "%H"), ("mm", "%M"), ("ss", "%S")];
-        const DATE: [u32; 3] = [1900, 1, 1];
         let &[Locale, _dwFlags, lpTime, lpFormat, lpTimeStr, cchTime] = argv else { unreachable!() };
         ctx.arg("Locale").set_display(decode(&LCID::TABLE, Locale));
-        let format = read_time_format(emu, ctx, lpFormat, "hh:mm:ss", PICTURES)?;
+        let format = read_time_format(emu, ctx, lpFormat, "hh:mm:ss")?;
         let time = if lpTime != 0 {
             let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
             emu.mem_cast(&mut st, lpTime)
-                .and_then(|()| DateTime::new(DATE, [st.wHour, st.wMinute, st.wSecond].map(u32::from), 0))
+                .ok()
+                .and_then(|()| NaiveTime::from_hms_opt(st.wHour.into(), st.wMinute.into(), st.wSecond.into()))
         } else {
-            get_local_time(emu).and_then(|time| {
-                DateTime::new(DATE, [time.hour(), time.minute(), time.second()], time.microsecond())
-            })
+            Some(get_local_time(emu)?.time())
         };
-        let Ok(time) = time else { fail!(emu, ERROR_INVALID_PARAMETER, 0) };
-        write_time_text(emu, ctx, "lpTimeStr", &time.strftime(&format), lpTimeStr, cchTime)
+        let Some(time) = time else { fail!(emu, ERROR_INVALID_PARAMETER, 0) };
+        let text = render_time_pictures(&format, |letter, count| render_time_picture(time, letter, count));
+        write_time_text(emu, ctx, "lpTimeStr", &text, lpTimeStr, cchTime)
     }
 
     #[apihook("FlushFileBuffers", argc = 1)]

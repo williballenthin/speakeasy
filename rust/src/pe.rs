@@ -28,7 +28,7 @@ use object::{
 use crate::{
     bail,
     errors::Result,
-    pyutil::ntpath,
+    util::winpath,
     windows::loaders::{
         BaseRelocation, ExportEntry, ExportKind, IMAGE_REL_BASED_ABSOLUTE, ImportEntry, ImportSource,
         ModuleType, ResourceEntry, ResourceId, validate_forwarder,
@@ -419,7 +419,7 @@ impl Pe {
     ) {
         let ptr_size = self.headers.get_ptr_size();
         let dll = read_string(&self.mapped, name).and_then(decode_dll_name);
-        let dll = dll.as_deref().map(|dll| ntpath::splitext(dll).0).filter(|dll| !dll.is_empty());
+        let dll = dll.as_deref().map(|dll| winpath::split_extension(dll).0).filter(|dll| !dll.is_empty());
         let Some(dll) = dll else {
             return log_malformed(&format!("{source} import descriptor"), "Invalid imported DLL name");
         };

@@ -3,16 +3,14 @@ use std::collections::HashSet;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use indexmap::IndexMap;
-use num_traits::ToPrimitive;
 
 use crate::bail;
 use crate::config::{OsVersionConfig, RegistryConfig};
 use crate::errors::Result;
 use crate::profiler::AccessDetails;
 use crate::profiler_events::EventType;
-use crate::pyutil::fnmatch::fnmatch;
-use crate::pyutil::parse_int_with_prefix;
 use crate::shared::Shared;
+use crate::util::parse_integer;
 use crate::windows::objman::Object;
 use crate::windows::winemu::WindowsEmulator;
 use crate::winenv::codepage::encode_ansi;
@@ -121,8 +119,10 @@ impl RegValue {
                 bail!(Registry, "Invalid registry value expected string")
             }
             (REG_DWORD | REG_QWORD, RegData::Str(text)) => {
-                let number = parse_int_with_prefix(&text)? & num_bigint::BigInt::from(u128::MAX);
-                RegData::Int(number.to_u128().unwrap_or_default() as i128)
+                let Some(number) = parse_integer(&text) else {
+                    bail!(Value, "the registry data {text:?} is not a 64-bit integer")
+                };
+                RegData::Int(number)
             }
             (REG_DWORD | REG_QWORD, data @ RegData::Int(_)) => data,
             (REG_DWORD | REG_QWORD, _) => RegData::None,
@@ -296,7 +296,7 @@ impl RegistryManager {
 
     pub fn get_key_from_path(&self, path: &str) -> Option<Shared<RegKey>> {
         let path = self.normalize_reg_path(path).to_lowercase();
-        self.keys.iter().find(|key| fnmatch(&key.borrow().path.to_lowercase(), &path)).cloned()
+        self.keys.iter().find(|key| key.borrow().path.to_lowercase() == path).cloned()
     }
 
     /// Get the paths of the known keys and of the config keys that the guest did not delete.

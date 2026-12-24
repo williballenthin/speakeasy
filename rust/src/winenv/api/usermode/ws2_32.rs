@@ -67,15 +67,6 @@ fn htons(port: u64) -> Result<u16> {
     }
 }
 
-/// Get the size argument of a read from a received buffer.
-///
-/// # Errors
-/// `Value`: if the size does not fit in a signed 64-bit integer.
-pub(crate) fn get_read_size(size: u64) -> Result<i64> {
-    i64::try_from(size)
-        .map_err(|_| EmuError::Value("cannot fit 'int' into an index-sized integer".to_owned()))
-}
-
 /// Read the address and the port of a sockaddr_in.
 pub(crate) fn read_sockaddr(emu: &mut WindowsEmulator, address: u64) -> Result<(String, u64)> {
     let mut sockaddr = wstypes::sockaddr_in::new(emu.ptr_size);
@@ -109,17 +100,9 @@ fn write_sockaddr(emu: &mut WindowsEmulator, name: u64, namelen: u64, host: &str
 }
 
 /// Parse a service name that is a number.
-///
-/// # Errors
-/// `Value`: if the name has a numeric character that is not a decimal digit, such as a superscript, or if it has more
-/// than 4300 digits.
-fn parse_port(service_name: &str) -> Result<Option<u64>> {
-    let is_numeric = |c: char| c.is_ascii_digit() || "²³¹¼½¾".contains(c);
-    if service_name.is_empty() || !service_name.chars().all(is_numeric) {
-        return Ok(None);
-    }
-    let port = crate::pyutil::parse_int(service_name, 10)?;
-    Ok(Some(u64::try_from(port).unwrap_or(u64::MAX)))
+fn parse_port(service_name: &str) -> Option<u64> {
+    let is_number = !service_name.is_empty() && service_name.bytes().all(|c| c.is_ascii_digit());
+    is_number.then(|| service_name.parse().unwrap_or(u64::MAX))
 }
 
 pub struct Ws2_32;
@@ -475,7 +458,7 @@ impl Ws2_32 {
         let peek = flags & u64::from(winsock::MSG_PEEK) != 0;
 
         let Some(sock) = get_socket(emu, s)? else { return Ok(winsock::SOCKET_ERROR.into()) };
-        let data = NetworkManager::recv(emu, &sock, get_read_size(blen)?, peek)?;
+        let data = NetworkManager::recv(emu, &sock, blen, peek)?;
 
         api::mem_write(emu, buf, &data)?;
 
@@ -502,7 +485,7 @@ impl Ws2_32 {
         }
 
         let peek = flags & u64::from(winsock::MSG_PEEK) != 0;
-        let data = NetworkManager::recv(emu, &sock, get_read_size(blen)?, peek)?;
+        let data = NetworkManager::recv(emu, &sock, blen, peek)?;
         if data.is_empty() {
             emu.set_last_error(winsock::WSAEWOULDBLOCK)?;
             return Ok(winsock::SOCKET_ERROR.into());
@@ -557,7 +540,7 @@ impl Ws2_32 {
         if pServiceName != 0 {
             let service_name = api::read_string(emu, pServiceName)?;
             ctx.arg("pServiceName").set_display(&service_name);
-            if let Some(number) = parse_port(&service_name)? {
+            if let Some(number) = parse_port(&service_name) {
                 port = number;
             } else if let Some(number) = get_value(winsock::SERVICE_PORTS, service_name.as_str()) {
                 port = number.into();

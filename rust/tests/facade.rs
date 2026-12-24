@@ -267,7 +267,7 @@ fn an_object_takes_one_input_of_a_supported_kind() {
     let error = se.load_module(None, Some(b"not a PE".to_vec()), None).unwrap_err();
     assert_eq!(error.to_string(), "Target file is not a PE");
     let error = se.load_shellcode(None, "arm", Some(vec![0xC3]), None).unwrap_err();
-    assert_eq!(error.to_string(), "Unsupported shellcode architecture: 'arm'");
+    assert_eq!(error.to_string(), "Unsupported shellcode architecture: \"arm\"");
     se.load_shellcode(None, "AMD64", Some(vec![0xC3]), None).unwrap();
     let error = se.load_shellcode(None, "x86", Some(vec![0xC3]), None).unwrap_err();
     assert_eq!(error.to_string(), "An input is already loaded; use a new Speakeasy object for each input");

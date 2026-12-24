@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{FileEntry, FileEntryFullPath, SpeakeasyConfig};
 use crate::errors::Result;
-use crate::pyutil::{pathlib::PureWindowsPath, repr_str};
+use crate::util::winpath;
 
 /// Parse a `host_path:guest_path` volume specification.
 ///
 /// Each path can start with a Windows drive letter, for example `C:\samples:C:\guest`. The separator is the first
 /// `:` after the drive letter of the host path.
-pub fn parse_volume_spec(spec: &str) -> Result<(PathBuf, PureWindowsPath)> {
+pub fn parse_volume_spec(spec: &str) -> Result<(PathBuf, String)> {
     if spec.is_empty() {
         crate::bail!(Value, "Empty volume specification");
     }
@@ -20,23 +20,23 @@ pub fn parse_volume_spec(spec: &str) -> Result<(PathBuf, PureWindowsPath)> {
         _ => 0,
     };
     let Some(index) = spec[start..].find(':').map(|index| start + index) else {
-        crate::bail!(Value, "Invalid volume spec (missing ':' separator): {}", repr_str(spec));
+        crate::bail!(Value, "Invalid volume spec (missing ':' separator): {spec:?}");
     };
     let (host, guest) = (&spec[..index], &spec[index + 1..]);
     if host.is_empty() {
-        crate::bail!(Value, "Empty host path in volume spec: {}", repr_str(spec));
+        crate::bail!(Value, "Empty host path in volume spec: {spec:?}");
     }
     if guest.is_empty() {
-        crate::bail!(Value, "Empty guest path in volume spec: {}", repr_str(spec));
+        crate::bail!(Value, "Empty guest path in volume spec: {spec:?}");
     }
-    Ok((PathBuf::from(host), PureWindowsPath::new(guest)))
+    Ok((PathBuf::from(host), winpath::normalize(guest)))
 }
 
 /// Convert a volume to file entries with the mode `full_path`.
 ///
 /// If `host_path` is a file, this gives one entry. If it is a directory, each file below it gives an entry with the
 /// relative path below `guest_path`.
-pub fn expand_volume_to_entries(host_path: &Path, guest_path: &PureWindowsPath) -> Result<Vec<FileEntry>> {
+pub fn expand_volume_to_entries(host_path: &Path, guest_path: &str) -> Result<Vec<FileEntry>> {
     let Ok(resolved) = host_path.canonicalize() else {
         let missing = resolve_missing_path(host_path);
         crate::bail!(Value, "Volume host path does not exist: {}", missing.display());
@@ -50,9 +50,9 @@ pub fn expand_volume_to_entries(host_path: &Path, guest_path: &PureWindowsPath) 
     files.sort();
     let mut entries = Vec::new();
     for file in files {
-        let mut emu_path = guest_path.clone();
+        let mut emu_path = guest_path.to_owned();
         for part in file.strip_prefix(&resolved).unwrap_or(&file) {
-            emu_path = emu_path.join(&part.to_string_lossy());
+            emu_path = winpath::join(&emu_path, &part.to_string_lossy());
         }
         entries.push(make_entry(&emu_path, &file));
     }
@@ -60,7 +60,7 @@ pub fn expand_volume_to_entries(host_path: &Path, guest_path: &PureWindowsPath) 
 }
 
 /// Get an entry that gives the data of a host file to a path of the guest.
-pub fn make_entry(guest_path: &PureWindowsPath, host_path: &Path) -> FileEntry {
+pub fn make_entry(guest_path: &str, host_path: &Path) -> FileEntry {
     FileEntry::FullPath(FileEntryFullPath {
         emu_path: guest_path.to_string(),
         path: Some(host_path.to_string_lossy().into_owned()),

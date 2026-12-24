@@ -1,9 +1,10 @@
 //! Constants and helpers of the Windows emulator.
-use std::sync::LazyLock;
+use std::{path::Path, sync::LazyLock};
 
+use chrono::{DateTime, Utc};
 use regex::Regex;
 
-use crate::{errors::Result, pyutil::datetime::DateTime};
+use crate::{bail, errors::Result};
 
 /// Access bits of the GDT descriptors that the emulator builds for protected mode.
 #[allow(non_snake_case, non_upper_case_globals)]
@@ -50,18 +51,26 @@ pub const START_TICK_COUNT: u64 = 24 * 60 * 60 * 1000;
 /// The FILETIME value of 1970-01-01T00:00:00Z.
 pub const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 
+/// Get the name of a host file without its directory.
+pub fn get_host_file_name(path: &str) -> String {
+    Path::new(path).file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Return a time as a FILETIME value, in 100 ns units since 1601.
-pub fn get_filetime(when: &DateTime) -> i64 {
-    when.get_unix_micros() * 10 + FILETIME_UNIX_EPOCH
+pub fn get_filetime(when: &DateTime<Utc>) -> i64 {
+    when.timestamp_micros() * 10 + FILETIME_UNIX_EPOCH
 }
 
 /// Return a FILETIME value as a time in UTC.
 ///
 /// # Errors
-/// `EmuError::Value` if the year is after 9999.
-pub fn get_datetime_from_filetime(filetime: u64) -> Result<DateTime> {
-    // A u64 divided by 10 fits into an i64.
-    DateTime::from_unix_micros((filetime / 10) as i64 - FILETIME_UNIX_EPOCH / 10)
+/// `EmuError::Value` if the highest bit is set.
+pub fn get_datetime_from_filetime(filetime: u64) -> Result<DateTime<Utc>> {
+    let time = i64::try_from(filetime).ok();
+    let time =
+        time.and_then(|time| DateTime::from_timestamp_micros((time - FILETIME_UNIX_EPOCH).div_euclid(10)));
+    let Some(time) = time else { bail!(Value, "the FILETIME {filetime:#x} is out of range") };
+    Ok(time)
 }
 
 /// An MSVC-decorated non-static member function: after the qualified name, an access code, the this-pointer

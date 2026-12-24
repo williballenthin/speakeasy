@@ -11,8 +11,8 @@ use crate::{
     bail,
     errors::Result,
     profiler_events::{ApiArg, ApiArgType},
-    pyutil::repr_float,
     report_types::WideInt,
+    util::text,
     winenv::{
         api::sigdb::{
             FLOAT_KINDS, FieldDef, FuncSig, INT_KINDS, ParamSig, SignatureDatabase, StructDef, get_code_size,
@@ -363,7 +363,11 @@ fn format_bool(value: u64) -> String {
 }
 
 fn format_float(kind: &str, value: u64) -> String {
-    repr_float(if kind == "f32" { f32::from_bits(value as u32).into() } else { f64::from_bits(value) })
+    text::format_float(if kind == "f32" {
+        f32::from_bits(value as u32).into()
+    } else {
+        f64::from_bits(value)
+    })
 }
 
 /// Format a GUID, or dump data that is not 16 bytes long.

@@ -71,7 +71,7 @@ fn a_wrong_argument_is_a_usage_error() {
             &["--argv", "x", "--process-command-line", "a.exe"],
             "--argv conflicts with process.command_line".into(),
         ),
-        (&["--argv", "unterminated 'quote"], "Invalid --argv: No closing quotation".into()),
+        (&["--argv", "unterminated 'quote"], "Invalid --argv: no closing quotation mark".into()),
         (&["-c", &bad_json], format!("Config file is not valid JSON: {bad_json}:")),
         (&["-c", &bad_text], format!("Config file is not valid JSON: {bad_text}:")),
         (&["-c", &directory_path], format!("Cannot read config file: {directory_path}:")),

@@ -15,7 +15,7 @@ A Python module `speakeasy/x/y.py` is `src/x/y.rs`, and a class or a method has 
 | `cli.py`, `cli_config.py` | the same names: `clap` parses the command line, and the JSON schema of the config structs (`schemars`) gives the config flags |
 | `struct.py` | `emu_struct.rs` and the macros of the `macros` crate |
 | the library pefile | `pe.rs`, on top of the crate `object` |
-| the standard library of Python | `pyutil/`, only the functions whose exact results the report or the guest sees, and `shlex` for `--argv` |
+| the standard library of Python | the standard library of Rust, `chrono` for dates, and `util/` for Windows paths, URLs, wildcards, `printf` conversions and command lines |
 
 Each emulated DLL has one module in `src/winenv/api`, with the handlers in the order of the Python class. The `#[apihook]` attributes keep the export name, the argument count and the calling convention of the Python decorator.
 
@@ -50,7 +50,7 @@ The instruction semantics come from the SLEIGH specification of Ghidra in `deps/
 
 `tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, accesses and exits.
 
-`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
+`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/handlers/windows_results.json` holds the results of the calls where the handlers follow Windows and the Python version does not. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
 ## Known differences
 
@@ -70,4 +70,8 @@ A hook callback that removes a hook calls `remove_hook` of the emulator that it 
 
 pefile rejects some files with a malformed table and drops some export names that are long or have unusual characters. `pe.rs` accepts these files and keeps the names.
 
-Where the Python version has another defect that the report or the guest shows, the Rust version has the same behavior.
+The date and time pictures of `GetDateFormat` and `GetTimeFormat` follow Windows, and the years go up to 30827. The Python version knows only some of the pictures, and its years stop at 9999. A wildcard in a file name has only `*` and `?`, and brackets are normal characters. The name of a registry key is not a pattern.
+
+A URL needs no valid host or port. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote.
+
+The Rust version keeps the behavior of the Python version for the other defects that the report or the guest shows. For example, the recorded HTTP request does not contain the query of the URL.

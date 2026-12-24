@@ -15,13 +15,10 @@ use crate::{
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
     profiler::{GuestCallbackFrame, ProcessEventDetails, Run},
     profiler_events::{ApiArg, ApiArgType, EventType},
-    pyutil::{
-        format::{Conversion, float_hex},
-        number::parse_int,
-    },
     report::RunType,
     report_types::WideInt,
     shared::Shared,
+    util::printf::{Conversion, format_hex_float},
     windows::{
         fileman::{File, FileManager},
         guest_callbacks::{Coroutine, HandlerFuture, HandlerResult},
@@ -44,12 +41,13 @@ use crate::{
 
 static FORMAT_SPEC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"%(?P<flags>[-+ #0]*)(?P<width>\*|\d+)?(?:\.(?P<precision>\*|\d*))?",
+        r"%(?P<flags>[-+ #0]*)(?P<width>\*|[0-9]+)?(?:\.(?P<precision>\*|[0-9]*))?",
         r"(?P<length>hh|h|ll|l|L|I64|I32|I|q|z|j|t|w)?(?P<conv>[diouxXeEfFgGaAcCsSpPnZ%])",
     ))
     .expect("the pattern is valid")
 });
-const MAX_FORMAT_FIELD: usize = 0x10000;
+/// `format!` panics for a precision of more than 0xFFFF digits.
+const MAX_FORMAT_FIELD: usize = 0x8000;
 const VIRTUAL_ALLOC_TAGS: [&str; 2] = ["api.VirtualAlloc", "api.ZwAllocateVirtualMemory"];
 
 /// The return value of an API. `None` leaves the return register as it is.
@@ -514,7 +512,7 @@ pub fn get_page_protection(emu: &WindowsEmulator, address: u64) -> u32 {
 /// The name or the integer ID of a resource.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ResourceIdentifier {
-    Id(i128),
+    Id(u64),
     Name(String),
 }
 
@@ -524,10 +522,10 @@ pub fn normalize_res_identifier(
     value: u64,
 ) -> Result<ResourceIdentifier> {
     if value >> 16 == 0 {
-        return Ok(ResourceIdentifier::Id(value.into()));
+        return Ok(ResourceIdentifier::Id(value));
     }
     let name = emu.read_mem_string(value, char_width, 0)?;
-    let id = name.strip_prefix('#').and_then(|digits| i128::try_from(parse_int(digits, 10).ok()?).ok());
+    let id = name.strip_prefix('#').and_then(|digits| digits.parse().ok());
     Ok(id.map_or(ResourceIdentifier::Name(name), ResourceIdentifier::Id))
 }
 
@@ -541,7 +539,6 @@ pub fn read_res_identifier(
 ) -> Result<ResourceIdentifier> {
     let identifier = normalize_res_identifier(emu, char_width, value)?;
     ctx.arg(arg).set_display(match &identifier {
-        ResourceIdentifier::Id(id) if *id < 0 => format!("-{:#x}", id.unsigned_abs()),
         ResourceIdentifier::Id(id) => format!("{id:#x}"),
         ResourceIdentifier::Name(name) => name.clone(),
     });
@@ -824,12 +821,13 @@ fn to_signed(value: u64, bits: usize) -> i64 {
     (value << (64 - bits)) as i64 >> (64 - bits)
 }
 
-/// Parse the digits of a width or a precision.
+/// Parse the digits of a width or a precision. No digits are 0.
 fn parse_field(digits: &str) -> usize {
-    let value = digits.chars().filter_map(crate::pyutil::number::to_decimal);
-    value
-        .fold(0, |value: usize, digit| value.saturating_mul(10).saturating_add(digit as usize))
-        .min(MAX_FORMAT_FIELD)
+    if digits.is_empty() {
+        0
+    } else {
+        digits.parse().map_or(MAX_FORMAT_FIELD, |value: usize| value.min(MAX_FORMAT_FIELD))
+    }
 }
 
 /// Format a string as msvcrt printf does.
@@ -872,15 +870,13 @@ pub fn do_str_format(emu: &mut WindowsEmulator, string: &str, argv: &[u64], wide
         let bits = get_int_bits(length, ptr_size).unwrap_or(32);
         let format = Conversion { flags: &flags, width, precision };
         out += &match conv {
-            'd' | 'i' => format.format_int(to_signed(value, bits).into()),
-            'u' => format.format_int((value & (u64::MAX >> (64 - bits))).into()),
-            'o' | 'x' | 'X' => format.format_unsigned(value & (u64::MAX >> (64 - bits)), conv),
+            'd' | 'i' => format.format_signed(to_signed(value, bits)),
+            'u' | 'o' | 'x' | 'X' => format.format_unsigned(value & (u64::MAX >> (64 - bits)), conv),
             'e' | 'E' | 'f' | 'F' | 'g' | 'G' => format.format_float(f64::from_bits(value), conv),
-            'a' => float_hex(f64::from_bits(value)),
-            'A' => float_hex(f64::from_bits(value)).to_uppercase(),
+            'a' => format_hex_float(f64::from_bits(value)),
+            'A' => format_hex_float(f64::from_bits(value)).to_uppercase(),
             'p' | 'P' => {
-                // The CRT prints every hex digit of a pointer in uppercase and ignores the 0 flag
-                let flags = flags.replace('0', "");
+                // The CRT prints every hex digit of a pointer in uppercase
                 Conversion { flags: &flags, width, precision: Some(2 * ptr_size) }.format_unsigned(value, 'X')
             }
             'c' | 'C' | 's' | 'S' | 'Z' => {

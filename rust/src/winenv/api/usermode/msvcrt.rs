@@ -3,11 +3,11 @@
 //! The names of these DLLs all lead to the handlers in this file.
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Write,
     sync::LazyLock,
 };
 
-use num_bigint::BigInt;
-use num_traits::{Signed, ToPrimitive, Zero};
+use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Timelike, Utc};
 use regex::{Regex as TextRegex, bytes::Regex};
 use speakeasy_macros::api_handler;
 
@@ -16,8 +16,8 @@ use crate::{
     bail,
     common::InvalidAccess,
     errors::{EmuError, Result},
-    pyutil::{SEEK_CUR, SEEK_END, SEEK_SET, datetime::DateTime, ntpath},
     shared::Shared,
+    util::winpath,
     windows::{
         common::FILETIME_UNIX_EPOCH,
         fileman::{File, FileManager, OpenOptions},
@@ -51,6 +51,9 @@ const THRD_SUCCESS: u32 = 0;
 const THRD_TIMEDOUT: u32 = 2;
 /// Size of the _Cnd_internal_imp_t that _Cnd_init allocates, on x64.
 const CND_SIZE: u64 = 0x48;
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
 /// The C locale block has the __crt_locale_pointers at offset 0, then the locale data and the multibyte data, each with
 /// room for the full UCRT struct on x64.
 const C_LOCALE_LOCINFO: u64 = 0x10;
@@ -276,8 +279,8 @@ fn get_digit(text: &[u8], index: usize, base: u64) -> Option<u32> {
 }
 
 /// Parse an integer as strtol does. Return the value and the number of bytes used. With no digits, the number of bytes
-/// used is 0.
-fn parse_c_integer(text: &[u8], base: u64) -> (BigInt, usize) {
+/// used is 0. The value saturates.
+fn parse_c_integer(text: &[u8], base: u64) -> (i128, usize) {
     let mut base = base;
     let mut i = text.len() - trim_scanf_space(text).len();
     let is_negative = text.get(i) == Some(&b'-');
@@ -292,21 +295,15 @@ fn parse_c_integer(text: &[u8], base: u64) -> (BigInt, usize) {
         base = if text.get(i) == Some(&b'0') { 8 } else { 10 };
     }
     let start = i;
-    let mut value = BigInt::zero();
+    let mut value = 0i128;
     while let Some(digit) = get_digit(text, i, base) {
-        value = value * base + digit;
+        value = value.saturating_mul(base.into()).saturating_add(digit.into());
         i += 1;
     }
     if i == start {
-        return (BigInt::zero(), 0);
+        return (0, 0);
     }
     (if is_negative { -value } else { value }, i)
-}
-
-/// Get the low 64 bits of an integer in two's complement.
-fn get_low_bits(value: &BigInt) -> u64 {
-    let mask = BigInt::from(u64::MAX);
-    (value & mask).to_u64().expect("the mask leaves 64 bits")
 }
 
 static SCANF_SPEC: LazyLock<Regex> = LazyLock::new(|| {
@@ -490,7 +487,7 @@ fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> Result<(Vec<Vec
                 };
                 let (value, used) = parse_c_integer(rest, base);
                 let size = if conversion == b"p" { ptr_size } else { size };
-                (used, get_low_bits(&value).to_le_bytes()[..size].to_vec())
+                (used, value.to_le_bytes()[..size].to_vec())
             }
             b'e' | b'E' | b'f' | b'g' | b'G' | b'a' | b'A' => match SCANF_FLOAT.find(rest) {
                 Some(number) => {
@@ -544,15 +541,7 @@ fn get_winmain_command_line(command_line: &str) -> &str {
 
 /// Resolve a path against a current directory, as the CRT _fullpath does.
 fn get_full_path(cwd: &str, path: &str) -> String {
-    let (drive, rest) = ntpath::splitdrive(path);
-    if !drive.is_empty() {
-        return ntpath::normpath(path);
-    }
-    ntpath::normpath(&if rest.starts_with(['\\', '/']) {
-        ntpath::join(&format!("{}\\", ntpath::splitdrive(cwd).0), rest)
-    } else {
-        ntpath::join(cwd, path)
-    })
+    winpath::normalize(&winpath::join(cwd, path))
 }
 
 /// Join the parts of a path as the CRT _makepath does. An empty part is left out.
@@ -586,30 +575,24 @@ fn get_split_path(path: &str) -> [&str; 4] {
 }
 
 /// Get a time in UTC, or `None` if a field is out of range.
-fn get_date_time(date: [i64; 3], time: [i64; 3]) -> Option<DateTime> {
-    let [year, month, day, hour, minute, second] =
-        [date[0], date[1], date[2], time[0], time[1], time[2]].map(|field| u32::try_from(field).ok());
-    DateTime::new([year?, month?, day?], [hour?, minute?, second?], 0).ok()
-}
-
-/// Get the day of the year. January 1 is 1.
-fn get_day_of_year(t: &DateTime) -> u32 {
-    const DAY: i64 = 86_400_000_000;
-    let start = DateTime::new([t.year(), 1, 1], [0; 3], 0).expect("the year of a time is valid");
-    ((t.get_unix_micros() - start.get_unix_micros()) / DAY) as u32 + 1
+fn get_date_time(date: [i64; 3], time: [i64; 3]) -> Option<DateTime<Utc>> {
+    let [month, day, hour, minute, second] =
+        [date[1], date[2], time[0], time[1], time[2]].map(|field| u32::try_from(field).ok());
+    let date = NaiveDate::from_ymd_opt(date[0].try_into().ok()?, month?, day?)?;
+    Some(date.and_hms_opt(hour?, minute?, second?)?.and_utc())
 }
 
 /// Encode a time as a C struct tm.
-fn get_struct_tm(t: &DateTime) -> Vec<u8> {
+fn get_struct_tm(t: &DateTime<Utc>) -> Vec<u8> {
     let fields = [
         t.second(),
         t.minute(),
         t.hour(),
         t.day(),
-        t.month() - 1,
-        t.year().wrapping_sub(1900),
-        (t.weekday() + 1) % 7,
-        get_day_of_year(t) - 1,
+        t.month0(),
+        (t.year() - 1900) as u32,
+        t.weekday().num_days_from_sunday(),
+        t.ordinal0(),
         0,
     ];
     fields.iter().flat_map(|field| field.to_le_bytes()).collect()
@@ -671,84 +654,32 @@ fn render_finddata(name: &str, is_dir: bool, is_time64: bool) -> Vec<u8> {
     data
 }
 
-/// Format one field of a time in the C locale, with the emulated time zone (UTC).
-fn render_time_field(spec: char, t: &DateTime) -> String {
-    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let weekday = t.weekday();
-    let day_of_year = get_day_of_year(t);
-    let day_name = DAYS[weekday as usize];
-    let month_name = MONTHS[t.month() as usize - 1];
-    match spec {
-        'a' => day_name[..3].to_owned(),
-        'A' => day_name.to_owned(),
-        'b' => month_name[..3].to_owned(),
-        'B' => month_name.to_owned(),
-        'd' => format!("{:02}", t.day()),
-        'H' => format!("{:02}", t.hour()),
-        'I' => format!("{:02}", (t.hour() + 11) % 12 + 1),
-        'j' => format!("{day_of_year:03}"),
-        'm' => format!("{:02}", t.month()),
-        'M' => format!("{:02}", t.minute()),
-        'p' => if t.hour() < 12 { "AM" } else { "PM" }.to_owned(),
-        'S' => format!("{:02}", t.second()),
-        'U' => format!("{:02}", (day_of_year + 6 - (weekday + 1) % 7) / 7),
-        'w' => ((weekday + 1) % 7).to_string(),
-        'W' => format!("{:02}", (day_of_year + 6 - weekday) / 7),
-        'y' => format!("{:02}", t.year() % 100),
-        'Y' => t.year().to_string(),
-        'c' => ['x', ' ', 'X']
-            .iter()
-            .map(|&spec| if spec == ' ' { " ".to_owned() } else { render_time_field(spec, t) })
-            .collect(),
-        'x' => format!("{:02}/{:02}/{:02}", t.month(), t.day(), t.year() % 100),
-        'X' => format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()),
-        'z' => "+0000".to_owned(),
-        'Z' => "UTC".to_owned(),
-        '%' => "%".to_owned(),
-        _ => String::new(),
-    }
-}
-
-/// Format a time as strftime does in the C locale. The # flag removes leading zeros.
-fn render_strftime(format: &str, t: &DateTime) -> String {
-    let mut out = String::new();
+/// Format a time as strftime does in the C locale, with the emulated time zone (UTC). The # flag removes leading zeros.
+/// Return `None` for a format with a directive that is not valid.
+fn render_strftime(format: &str, t: &DateTime<Utc>) -> Option<String> {
+    let mut pattern = String::new();
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
-        let Some(mut spec) = chars.clone().next().filter(|_| c == '%') else {
-            out.push(c);
+        pattern.push(c);
+        if c != '%' {
             continue;
-        };
-        chars.next();
-        let mut is_stripped = false;
-        if spec == '#'
-            && let Some(next) = chars.clone().next()
-        {
-            chars.next();
-            (spec, is_stripped) = (next, true);
         }
-        let text = render_time_field(spec, t);
-        if is_stripped && !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()) {
-            let digits = text.trim_start_matches('0');
-            out += if digits.is_empty() { "0" } else { digits };
-        } else {
-            out += &text;
+        let mut directive = chars.next()?;
+        let is_stripped = directive == '#';
+        if is_stripped {
+            directive = chars.next()?;
+        }
+        match directive {
+            'c' => pattern += "D %T",
+            'd' | 'H' | 'I' | 'j' | 'm' | 'M' | 'S' | 'U' | 'w' | 'W' | 'y' | 'Y' if is_stripped => {
+                pattern.extend(['-', directive]);
+            }
+            _ => pattern.push(directive),
         }
     }
-    out
+    let mut text = String::new();
+    write!(text, "{}", t.format(&pattern)).ok()?;
+    Some(text)
 }
 
 /// Find the first occurrence of `needle`.
@@ -1718,14 +1649,13 @@ impl Msvcrt {
         emu.ptr_size
     }
 
-    fn read_time(emu: &mut WindowsEmulator, timer: u64, size: usize) -> Result<Option<DateTime>> {
+    fn read_time(emu: &mut WindowsEmulator, timer: u64, size: usize) -> Result<Option<DateTime<Utc>>> {
         let value = if size == 4 {
             i32::from_le_bytes(emu.mem_read_array(timer)?).into()
         } else {
             i64::from_le_bytes(emu.mem_read_array(timer)?)
         };
-        let micros = if value < 0 { None } else { value.checked_mul(1_000_000) };
-        Ok(micros.and_then(|micros| DateTime::from_unix_micros(micros).ok()))
+        Ok(Some(value).filter(|value| *value >= 0).and_then(|value| DateTime::from_timestamp(value, 0)))
     }
 
     fn write_struct_tm(emu: &mut WindowsEmulator, timer: u64, size: usize) -> Result<u64> {
@@ -1813,13 +1743,10 @@ impl Msvcrt {
         let (year, month) = (year + 1900 + month.div_euclid(12), month.rem_euclid(12));
         let Some(start) = get_date_time([year, month + 1, 1], [0; 3]) else { return Ok(-1) };
         let seconds = ((day - 1) * 24 + hour) * 3600 + minute * 60 + second;
-        let micros =
-            seconds.checked_mul(1_000_000).and_then(|micros| micros.checked_add(start.get_unix_micros()));
-        let Some(t) = micros.and_then(|micros| DateTime::from_unix_micros(micros).ok()) else {
-            return Ok(-1);
-        };
-        let value = t.get_unix_micros() / 1_000_000;
-        if t.get_unix_micros() < 0 || size == 4 && value > i32::MAX.into() {
+        let t = TimeDelta::try_seconds(seconds).and_then(|seconds| start.checked_add_signed(seconds));
+        let Some(t) = t else { return Ok(-1) };
+        let value = t.timestamp();
+        if value < 0 || size == 4 && value > i32::MAX.into() {
             return Ok(-1);
         }
         api::mem_write(emu, tm, &get_struct_tm(&t))?;
@@ -1859,11 +1786,11 @@ impl Msvcrt {
         let format = emu.read_mem_string(format, width, 0)?;
         ctx.args.at(2).set_display(&format);
         let [second, minute, hour, day, month, year] = Self::read_struct_tm(emu, tm)?;
-        let Some(t) = get_date_time([year + 1900, month + 1, day], [hour, minute, second]) else {
+        let t = get_date_time([year + 1900, month + 1, day], [hour, minute, second]);
+        let Some(text) = t.and_then(|t| render_strftime(&format, &t)) else {
             Self::set_errno(emu, EINVAL)?;
             return Ok(0);
         };
-        let text = render_strftime(&format, &t);
         let length = count_chars(&text);
         if length as u64 + 1 > maxsize {
             if maxsize != 0 {
@@ -1888,9 +1815,8 @@ impl Msvcrt {
         if dest == 0 {
             return Ok(0);
         }
-        let seconds = Self::get_clock_ticks(emu)?.div_euclid(10_000_000);
-        let now = DateTime::from_unix_micros(seconds * 1_000_000)?;
-        api::mem_write(emu, dest, format!("{}\0", render_strftime(format, &now)).as_bytes())?;
+        let now = kernel32::get_local_time(emu)?;
+        api::mem_write(emu, dest, format!("{}\0", now.format(format)).as_bytes())?;
         Ok(dest)
     }
 
@@ -2016,7 +1942,7 @@ impl Msvcrt {
         let (value, _) = parse_c_integer(&text, 10);
         let limit = i64::MAX >> (64 - bits);
         let saturated = if value.is_negative() { -limit - 1 } else { limit };
-        Ok(value.to_i64().map_or(saturated, |value| value.clamp(-limit - 1, limit)))
+        Ok(i64::try_from(value).map_or(saturated, |value| value.clamp(-limit - 1, limit)))
     }
 
     #[apihook("rand", argc = 0, conv = arch::CALL_CONV_CDECL)]
@@ -2802,13 +2728,12 @@ impl Msvcrt {
         if end_ptr != 0 {
             api::write_ptr(emu, end_ptr, string.wrapping_add(used as u64))?;
         }
-        let value = value.clamp(i32::MIN.into(), i32::MAX.into());
-        Ok(value.to_i64().expect("the value fits in 32 bits"))
+        Ok(value.clamp(i32::MIN.into(), i32::MAX.into()) as i64)
     }
 
     /// Negate a negative value as an unsigned 32-bit integer, and saturate a value that does not fit in 32 bits.
-    fn saturate_u32(value: &BigInt) -> u32 {
-        if value.abs() > u32::MAX.into() { u32::MAX } else { get_low_bits(value) as u32 }
+    fn saturate_u32(value: i128) -> u32 {
+        if value.unsigned_abs() > u32::MAX.into() { u32::MAX } else { value as u32 }
     }
 
     #[apihook("strtoul", argc = 3, conv = arch::CALL_CONV_CDECL)]
@@ -2818,7 +2743,7 @@ impl Msvcrt {
         if endptr != 0 {
             api::write_ptr(emu, endptr, strSource.wrapping_add(used as u64))?;
         }
-        Ok(Self::saturate_u32(&value))
+        Ok(Self::saturate_u32(value))
     }
 
     #[apihook("wcstoul", argc = 3, conv = arch::CALL_CONV_CDECL)]
@@ -2828,7 +2753,7 @@ impl Msvcrt {
         if endptr != 0 {
             api::write_ptr(emu, endptr, strSource.wrapping_add(used as u64 * 2))?;
         }
-        Ok(Self::saturate_u32(&value))
+        Ok(Self::saturate_u32(value))
     }
 
     /// Read the string at `address` for `parse_c_integer`. A wide character outside ASCII becomes "?", which ends the
@@ -2849,15 +2774,18 @@ impl Msvcrt {
             api::write_ptr(emu, endptr, src.wrapping_add((used * width) as u64))?;
         }
         let (fits, limit) = if is_signed {
-            (value.to_i64().is_some(), if value.is_negative() { i64::MIN as u64 } else { i64::MAX as u64 })
+            (
+                i64::try_from(value).is_ok(),
+                if value.is_negative() { i64::MIN as u64 } else { i64::MAX as u64 },
+            )
         } else {
-            (value.abs().to_u64().is_some(), u64::MAX)
+            (value.unsigned_abs() <= u64::MAX.into(), u64::MAX)
         };
         if !fits {
             Self::set_errno(emu, ERANGE)?;
             return Ok(Self::return_int64(emu, limit));
         }
-        Ok(Self::return_int64(emu, get_low_bits(&value)))
+        Ok(Self::return_int64(emu, value as u64))
     }
 
     #[apihook("_strtoi64", argc = 3, conv = arch::CALL_CONV_CDECL)]
@@ -3522,7 +3450,7 @@ impl Msvcrt {
         if size == 0 {
             return Ok(0);
         }
-        let data = FileManager::read_file(emu, &file, size as i64, buffer)?;
+        let data = FileManager::read_file(emu, &file, size, buffer)?;
         if !data.is_empty() {
             api::mem_write(emu, buffer, &data)?;
         }
@@ -3615,18 +3543,14 @@ impl Msvcrt {
     }
 
     /// Get the file position for an offset, or `None` if it is negative or the origin is not valid.
-    fn get_position(file: &Shared<File>, offset: i64, origin: u64) -> Result<Option<i64>> {
-        let base = match u32::try_from(origin) {
-            Ok(SEEK_SET) => 0,
-            Ok(SEEK_CUR) => file.borrow().tell(),
-            Ok(SEEK_END) => file.borrow_mut().get_size()?,
+    fn get_position(file: &Shared<File>, offset: i64, origin: u64) -> Result<Option<u64>> {
+        let base = match origin {
+            SEEK_SET => 0,
+            SEEK_CUR => file.borrow().tell(),
+            SEEK_END => file.borrow_mut().get_size()?,
             _ => return Ok(None),
         };
-        let position = i128::from(base) + i128::from(offset);
-        if position > i64::MAX.into() {
-            bail!(Value, "Python int too large to convert to C ssize_t");
-        }
-        Ok(Some(position as i64).filter(|position| *position >= 0))
+        Ok(base.checked_add_signed(offset).filter(|position| i64::try_from(*position).is_ok()))
     }
 
     /// Move the file pointer of `fd`. Return the new position, or -1 with errno set.
@@ -3639,8 +3563,8 @@ impl Msvcrt {
             Self::set_errno(emu, EINVAL)?;
             return Ok(-1);
         };
-        file.borrow_mut().seek(position, SEEK_SET)?;
-        Ok(position)
+        file.borrow_mut().seek(position);
+        Ok(position as i64)
     }
 
     #[apihook("_fdopen", argc = 2, conv = arch::CALL_CONV_CDECL)]
@@ -4453,7 +4377,7 @@ impl Msvcrt {
             };
             let mut file = file.borrow_mut();
             let size = file.get_size()?;
-            file.seek(size as i64, SEEK_SET)?;
+            file.seek(size);
         }
         Ok(stream)
     }
@@ -6156,7 +6080,7 @@ impl Msvcrt {
     fn rewind(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<()> {
         let &[stream] = argv else { unreachable!() };
         ctx.args.at(0).set_display(Self::show_stream(emu, stream));
-        Self::seek_stream(emu, stream, 0, SEEK_SET.into())?;
+        Self::seek_stream(emu, stream, 0, SEEK_SET)?;
         Ok(())
     }
 
@@ -6164,7 +6088,7 @@ impl Msvcrt {
     fn seek_stream(emu: &mut WindowsEmulator, stream: u64, offset: i64, origin: u64) -> Result<i32> {
         let Some(file) = Self::get_stream_file(emu, stream) else { return Ok(-1) };
         let Some(position) = Self::get_position(&file, offset, origin)? else { return Ok(-1) };
-        file.borrow_mut().seek(position, SEEK_SET)?;
+        file.borrow_mut().seek(position);
         Ok(0)
     }
 
@@ -6192,7 +6116,7 @@ impl Msvcrt {
             return Self::fail_with_errno(emu, EINVAL);
         }
         let offset = emu.read_u64(pos)? as i64;
-        Self::seek_stream(emu, stream, offset, SEEK_SET.into())
+        Self::seek_stream(emu, stream, offset, SEEK_SET)
     }
 
     #[apihook("ftell", argc = 1, conv = arch::CALL_CONV_CDECL)]
@@ -6210,10 +6134,7 @@ impl Msvcrt {
             return Ok(0);
         }
         let Some(file) = Self::get_stream_file(emu, stream) else { return Ok(0) };
-        let Ok(total) = i64::try_from(u128::from(size) * u128::from(count)) else {
-            bail!(Value, "cannot fit 'int' into an index-sized integer");
-        };
-        let data = FileManager::read_file(emu, &file, total, buffer)?;
+        let data = FileManager::read_file(emu, &file, size.saturating_mul(count), buffer)?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -6229,14 +6150,14 @@ impl Msvcrt {
         let file = Self::get_stream_file(emu, stream).filter(|_| str != 0 && count > 1);
         let Some(file) = file else { return Ok(0) };
         let position = file.borrow().tell();
-        let mut data = file.borrow_mut().get_data((count - 1).into(), false)?;
+        let mut data = file.borrow_mut().get_data(count as u64 - 1)?;
         if data.is_empty() {
             return Ok(0);
         }
         if let Some(newline) = data.iter().position(|c| *c == b'\n') {
             data.truncate(newline + 1);
         }
-        file.borrow_mut().seek((position + data.len() as u64) as i64, SEEK_SET)?;
+        file.borrow_mut().seek(position + data.len() as u64);
         ctx.args.at(0).set_display(decode_ansi(&data));
         data.push(0);
         api::mem_write(emu, str, &data)?;
@@ -6248,7 +6169,7 @@ impl Msvcrt {
     fn fgetc(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i32> {
         let &[stream] = argv else { unreachable!() };
         let Some(file) = Self::get_stream_file(emu, stream) else { return Ok(-1) };
-        let data = file.borrow_mut().get_data(1, false)?;
+        let data = file.borrow_mut().get_data(1)?;
         Ok(data.first().map_or(-1, |c| (*c).into()))
     }
 
@@ -6265,11 +6186,11 @@ impl Msvcrt {
         let Some(file) = file else { return Ok(-1) };
         let mut file = file.borrow_mut();
         let Some(previous) = file.tell().checked_sub(1) else { return Ok(-1) };
-        file.seek(previous as i64, SEEK_SET)?;
-        if file.get_data(1, false)? != [c as u8] {
+        file.seek(previous);
+        if file.get_data(1)? != [c as u8] {
             return Ok(-1);
         }
-        file.seek(previous as i64, SEEK_SET)?;
+        file.seek(previous);
         Ok((c as u8).into())
     }
 

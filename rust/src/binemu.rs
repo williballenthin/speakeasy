@@ -10,9 +10,9 @@ use crate::{
     memmgr::{MapOptions, MemMap, PAGE_SIZE},
     profiler::Run,
     profiler_events::{StackEntry, TracePosition},
-    pyutil::fnmatch,
     report::Report,
     shared::Shared,
+    util::wildcard::matches_wildcard,
     version,
     windows::{loaders::RuntimeModule, winemu::WindowsEmulator},
     winenv::{
@@ -115,7 +115,7 @@ pub fn get_unicode_strings(data: &[u8]) -> Vec<(usize, String)> {
 /// The offsets and texts of the ANSI strings, and of the UTF-16 strings.
 pub type MemStrings = (Vec<(usize, String)>, Vec<(usize, String)>);
 
-const HAS_WILDCARD: [char; 4] = ['?', '*', '[', ']'];
+const HAS_WILDCARD: [char; 2] = ['?', '*'];
 
 /// The registers that a report names, for x86 and x64.
 const REGISTERS_X86: [(&str, e_arch::Register); 9] = [
@@ -683,7 +683,7 @@ impl WindowsEmulator {
             }
         }
         fn is_match(name: &str, pattern: &str) -> bool {
-            name != pattern && pattern.contains(HAS_WILDCARD) && fnmatch::fnmatch(name, pattern)
+            name != pattern && pattern.contains(HAS_WILDCARD) && matches_wildcard(name, pattern)
         }
         let exact = modules.get(mod_name.as_str()).into_iter();
         let matching =

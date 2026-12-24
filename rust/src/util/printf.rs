@@ -1,6 +1,4 @@
-//! The `%` operator of Python strings.
-
-/// A conversion: `%`, the flags, the width and the precision.
+/// A conversion of a printf format: the flags, the width and the precision.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Conversion<'a> {
     pub flags: &'a str,
@@ -8,59 +6,57 @@ pub struct Conversion<'a> {
     pub precision: Option<usize>,
 }
 
-/// The digits after the decimal point that a double can have.
-const MAX_FRACTION_DIGITS: usize = 1100;
-
 impl Conversion<'_> {
     fn has(&self, flag: char) -> bool {
         self.flags.contains(flag)
     }
 
-    /// Add the sign and the prefix, and pad to the width. `text` starts with the sign of a negative number.
-    fn pad(&self, text: &str, is_number: bool, prefix: &str) -> String {
-        let (sign, body) = match text.strip_prefix('-') {
-            Some(body) if is_number => ("-", body),
-            _ if is_number && self.has('+') => ("+", text),
-            _ if is_number && self.has(' ') => (" ", text),
-            _ => ("", text),
-        };
-        let length = sign.len() + prefix.len() + body.chars().count();
-        let padding = self.width.saturating_sub(length);
-        if self.has('-') {
-            format!("{sign}{prefix}{body}{}", " ".repeat(padding))
-        } else if is_number && self.has('0') {
-            format!("{sign}{prefix}{}{body}", "0".repeat(padding))
-        } else {
-            format!("{}{sign}{prefix}{body}", " ".repeat(padding))
+    fn get_sign(&self, is_negative: bool) -> &'static str {
+        match () {
+            _ if is_negative => "-",
+            _ if self.has('+') => "+",
+            _ if self.has(' ') => " ",
+            _ => "",
         }
     }
 
-    fn pad_digits(&self, digits: String) -> String {
-        let count = self.precision.unwrap_or(0).saturating_sub(digits.len());
-        "0".repeat(count) + &digits
+    fn pad_number(&self, prefix: &str, digits: &str, can_zero_fill: bool) -> String {
+        let is_zero_filled = can_zero_fill && self.has('0') && !self.has('-');
+        let size = if is_zero_filled { self.width.saturating_sub(prefix.len()) } else { 0 };
+        self.pad(&format!("{prefix}{digits:0>size$}"))
+    }
+
+    fn pad(&self, text: &str) -> String {
+        let padding = " ".repeat(self.width.saturating_sub(text.chars().count()));
+        if self.has('-') { format!("{text}{padding}") } else { format!("{padding}{text}") }
+    }
+
+    fn format_digits(&self, prefix: &str, digits: &str) -> String {
+        let size = self.precision.unwrap_or(0);
+        self.pad_number(prefix, &format!("{digits:0>size$}"), self.precision.is_none())
     }
 
     /// `%d`.
-    pub fn format_int(&self, value: i128) -> String {
-        let digits = self.pad_digits(value.unsigned_abs().to_string());
-        self.pad(&if value < 0 { format!("-{digits}") } else { digits }, true, "")
+    pub fn format_signed(&self, value: i64) -> String {
+        self.format_digits(self.get_sign(value < 0), &value.unsigned_abs().to_string())
     }
 
-    /// `%o`, `%x` and `%X`.
+    /// `%u`, `%o`, `%x` and `%X`.
     pub fn format_unsigned(&self, value: u64, conversion: char) -> String {
         let (digits, prefix) = match conversion {
-            'o' => (format!("{value:o}"), "0o"),
+            'o' => (format!("{value:o}"), "0"),
             'X' => (format!("{value:X}"), "0X"),
-            _ => (format!("{value:x}"), "0x"),
+            'x' => (format!("{value:x}"), "0x"),
+            _ => (value.to_string(), ""),
         };
-        self.pad(&self.pad_digits(digits), true, if self.has('#') { prefix } else { "" })
+        self.format_digits(if self.has('#') && value != 0 { prefix } else { "" }, &digits)
     }
 
     /// `%s` and `%c`. `%c` ignores the precision.
     pub fn format_str(&self, text: &str) -> String {
         match self.precision {
-            Some(precision) => self.pad(&text.chars().take(precision).collect::<String>(), false, ""),
-            None => self.pad(text, false, ""),
+            Some(precision) => self.pad(&text.chars().take(precision).collect::<String>()),
+            None => self.pad(text),
         }
     }
 
@@ -80,23 +76,18 @@ impl Conversion<'_> {
                 _ => format_general(magnitude, precision.max(1), is_alternate),
             }
         };
-        let text = if value.is_sign_negative() && !value.is_nan() { format!("-{text}") } else { text };
         let text = if conversion.is_ascii_uppercase() { text.to_ascii_uppercase() } else { text };
-        self.pad(&text, true, "")
+        self.pad_number(self.get_sign(value.is_sign_negative() && !value.is_nan()), &text, true)
     }
 }
 
 fn format_fixed(value: f64, precision: usize, is_alternate: bool) -> String {
-    let digits = precision.min(MAX_FRACTION_DIGITS);
-    let mut text = format!("{value:.digits$}");
-    if precision == 0 && is_alternate {
-        text.push('.');
-    }
-    text + &"0".repeat(precision - digits)
+    let point = if precision == 0 && is_alternate { "." } else { "" };
+    format!("{value:.precision$}{point}")
 }
 
-fn split_exponent(value: f64, digits: usize) -> (String, i32) {
-    let text = format!("{value:.digits$e}");
+fn split_exponent(value: f64, precision: usize) -> (String, i32) {
+    let text = format!("{value:.precision$e}");
     let (mantissa, exponent) = text.split_once('e').expect("the format has an exponent");
     (mantissa.to_owned(), exponent.parse().expect("the exponent is an integer"))
 }
@@ -107,20 +98,16 @@ fn join_exponent(mantissa: &str, exponent: i32) -> String {
 }
 
 fn format_exponent(value: f64, precision: usize, is_alternate: bool) -> String {
-    let digits = precision.min(MAX_FRACTION_DIGITS);
-    let (mut mantissa, exponent) = split_exponent(value, digits);
-    if precision == 0 && is_alternate {
-        mantissa.push('.');
-    }
-    mantissa += &"0".repeat(precision - digits);
-    join_exponent(&mantissa, exponent)
+    let (mantissa, exponent) = split_exponent(value, precision);
+    let point = if precision == 0 && is_alternate { "." } else { "" };
+    join_exponent(&format!("{mantissa}{point}"), exponent)
 }
 
 fn format_general(value: f64, precision: usize, is_alternate: bool) -> String {
-    let (mantissa, exponent) = split_exponent(value, (precision - 1).min(MAX_FRACTION_DIGITS));
-    let is_fixed = (-4..precision as i64).contains(&(exponent as i64));
+    let (mantissa, exponent) = split_exponent(value, precision - 1);
+    let is_fixed = (-4..precision as i32).contains(&exponent);
     let mut text = if is_fixed {
-        format_fixed(value, (precision as i64 - 1 - exponent as i64) as usize, false)
+        format_fixed(value, (precision as i32 - 1 - exponent) as usize, false)
     } else {
         mantissa
     };
@@ -134,8 +121,8 @@ fn format_general(value: f64, precision: usize, is_alternate: bool) -> String {
     if is_fixed { text } else { join_exponent(&text, exponent) }
 }
 
-/// `float.hex`.
-pub fn float_hex(value: f64) -> String {
+/// `%a` without a width and a precision.
+pub fn format_hex_float(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();
     }

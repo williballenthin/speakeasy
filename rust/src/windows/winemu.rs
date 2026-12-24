@@ -32,10 +32,10 @@ use crate::{
     memmgr::MemoryManager,
     profiler::{AccessDetails, GuestCallbackFrame, InputMetadata, Profiler, Run},
     profiler_events::{EventType, NetTrafficProtocol, NetTrafficType, TracePosition},
-    pyutil::ntpath,
     report::{ErrorType, RunType},
     rng::Random,
     shared::Shared,
+    util::winpath,
     windows::{
         api_image::ApiModuleLoader,
         api_registry::ApiRegistry,
@@ -1083,7 +1083,7 @@ impl WindowsEmulator {
             let base = map.borrow().base;
             self.ensure_pe_import_hooks(base);
         }
-        let name = ntpath::basename(&process.borrow().path).to_owned();
+        let name = winpath::basename(&process.borrow().path).to_owned();
         self.create_thread(start, 0, Some(&process), Some(&name), false)?;
         self.child_processes.retain(|other| *other != process);
         Ok(())

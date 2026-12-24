@@ -3,8 +3,8 @@ use speakeasy_macros::api_handler;
 
 use crate::{
     errors::Result,
-    pyutil::ntpath,
     shared::Shared,
+    util::winpath,
     windows::{objman::Process, winemu::WindowsEmulator},
     winenv::{
         api::api::{self, ApiContext},
@@ -27,7 +27,7 @@ fn get_process_module_bases(emu: &WindowsEmulator, process: &Shared<Process>) ->
         return vec![module.borrow().base];
     }
 
-    let (module_name, _) = ntpath::splitext(ntpath::basename(&process.path));
+    let module_name = winpath::file_stem(&process.path);
     if !module_name.is_empty()
         && let Some(module) = emu.get_mod_by_name(module_name)
     {
@@ -141,7 +141,7 @@ impl Psapi {
 
         let Some(process) = get_process(emu, hProcess)? else { return Ok(0) };
         let module_path = get_module_file_name(emu, &process, hModule);
-        write_name(emu, ctx, ntpath::basename(&module_path), lpBaseName, nSize)
+        write_name(emu, ctx, winpath::basename(&module_path), lpBaseName, nSize)
     }
 
     // DWORD GetModuleFileNameEx(HANDLE hProcess, HMODULE hModule, LPTSTR lpFilename, DWORD nSize);

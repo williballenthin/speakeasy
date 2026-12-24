@@ -1,14 +1,14 @@
 //! The emulated network: sockets, WinInet objects, name lookups and HTTP requests.
+use std::io::{Cursor, Read};
 use std::rc::Rc;
 
 use crate::bail;
 use crate::config::{FileEntry, HttpVerb, NetworkConfig};
 use crate::errors::Result;
 use crate::profiler_events::{NetTrafficProtocol, NetTrafficType};
-use crate::pyutil::urllib::{ParseResult, urlparse};
-use crate::pyutil::{BytesIO, SEEK_CUR, SEEK_SET, posixpath};
 use crate::resources::read_config_file;
 use crate::shared::Shared;
+use crate::util::{url::Url, winpath};
 use crate::windows::handles::HandleTable;
 use crate::windows::objman::HandleAllocator;
 use crate::windows::winemu::WindowsEmulator;
@@ -73,7 +73,7 @@ pub struct Socket {
     pub connected_host: String,
     pub connected_port: u64,
     pub local_port: u64,
-    pub curr_packet: BytesIO,
+    pub curr_packet: Cursor<Vec<u8>>,
 }
 
 impl Socket {
@@ -87,7 +87,7 @@ impl Socket {
             connected_host: String::new(),
             connected_port: 0,
             local_port: 0,
-            curr_packet: BytesIO::default(),
+            curr_packet: Cursor::default(),
         }
     }
 
@@ -118,20 +118,27 @@ impl Socket {
     pub fn fill_recv_queue(&mut self, responses: &[FileEntry]) -> Result<()> {
         for response in responses {
             if let (FileEntry::Default(_), Some(path)) = (response, get_path(response.path())) {
-                self.curr_packet = BytesIO::new(read_config_file(path)?);
+                self.curr_packet = Cursor::new(read_config_file(path)?);
             }
         }
         Ok(())
     }
 
     /// Read received data. With `peek`, the data stays in the queue.
-    pub fn get_recv_data(&mut self, size: i64, peek: bool) -> Result<Vec<u8>> {
-        let data = self.curr_packet.read(size);
+    pub fn get_recv_data(&mut self, size: u64, peek: bool) -> Vec<u8> {
+        let position = self.curr_packet.position();
+        let data = read_bytes(&mut self.curr_packet, size);
         if peek {
-            self.curr_packet.seek(-(data.len() as i64), SEEK_CUR)?;
+            self.curr_packet.set_position(position);
         }
-        Ok(data)
+        data
     }
+}
+
+fn read_bytes(source: &mut Cursor<Vec<u8>>, size: u64) -> Vec<u8> {
+    let mut data = Vec::new();
+    source.take(size).read_to_end(&mut data).expect("a read from memory does not fail");
+    data
 }
 
 /// Get a path of the config that is not empty.
@@ -194,14 +201,15 @@ pub struct WininetRequest {
     pub handle: u64,
     /// The verb in lower case.
     pub verb: String,
-    pub objname: ParseResult,
+    /// The path of the object name, without the query and the fragment.
+    pub path: String,
     pub session: Shared<WininetSession>,
     pub ver: String,
     pub referrer: Option<String>,
     pub accept_types: Option<u64>,
     pub flags: u64,
     pub ctx: u64,
-    pub response: Option<Shared<BytesIO>>,
+    pub response: Option<Cursor<Vec<u8>>>,
 }
 
 impl WininetRequest {
@@ -232,8 +240,7 @@ impl WininetRequest {
 
     /// Get the request line and the headers. `headers` are the header lines of the caller.
     pub fn format_http_request(&self, headers: Option<&str>) -> String {
-        let mut request =
-            format!("{} {} {}\n", self.verb.to_uppercase(), self.objname.path, self.ver.to_uppercase());
+        let mut request = format!("{} {} {}\n", self.verb.to_uppercase(), self.path, self.ver.to_uppercase());
         request.push_str(headers.unwrap_or_default());
         request.push_str(&format!("Host: {}\n", self.get_server().as_deref().unwrap_or("0")));
         if let Some(user_agent) =
@@ -251,18 +258,19 @@ impl WininetRequest {
 
     /// Get the status line and the header lines of the response.
     pub fn get_response_headers(&mut self) -> Result<Vec<String>> {
-        let size = self.get_response()?.borrow().getvalue().len();
+        let size = self.get_response()?.get_ref().len();
         Ok(vec!["HTTP/1.1 200 OK".to_string(), format!("Content-Length: {size}")])
     }
 
     /// Get the size of the response data that the guest did not read.
     pub fn get_response_size(&mut self) -> Result<u64> {
         let response = self.get_response()?;
-        let mut response = response.borrow_mut();
-        let offset = response.tell();
-        let size = response.read(-1).len() as u64;
-        response.seek(offset as i64, SEEK_SET)?;
-        Ok(size)
+        Ok(response.get_ref().len() as u64 - response.position())
+    }
+
+    /// Read up to `size` bytes of the response.
+    pub fn read_response(&mut self, size: u64) -> Result<Vec<u8>> {
+        Ok(read_bytes(self.get_response()?, size))
     }
 
     /// Get the response data from the HTTP config.
@@ -273,16 +281,21 @@ impl WininetRequest {
     /// # Errors
     /// `EmuError::Network` if the config has no HTTP responses, and `EmuError::Value` if a response file is not
     /// readable.
-    pub fn get_response(&mut self) -> Result<Shared<BytesIO>> {
-        if let Some(response) = &self.response {
-            return Ok(response.clone());
-        }
+    pub fn get_response(&mut self) -> Result<&mut Cursor<Vec<u8>>> {
+        let response = match self.response.take() {
+            Some(response) => response,
+            None => Cursor::new(self.load_response()?),
+        };
+        Ok(self.response.insert(response))
+    }
+
+    fn load_response(&self) -> Result<Vec<u8>> {
         let config = self.get_instance().borrow().config.clone();
         if config.http.responses.is_empty() {
             bail!(Network, "No HTTP responses supplied");
         }
 
-        let url_ext = posixpath::splitext(&self.objname.path).1.to_lowercase();
+        let url_ext = winpath::split_extension(&self.path).1.to_lowercase();
         let mut data = None;
         let mut default_path = None;
         for response in &config.http.responses {
@@ -308,10 +321,7 @@ impl WininetRequest {
                 data = Some(read_config_file(path)?);
             }
         }
-
-        let response = Shared::new(BytesIO::new(data.unwrap_or_default()));
-        self.response = Some(response.clone());
-        Ok(response)
+        Ok(data.unwrap_or_default())
     }
 }
 
@@ -364,7 +374,6 @@ impl WininetInstance {
 /// the emulator record their events in the report.
 #[derive(Debug)]
 pub struct NetworkManager {
-    allocator: HandleAllocator,
     pub sockets: HandleTable<Shared<Socket>>,
     pub wininets: HandleTable<NetObject>,
     pub config: Rc<NetworkConfig>,
@@ -373,7 +382,6 @@ pub struct NetworkManager {
 impl NetworkManager {
     pub fn new(allocator: &HandleAllocator, config: Rc<NetworkConfig>) -> Self {
         Self {
-            allocator: allocator.clone(),
             sockets: HandleTable::new(allocator.clone()),
             wininets: HandleTable::new(allocator.clone()),
             config,
@@ -463,23 +471,16 @@ impl NetworkManager {
     }
 
     /// Open a request of a session.
-    ///
-    /// # Errors
-    /// `EmuError::Value` if the object name is a URL that is not valid.
     pub fn new_request(
         &mut self,
         session: &Shared<WininetSession>,
         params: RequestParams,
-    ) -> Result<Shared<WininetRequest>> {
+    ) -> Shared<WininetRequest> {
         let RequestParams { verb, objname, ver, referrer, accept_types, flags, ctx } = params;
-        let objname = urlparse(objname.as_deref().unwrap_or_default(), "").inspect_err(|_| {
-            // A request with a bad URL also uses a handle value.
-            self.allocator.allocate_handle();
-        })?;
         let request = Shared::new(WininetRequest {
             handle: 0,
             verb: verb.filter(|verb| !verb.is_empty()).map_or("get".to_string(), |verb| verb.to_lowercase()),
-            objname,
+            path: Url::parse(objname.as_deref().unwrap_or_default()).path.to_owned(),
             session: session.clone(),
             ver: ver.filter(|ver| !ver.is_empty()).unwrap_or_else(|| "HTTP/1.1".to_string()),
             referrer,
@@ -491,7 +492,7 @@ impl NetworkManager {
         let handle = self.wininets.new_handle(NetObject::Request(request.clone()));
         request.borrow_mut().handle = handle;
         session.borrow_mut().children.push(handle);
-        Ok(request)
+        request
     }
 
     /// Get the WinInet object of an open handle, or None if the object has another type.
@@ -571,10 +572,10 @@ impl NetworkManager {
     pub fn recv(
         emu: &mut WindowsEmulator,
         socket: &Shared<Socket>,
-        size: i64,
+        size: u64,
         peek: bool,
     ) -> Result<Vec<u8>> {
-        let data = socket.borrow_mut().get_recv_data(size, peek)?;
+        let data = socket.borrow_mut().get_recv_data(size, peek);
         if !data.is_empty() {
             Self::record_traffic(emu, socket, NetTrafficType::DataIn, "winsock.recv", &data);
         }
@@ -643,7 +644,9 @@ impl NetworkManager {
             .netman
             .new_session(instance, SessionParams { server, port, flags, ctx, ..Default::default() });
         let (verb, objname) = (Some("GET".to_string()), Some(url.to_string()));
-        emu.netman.new_request(&session, RequestParams { verb, objname, flags, ctx, ..Default::default() })
+        Ok(emu
+            .netman
+            .new_request(&session, RequestParams { verb, objname, flags, ctx, ..Default::default() }))
     }
 
     /// Close a socket handle. Returns false if the socket handle is not open.

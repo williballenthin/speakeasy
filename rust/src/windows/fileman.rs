@@ -11,12 +11,12 @@ use crate::config::{ByteFillConfig, FileEntry, FileEntryFullPath, SpeakeasyConfi
 use crate::errors::Result;
 use crate::profiler::AccessDetails;
 use crate::profiler_events::EventType;
-use crate::pyutil::fnmatch::fnmatch;
-use crate::pyutil::{BytesIO, SEEK_CUR, SEEK_END, SEEK_SET, ntpath, parse_int, repr_str, shlex};
 use crate::resources::{does_config_file_exist, read_config_file};
 use crate::shared::Shared;
+use crate::util::{wildcard::matches_wildcard, winpath};
 use crate::windows::objman::{Object, Process};
 use crate::windows::winemu::WindowsEmulator;
+use crate::winenv::api::usermode::shell32::split_command_line;
 
 const DIRECTORY_ENV_VARS: &[&str] = &[
     "allusersprofile",
@@ -42,17 +42,17 @@ pub fn is_null_device(path: &str) -> bool {
 }
 
 pub fn get_path_key(path: &str) -> String {
-    ntpath::normpath(path).trim_end_matches('\\').to_lowercase()
+    winpath::normalize(path).trim_end_matches('\\').to_lowercase()
 }
 
 /// Add the keys of `dir` and of its ancestors, if `dir` is a full path.
 fn add_directory_keys(keys: &mut HashSet<String>, dir: &str) {
-    if ntpath::splitdrive(dir).0.is_empty() || dir.contains(['*', '?']) {
+    if winpath::get_drive(dir).is_empty() || dir.contains(['*', '?']) {
         return;
     }
     let mut key = get_path_key(dir);
     while keys.insert(key.clone()) {
-        key = get_path_key(ntpath::dirname(&key));
+        key = get_path_key(winpath::dirname(&key));
     }
 }
 
@@ -120,7 +120,7 @@ pub struct File {
     pub kind: FileKind,
     pub path: String,
     /// The contents. None until the first use loads them from the config entry. The duplicates of a file share them.
-    pub data: Option<Shared<BytesIO>>,
+    pub data: Option<Shared<Vec<u8>>>,
     pub pos: u64,
     /// The file that this file object duplicates.
     pub origin: Option<Shared<File>>,
@@ -136,7 +136,7 @@ impl File {
         Self {
             kind: FileKind::File,
             path: path.to_string(),
-            data: (!data.is_empty()).then(|| Shared::new(BytesIO::new(data))),
+            data: (!data.is_empty()).then(|| Shared::new(data)),
             pos: 0,
             origin: None,
             bytes_written: 0,
@@ -168,11 +168,11 @@ impl File {
     /// # Errors
     /// `EmuError::Value` if the config entry gives a host file that is not readable. The other data methods have the
     /// same error.
-    pub fn get_buffer(&mut self) -> Result<Shared<BytesIO>> {
+    pub fn get_buffer(&mut self) -> Result<Shared<Vec<u8>>> {
         if let Some(data) = &self.data {
             return Ok(data.clone());
         }
-        let data = Shared::new(BytesIO::new(self.handle_file_data()?));
+        let data = Shared::new(self.handle_file_data()?);
         self.data = Some(data.clone());
         Ok(data)
     }
@@ -193,53 +193,34 @@ impl File {
 
     /// Get the SHA-256 of the contents in hex.
     pub fn get_hash(&mut self) -> Result<String> {
-        let digest = Sha256::digest(self.get_buffer()?.borrow().getvalue());
+        let digest = Sha256::digest(&*self.get_buffer()?.borrow());
         Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     pub fn get_size(&mut self) -> Result<u64> {
-        Ok(self.get_buffer()?.borrow().getvalue().len() as u64)
+        Ok(self.get_buffer()?.borrow().len() as u64)
     }
 
-    /// Read up to `size` bytes at the file pointer, or all bytes to the end for a negative size.
-    ///
-    /// At the end of the file, `reset_pointer` moves the file pointer to the start before the read.
-    pub fn get_data(&mut self, size: i64, reset_pointer: bool) -> Result<Vec<u8>> {
+    /// Read up to `size` bytes at the file pointer, and move the file pointer past them.
+    pub fn get_data(&mut self, size: u64) -> Result<Vec<u8>> {
         if self.is_null_device() {
             return Ok(Vec::new());
         }
         let buffer = self.get_buffer()?;
-        if self.pos == self.get_size()? {
-            if !reset_pointer {
-                return Ok(Vec::new());
-            }
-            self.pos = 0;
-        }
-        let mut buffer = buffer.borrow_mut();
-        buffer.seek(self.pos as i64, SEEK_SET)?;
-        let data = buffer.read(size);
-        self.pos = buffer.tell();
-        Ok(data)
+        let buffer = buffer.borrow();
+        let start = self.pos.min(buffer.len() as u64) as usize;
+        let size = size.min((buffer.len() - start) as u64) as usize;
+        self.pos += size as u64;
+        Ok(buffer[start..start + size].to_vec())
     }
 
     /// Get all the file data and keep the file pointer.
     pub fn get_contents(&mut self) -> Result<Vec<u8>> {
-        Ok(self.get_buffer()?.borrow().getvalue().to_vec())
+        Ok(self.get_buffer()?.borrow().clone())
     }
 
-    /// Move the file pointer. `whence` is `SEEK_SET`, `SEEK_CUR` or `SEEK_END`; another value has no effect.
-    ///
-    /// # Errors
-    /// `EmuError::Value` if the new position is negative for `SEEK_SET`, or too large.
-    pub fn seek(&mut self, offset: i64, whence: u32) -> Result<()> {
-        if ![SEEK_CUR, SEEK_SET, SEEK_END].contains(&whence) {
-            return Ok(());
-        }
-        let buffer = self.get_buffer()?;
-        let mut buffer = buffer.borrow_mut();
-        buffer.seek(self.pos as i64, SEEK_SET)?;
-        self.pos = buffer.seek(offset, whence)?;
-        Ok(())
+    pub fn seek(&mut self, position: u64) {
+        self.pos = position;
     }
 
     pub fn tell(&self) -> u64 {
@@ -252,9 +233,7 @@ impl File {
             return Ok(());
         }
         let buffer = self.get_buffer()?;
-        let mut buffer = buffer.borrow_mut();
-        buffer.seek(0, SEEK_END)?;
-        buffer.write(data)?;
+        buffer.borrow_mut().extend_from_slice(data);
         self.count_written(data.len());
         Ok(())
     }
@@ -269,11 +248,23 @@ impl File {
         let buffer = self.get_buffer()?;
         let mut buffer = buffer.borrow_mut();
         if self.append {
-            self.pos = buffer.seek(0, SEEK_END)?;
+            self.pos = buffer.len() as u64;
         }
-        buffer.seek(self.pos as i64, SEEK_SET)?;
-        buffer.write(data)?;
-        self.pos = buffer.tell();
+        if data.is_empty() {
+            return Ok(());
+        }
+        let start = usize::try_from(self.pos).unwrap_or(usize::MAX);
+        let end = start.saturating_add(data.len());
+        if end > buffer.len() {
+            // The guest can move the file pointer to a position for which the host has no memory.
+            let missing = end - buffer.len();
+            if buffer.try_reserve(missing).is_err() {
+                bail!(Value, "no memory for a file of {end} bytes");
+            }
+            buffer.resize(end, 0);
+        }
+        buffer[start..end].copy_from_slice(data);
+        self.pos = end as u64;
         self.count_written(data.len());
         Ok(())
     }
@@ -286,10 +277,7 @@ impl File {
     }
 
     pub fn remove_data(&mut self) -> Result<()> {
-        let buffer = self.get_buffer()?;
-        let mut buffer = buffer.borrow_mut();
-        buffer.seek(0, SEEK_SET)?;
-        buffer.truncate();
+        self.get_buffer()?.borrow_mut().clear();
         self.pos = 0;
         Ok(())
     }
@@ -301,7 +289,10 @@ impl File {
             return read_config_file(path);
         }
         let Some(fill) = config.byte_fill() else { return Ok(Vec::new()) };
-        let byte = u8::try_from(parse_int(&fill.byte, 16)?).unwrap_or_default();
+        let digits = fill.byte.trim_start_matches("0x").trim_start_matches("0X");
+        let Ok(byte) = u8::from_str_radix(digits, 16) else {
+            bail!(Value, "the fill byte {:?} is not a hex byte", fill.byte);
+        };
         let mut data = Vec::new();
         let size = usize::try_from(fill.size).unwrap_or(usize::MAX);
         if data.try_reserve_exact(size).is_err() {
@@ -338,11 +329,7 @@ impl FileManager {
     /// `EmuError::Value` if the command line of the config has no closing quotation or no program name.
     pub fn new(config: Rc<SpeakeasyConfig>) -> Result<Self> {
         let cmdline = config.process.command_line.as_deref().unwrap_or_default();
-        let emulated_binname = match shlex::split(cmdline)?.into_iter().next() {
-            Some(name) => name,
-            None if cmdline.is_empty() => String::new(),
-            None => bail!(Value, "list index out of range"),
-        };
+        let emulated_binname = split_command_line(cmdline).into_iter().next().unwrap_or_default();
 
         let full_path_entries: Vec<&FileEntryFullPath> = config
             .filesystem
@@ -411,8 +398,8 @@ impl FileManager {
     /// A pattern is for example `C:\*` or `C:\Windows\*.exe`. Each item is a name and whether it is a directory. The
     /// configured file paths give the directories.
     pub fn find_matching_entries(&self, search: &str) -> Vec<(String, bool)> {
-        let search_dir = ntpath::dirname(search).to_lowercase();
-        let pattern = ntpath::basename(search).to_lowercase();
+        let search_dir = winpath::dirname(search).to_lowercase();
+        let pattern = winpath::basename(search).to_lowercase();
         let mut entries: Vec<(String, bool)> = Vec::new();
         if pattern.is_empty() {
             return entries;
@@ -425,7 +412,7 @@ impl FileManager {
                 Some((child, _)) => (child, true),
                 None => (remainder, false),
             };
-            if !entries.iter().any(|(name, _)| name == child) && fnmatch(child, &pattern) {
+            if !entries.iter().any(|(name, _)| name == child) && matches_wildcard(child, &pattern) {
                 entries.push((child.to_string(), is_dir));
             }
         }
@@ -490,10 +477,10 @@ impl FileManager {
 
     /// Resolve a relative path against the current directory.
     pub fn get_full_path(&self, path: &str) -> String {
-        if ntpath::isabs(path) {
+        if winpath::is_absolute(path) {
             return path.to_string();
         }
-        ntpath::normpath(&ntpath::join(&self.config.process.current_dir, path))
+        winpath::normalize(&winpath::join(&self.config.process.current_dir, path))
     }
 
     pub fn get_file_from_path(emu: &WindowsEmulator, path: &str) -> Option<Shared<File>> {
@@ -620,10 +607,10 @@ impl FileManager {
     pub fn read_file(
         emu: &mut WindowsEmulator,
         file: &Shared<File>,
-        size: i64,
+        size: u64,
         buffer: u64,
     ) -> Result<Vec<u8>> {
-        let data = file.borrow_mut().get_data(size, false)?;
+        let data = file.borrow_mut().get_data(size)?;
         let path = file.borrow().path.clone();
         let details =
             AccessDetails { data: &data, buffer, size: Some(data.len() as u64), ..Default::default() };
@@ -679,7 +666,7 @@ impl FileManager {
         // A full_path entry matches first, then a configured module, then a by_ext entry, then the default entry.
         let entries = &self.config.filesystem.files;
         let lower = path.to_lowercase();
-        let matches_path = |entry: &&FileEntry| matches!(entry, FileEntry::FullPath(entry) if fnmatch(&lower, &entry.emu_path.to_lowercase()));
+        let matches_path = |entry: &&FileEntry| matches!(entry, FileEntry::FullPath(entry) if matches_wildcard(&lower, &entry.emu_path.to_lowercase()));
         if let Some(entry) = entries.iter().find(matches_path) {
             return Some(entry.clone());
         }
@@ -693,7 +680,7 @@ impl FileManager {
             }));
         }
 
-        let path_ext = ntpath::splitext(&path).1.trim_matches('.').to_lowercase();
+        let path_ext = winpath::split_extension(&path).1.trim_matches('.').to_lowercase();
         let matches_ext =
             |entry: &&FileEntry| matches!(entry, FileEntry::ByExt(entry) if entry.ext == path_ext);
         let by_ext = if path_ext.is_empty() { None } else { entries.iter().find(matches_ext) };
@@ -750,7 +737,7 @@ impl FileManager {
             self.created_dirs.iter().for_each(|dir| add_directory_keys(&mut keys, dir));
             self.files
                 .iter()
-                .for_each(|file| add_directory_keys(&mut keys, ntpath::dirname(&file.borrow().path)));
+                .for_each(|file| add_directory_keys(&mut keys, winpath::dirname(&file.borrow().path)));
             keys.contains(&key)
         }
     }
@@ -764,7 +751,7 @@ impl FileManager {
             let value = process.env.get(*name).map_or("", String::as_str);
             value.split(';').for_each(|dir| add_directory_keys(&mut keys, dir));
         }
-        self.walk_files().into_iter().for_each(|path| add_directory_keys(&mut keys, ntpath::dirname(path)));
+        self.walk_files().into_iter().for_each(|path| add_directory_keys(&mut keys, winpath::dirname(path)));
         keys
     }
 
@@ -800,7 +787,7 @@ impl FileManager {
             return Ok(Some(file));
         }
         let Some(config) = emu.fileman.get_emu_file(&path) else {
-            log::debug!("file_open: no handler for path {}", repr_str(&path));
+            log::debug!("file_open: no handler for path {path:?}");
             return Ok(None);
         };
         if let Some(real_path) =

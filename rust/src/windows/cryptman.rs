@@ -9,7 +9,6 @@ use digest::DynDigest;
 use hmac::Hmac;
 use indexmap::IndexSet;
 use num_bigint::BigUint;
-use num_traits::One;
 
 use crate::shared::Shared;
 use crate::windows::handles::{HANDLE_MASK, HandleTable};
@@ -81,7 +80,7 @@ pub struct RsaPublicKey {
 impl RsaPublicKey {
     /// Get the key, or None if the modulus and the exponent do not make an RSA key.
     pub fn new(n: BigUint, e: BigUint) -> Option<Self> {
-        let is_valid = e > BigUint::one() && e < n && get_gcd(&n, &e).is_one() && n.bit(0);
+        let is_valid = e > BigUint::from(1u8) && e < n && get_gcd(&n, &e) == BigUint::from(1u8) && n.bit(0);
         is_valid.then_some(Self { n, e })
     }
 

@@ -7,7 +7,7 @@ use speakeasy_macros::api_handler;
 use crate::{
     errors::Result,
     pe::Pe,
-    pyutil::ntpath,
+    util::winpath,
     windows::{fileman::FileManager, loaders::ResourceId, winemu::WindowsEmulator},
     winenv::{
         api::api::{self, ApiContext},
@@ -97,7 +97,7 @@ fn get_module_resource(emu: &mut WindowsEmulator, path: &str) -> Result<Option<V
         let module = module.borrow();
         let emu_path = module.emu_path.to_lowercase();
         if lowered != emu_path
-            && lowered != ntpath::basename(&emu_path)
+            && lowered != winpath::basename(&emu_path)
             && lowered != module.name.to_lowercase()
         {
             return None;

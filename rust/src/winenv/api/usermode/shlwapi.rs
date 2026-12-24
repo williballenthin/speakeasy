@@ -1,7 +1,7 @@
 //! The API handlers of shlwapi.dll.
 use crate::{
     errors::Result,
-    pyutil::{ntpath, urllib::urljoin},
+    util::{url, winpath},
     windows::winemu::WindowsEmulator,
     winenv::{
         api::{
@@ -362,7 +362,7 @@ impl Shlwapi {
     fn PathStripPath(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<()> {
         let &[pszPath] = argv else { unreachable!() };
         let s = read_string_arg(emu, ctx, "pszPath", pszPath)?;
-        let mod_name = format!("{}\0", ntpath::basename(&s));
+        let mod_name = format!("{}\0", winpath::basename(&s));
         api::mem_write(emu, pszPath, &api::encode_string(&mod_name, ctx.get_char_width())?)
     }
 
@@ -484,7 +484,7 @@ impl Shlwapi {
         let relative = emu.read_mem_string(pszRelative, cw, 0)?;
         ctx.args.at(0).set_display(&base);
         ctx.args.at(1).set_display(&relative);
-        let combined = urljoin(&base, &relative)?;
+        let combined = url::combine(&base, &relative);
         let length = get_length(&combined);
         let size = emu.read_u32(pcchCombined)?;
         if pszCombined == 0 || size as usize <= length {

@@ -9,8 +9,8 @@ use crate::{
     errors::{EmuError, Result},
     profiler::ProcessEventDetails,
     profiler_events::EventType,
-    pyutil::ntpath,
     shared::Shared,
+    util::winpath,
     windows::{fileman::FileManager, objman::Process, winemu::WindowsEmulator},
     winenv::{
         api::{
@@ -257,7 +257,7 @@ fn shell_execute(
     // lpDirectory is the working directory of the new process. The join keeps an absolute lpFile as is, and puts a
     // root-relative lpFile on the drive of lpDirectory.
     if !dn.is_empty() && !file.is_empty() {
-        file = ntpath::join(&dn, &file);
+        file = winpath::join(&dn, &file);
     }
 
     // lpFile can be in quotes. The command line of the new process starts with the quoted path.

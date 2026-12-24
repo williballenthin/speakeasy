@@ -16,9 +16,9 @@ use crate::{
     cli_config::{apply_config_args, get_config_args},
     config::SpeakeasyConfig,
     errors::Result,
-    pyutil::shlex,
     report_types::{WideInt, model_dump_json},
     speakeasy::{DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
+    util::command_line,
     version::VERSION,
     volumes::apply_volumes,
     windows::winemu::ExitEvent,
@@ -402,7 +402,7 @@ fn read_config(path: &str) -> Result<SpeakeasyConfig, String> {
 
 /// Check the options, and build the config from the config file, the volumes and the config flags, in this order.
 fn make_job(args: Args, matches: &ArgMatches) -> Result<Job, String> {
-    let argv = shlex::split(&args.argv).map_err(|error| format!("Invalid --argv: {error}"))?;
+    let argv = command_line::split_posix(&args.argv).map_err(|error| format!("Invalid --argv: {error}"))?;
     let mut config = read_config(&args.config)?;
     apply_volumes(&mut config, &args.volumes).map_err(|error| error.to_string())?;
     let config = apply_config_args(&config, matches).map_err(|error| error.to_string())?;

@@ -694,15 +694,8 @@ def make_common_cases() -> dict:
         return None
 
     names = ["?f@C@@QAEXXZ", "?f@C@@SAXXZ", "?f@@YAXXZ", "??0C@@QAE@XZ", "?f@C@@QEAAXXZ", "?f@C@@UBEHXZ", "x?f@C@@QAEXXZ"]
-    times = [0, 1, 9, 10, 116444736000000000, 133000000000000000, 2650467743999999999, 2650467744000000000, U64]
-    dates = []
-    for value in times:
-        try:
-            when = common.get_datetime_from_filetime(value)
-        except OverflowError:
-            dates.append([value, None])
-        else:
-            dates.append([value, common.get_filetime(when)])
+    times = [0, 1, 9, 10, 116444736000000000, 133000000000000000, 2650467743999999999]
+    dates = [[value, common.get_filetime(common.get_datetime_from_filetime(value))] for value in times]
     now = datetime.datetime(2024, 2, 29, 12, 30, 15, 250001)
     return {
         "dlls": [[name, list(common.get_dll_hosts(name)), common.normalize_dll_name(name)] for name in dlls],

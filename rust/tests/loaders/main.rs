@@ -6,10 +6,10 @@ use std::{cell::RefCell, collections::BTreeSet, env, fs};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use speakeasy::{
+    config::parse_start_time,
     errors::{EmuError, Result},
     pe::{Headers, Pe},
     profiler_events::ApiArgType,
-    pyutil::datetime::DateTime,
     windows::{
         api_image::{ApiModuleLoader, HandlerNames, encode_api_stub, encode_jump},
         call_site::{CallSiteDecoder, GuestState, find_call_site},
@@ -740,7 +740,11 @@ fn small_functions() {
         let time = get_datetime_from_filetime(get_u64(&case[0])).ok();
         assert_eq!(json!(time.map(|time| get_filetime(&time))), case[1], "{}", case[0]);
     }
-    let time = DateTime::fromisoformat(&format!("{}+00:00", get_str(&cases["local_time"][0]))).unwrap();
+    // The last year of a SYSTEMTIME is 30827.
+    let time = get_datetime_from_filetime(0x7FFF_35F4_F06C_7FFF).unwrap();
+    assert_eq!(time.to_rfc3339(), "+30827-12-31T23:59:59.999999+00:00");
+    assert!(get_datetime_from_filetime(u64::MAX).is_err());
+    let time = parse_start_time(&format!("{}Z", get_str(&cases["local_time"][0]))).unwrap();
     assert_eq!(get_filetime(&time), cases["local_time"][1]);
     for case in get_list(&cases["perms"]) {
         let perms = perms_from_section_chars(get_u64(&case[0]) as u32);

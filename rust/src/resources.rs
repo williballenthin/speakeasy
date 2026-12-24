@@ -3,7 +3,6 @@ use std::borrow::Cow;
 
 use crate::bail;
 use crate::errors::Result;
-use crate::pyutil::repr_str;
 
 /// The prefix of a config path that is relative to the embedded files.
 pub const ROOT: &str = "$ROOT$";
@@ -36,13 +35,13 @@ pub fn read_config_file(path: &str) -> Result<Vec<u8>> {
     if path.starts_with(ROOT) {
         return match read_resource(path) {
             Some(data) => Ok(data.into_owned()),
-            None => bail!(Value, "[Errno 2] No such file or directory: {}", repr_str(path)),
+            None => bail!(Value, "[Errno 2] No such file or directory: {path:?}"),
         };
     }
     std::fs::read(path).or_else(|error| {
         let text = error.to_string();
         let (message, _) = text.split_once(" (os error").unwrap_or((&text, ""));
-        bail!(Value, "[Errno {}] {message}: {}", error.raw_os_error().unwrap_or_default(), repr_str(path))
+        bail!(Value, "[Errno {}] {message}: {path:?}", error.raw_os_error().unwrap_or_default())
     })
 }
 

@@ -116,7 +116,7 @@ impl WindowsEmulator {
             log::info!(
                 "{}: {} -> {}",
                 pc.map_or_else(|| "?".to_owned(), |pc| format!("0x{pc:x}")),
-                crate::pyutil::repr_str(&format!("{api_name}({})", text.join(", "))),
+                crate::util::text::quote(&format!("{api_name}({})", text.join(", "))),
                 value.map_or_else(|| "None".to_owned(), |value| format!("0x{value:x}")),
             );
         }

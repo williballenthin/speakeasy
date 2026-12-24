@@ -3,8 +3,8 @@ use speakeasy_macros::api_handler;
 
 use crate::{
     errors::Result,
-    pyutil::{rpartition, urllib::urlparse},
     shared::Shared,
+    util::url::Url,
     windows::{
         netman::{
             NetworkManager, RequestParams, SessionParams, WininetInstance, WininetRequest, WininetSession,
@@ -12,14 +12,11 @@ use crate::{
         winemu::WindowsEmulator,
     },
     winenv::{
-        api::{
-            api::{self, ApiContext},
-            usermode::ws2_32::get_read_size,
-        },
+        api::api::{self, ApiContext},
         arch,
         defs::{
             enums::{HTTP_QUERY, INTERNET_FLAGS, INTERNET_OPTION},
-            lookup::{decode, get_value},
+            lookup::decode,
             windows::windows as windefs,
             wininet as inetdefs,
         },
@@ -27,8 +24,6 @@ use crate::{
 };
 
 const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006;
-const DEFAULT_PORTS: &[(&str, u64)] = &[("http", 80), ("https", 443), ("ftp", 21)];
-
 /// Read a string argument, and show it as the display of the argument `name`. A NULL pointer gives `None`.
 pub(crate) fn read_string_arg(
     emu: &mut WindowsEmulator,
@@ -72,24 +67,30 @@ pub(crate) fn crack_url(
     let mut url_comp = inetdefs::URL_COMPONENTS::new(emu.ptr_size);
     emu.mem_cast(&mut url_comp, components)?;
 
-    match urlparse(url, "")?.scheme.as_str() {
-        "https" => url_comp.nScheme = inetdefs::INTERNET_SCHEME_HTTPS,
-        "http" => url_comp.nScheme = inetdefs::INTERNET_SCHEME_HTTP,
-        _ => {}
+    let parts = Url::parse(url);
+    if parts.scheme.eq_ignore_ascii_case("https") {
+        url_comp.nScheme = inetdefs::INTERNET_SCHEME_HTTPS;
+    } else if parts.scheme.eq_ignore_ascii_case("http") {
+        url_comp.nScheme = inetdefs::INTERNET_SCHEME_HTTP;
     }
-    let (port, mut parts) = inetdefs::crack_url(url)?;
+    url_comp.nPort = parts.port.or(parts.get_default_port()).unwrap_or(0);
+    let mut path = parts.path.to_owned();
     if is_path_with_extra_info && url_comp.dwExtraInfoLength == 0 {
-        let (path, start) = &mut parts["UrlPath"];
-        *path = url.chars().skip(*start).collect();
+        path += parts.extra_info;
     }
-    url_comp.nPort = port;
-    for (part, (text, offset)) in parts {
-        let (buffer, length) = match part {
-            "Scheme" => (&mut url_comp.lpszScheme, &mut url_comp.dwSchemeLength),
-            "HostName" => (&mut url_comp.lpszHostName, &mut url_comp.dwHostNameLength),
-            "UrlPath" => (&mut url_comp.lpszUrlPath, &mut url_comp.dwUrlPathLength),
-            "ExtraInfo" => (&mut url_comp.lpszExtraInfo, &mut url_comp.dwExtraInfoLength),
-            _ => unreachable!("crack_url gives only these parts"),
+    let get_offset = |part: &str| url[..part.as_ptr() as usize - url.as_ptr() as usize].chars().count();
+    let texts = [
+        (parts.scheme, get_offset(parts.scheme)),
+        (parts.host, get_offset(parts.host)),
+        (&path, get_offset(parts.path)),
+        (parts.extra_info, get_offset(parts.extra_info)),
+    ];
+    for (index, (text, offset)) in texts.into_iter().enumerate() {
+        let (buffer, length) = match index {
+            0 => (&mut url_comp.lpszScheme, &mut url_comp.dwSchemeLength),
+            1 => (&mut url_comp.lpszHostName, &mut url_comp.dwHostNameLength),
+            2 => (&mut url_comp.lpszUrlPath, &mut url_comp.dwUrlPathLength),
+            _ => (&mut url_comp.lpszExtraInfo, &mut url_comp.dwExtraInfoLength),
         };
         if *length == 0 {
             continue;
@@ -102,7 +103,7 @@ pub(crate) fn crack_url(
                 emu.set_last_error(windefs::ERROR_INSUFFICIENT_BUFFER)?;
                 return Ok(false);
             }
-            emu.write_mem_string(&text, *buffer, char_width)?;
+            emu.write_mem_string(text, *buffer, char_width)?;
         } else {
             *buffer = address.wrapping_add((offset * char_width) as u64);
         }
@@ -121,8 +122,7 @@ pub(crate) fn read_response(
     size: u64,
     bytes_read: u64,
 ) -> Result<()> {
-    let response = request.borrow_mut().get_response()?;
-    let data = response.borrow_mut().read(get_read_size(size)?);
+    let data = request.borrow_mut().read_response(size)?;
 
     if buffer != 0 {
         api::mem_write(emu, buffer, &data)?;
@@ -268,7 +268,7 @@ impl Wininet {
             flags: dwFlags,
             ctx: dwContext,
         };
-        let req = emu.netman.new_request(&sess, params)?;
+        let req = emu.netman.new_request(&sess, params);
         let hdl = req.borrow().get_handle();
         Ok(hdl)
     }
@@ -406,19 +406,17 @@ impl Wininet {
         ctx.arg("dwFlags").set_display(decode(&INTERNET_FLAGS::TABLE, dwFlags));
 
         let Some(wini) = get_wininet::<Shared<WininetInstance>>(emu, hInternet)? else { return Ok(0) };
-        let crack = urlparse(&url, "")?;
-        let scheme = crack.scheme.as_str();
-        let mut server = rpartition(&crack.netloc, "@").2;
-        let default_port = get_value(DEFAULT_PORTS, scheme).filter(|_| !server.is_empty());
-        let Some(mut port) = default_port else {
+        let parts = Url::parse(&url);
+        let is_supported =
+            ["http", "https", "ftp"].iter().any(|scheme| parts.scheme.eq_ignore_ascii_case(scheme));
+        // INTERNET_INVALID_PORT_NUMBER, which is 0, stands for the default port.
+        let port = parts.port.filter(|port| *port != 0).or(parts.get_default_port());
+        let Some(port) = port.filter(|_| is_supported && !parts.host.is_empty()) else {
             emu.set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME)?;
             return Ok(0);
         };
-        if let Some(explicit_port) = crack.port().ok().flatten().filter(|port| *port != 0) {
-            port = explicit_port.into();
-            server = rpartition(server, ":").0;
-        }
-        let secure = scheme == "https";
+        let (server, port) = (parts.host, port.into());
+        let secure = parts.scheme.eq_ignore_ascii_case("https");
         let req =
             NetworkManager::open_url(emu, &wini, &url, server, port, &headers, dwFlags, dwContext, secure)?;
         let hdl = req.borrow().get_handle();

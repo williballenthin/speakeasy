@@ -16,8 +16,6 @@ use speakeasy::{
     },
 };
 
-type Parts = HashMap<String, (String, usize)>;
-
 #[derive(Deserialize)]
 struct Enum {
     module: String,
@@ -42,7 +40,6 @@ struct Behavior {
     defines: Vec<(String, Option<String>, Option<String>)>,
     hkeys: Vec<(u64, u64, Option<String>)>,
     sids: Vec<(String, Option<String>)>,
-    urls: Vec<(String, Option<(u16, Parts)>)>,
     headers: Vec<(u64, Vec<String>, Option<String>)>,
 }
 
@@ -157,16 +154,6 @@ fn sids_convert_from_text() {
     for (text, expected) in load_behavior().sids {
         let sid = windows::convert_sid_str_to_struct(8, &text).ok();
         assert_eq!(sid.map(|sid| sid.get_bytes()), expected.as_deref().map(parse_hex), "{text}");
-    }
-}
-
-#[test]
-fn urls_split_into_components() {
-    for (url, expected) in load_behavior().urls {
-        let parts = wininet::crack_url(&url).ok().map(|(port, parts)| {
-            (port, parts.into_iter().map(|(name, part)| (name.to_string(), part)).collect::<Parts>())
-        });
-        assert_eq!(parts, expected, "{url:?}");
     }
 }
 

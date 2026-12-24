@@ -15,8 +15,8 @@ use crate::{
     emu_struct::EmuStruct,
     errors::Result,
     memmgr::MapOptions,
-    pyutil::{ntpath, posixpath},
     shared::Shared,
+    util::winpath,
     windows::{
         common as winemu,
         fileman::{File, FileMap},
@@ -361,7 +361,7 @@ impl Driver {
         let name = encode_utf16(&path);
         let address = entry.address + entry.sizeof() as u64;
         emu.mem_write(address, &name)?;
-        let base_length = encode_utf16(ntpath::basename(&path)).len();
+        let base_length = encode_utf16(winpath::basename(&path)).len();
         set_unicode_string(&mut entry.object.FullDllName, name.len(), name.len(), address);
         let base_address = address + (name.len() - base_length) as u64;
         set_unicode_string(&mut entry.object.BaseDllName, base_length, base_length, base_address);
@@ -400,8 +400,7 @@ impl Driver {
             self.object.DriverSize = pe.image_size as u32;
             self.object.DriverInit = pe.base.wrapping_add(pe.ep);
             if name.is_none() {
-                let (root, _) = posixpath::splitext(&pe.path);
-                name = Some(format!("\\Driver\\{}", posixpath::basename(root)));
+                name = Some(format!("\\Driver\\{}", winpath::file_stem(&pe.path)));
             }
         }
         let string = encode_utf16(name.as_deref().unwrap_or(""));
@@ -777,7 +776,7 @@ impl Process {
             is_peb_active: false,
             initializing_peb: false,
             path: path.to_owned(),
-            image: ntpath::basename(path).to_owned(),
+            image: winpath::basename(path).to_owned(),
             title: String::new(),
         };
         process.set_process_parameters(emu)?;
@@ -885,7 +884,7 @@ impl Process {
         let name = encode_utf16(&format!("{emu_path}\0"));
         let address = entry.address + entry.sizeof() as u64;
         emu.mem_write(address, &name)?;
-        let base_length = encode_utf16(ntpath::basename(&emu_path)).len() + 2;
+        let base_length = encode_utf16(winpath::basename(&emu_path)).len() + 2;
         set_unicode_string(&mut entry.object.FullDllName, name.len() - 2, name.len(), address);
         let base_address = address + (name.len() - base_length) as u64;
         set_unicode_string(&mut entry.object.BaseDllName, base_length - 2, base_length, base_address);

@@ -12,9 +12,9 @@ use crate::{
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE, RegionProtection, get_protection_regions},
     pe::Pe,
     profiler::{InputMetadata, Run},
-    pyutil::ntpath,
     report::{Arch, ErrorInfo, ErrorType, FileType},
     shared::Shared,
+    util::winpath,
     windows::{
         api_image::ApiModuleLoader,
         api_registry::{ApiEntry, SymbolRef, module_name},
@@ -72,7 +72,7 @@ pub fn get_export_aliases(exports: &[ExportEntry]) -> Vec<Vec<ExportEntry>> {
 
 /// Get the type of a module from the extension of its path.
 fn get_module_type(path: &str) -> ModuleType {
-    match ntpath::splitext(path).1.to_lowercase().as_str() {
+    match winpath::split_extension(path).1.to_lowercase().as_str() {
         ".exe" => ModuleType::Exe,
         ".sys" => ModuleType::Driver,
         _ => ModuleType::Dll,
@@ -338,7 +338,7 @@ impl WindowsEmulator {
         let Some(module) = start.and_then(|start| self.get_mod_from_addr(start)) else { return Ok(()) };
         let (directory, name) = {
             let module = module.borrow();
-            let name = ntpath::splitext(ntpath::basename(&module.emu_path)).0.to_owned();
+            let name = winpath::file_stem(&module.emu_path).to_owned();
             (module.image.tls_directory, name)
         };
         if let Some(directory) = directory.filter(|directory| *directory != 0) {
@@ -684,11 +684,9 @@ impl WindowsEmulator {
         let mut entries: Vec<_> =
             std::fs::read_dir(directory).ok()?.filter_map(|entry| Some(entry.ok()?.path())).collect();
         entries.sort();
-        entries.into_iter().find(|path| {
-            path.file_name().is_some_and(|file| {
-                crate::pyutil::posixpath::splitext(&file.to_string_lossy().to_lowercase()).0 == name
-            })
-        })
+        entries
+            .into_iter()
+            .find(|path| path.file_stem().is_some_and(|stem| stem.to_string_lossy().to_lowercase() == name))
     }
 
     /// Load a module for LoadLibrary or LdrLoadDll, and return its base, or 0 if the load fails.
@@ -697,7 +695,7 @@ impl WindowsEmulator {
     /// For example, the C runtime of the WinRAR SFX modules calls LoadLibraryExW for `<pi-ms-win-core-synch-l1-2-0`, and
     /// gets the functions from kernel32 when this load fails.
     pub fn load_library(&mut self, mod_name: &str) -> Result<u64> {
-        if ntpath::basename(mod_name).chars().any(|char| "<>:\"|?*".contains(char) || (char as u32) < 0x20) {
+        if winpath::basename(mod_name).chars().any(|char| "<>:\"|?*".contains(char) || (char as u32) < 0x20) {
             return Ok(0);
         }
         let original_modules = self.modules.clone();

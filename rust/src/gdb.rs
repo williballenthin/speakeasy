@@ -17,13 +17,10 @@ use std::{
 };
 
 use indexmap::IndexSet;
-use num_bigint::BigInt;
-use num_traits::{Signed, ToPrimitive};
 
 use crate::{
     common::{HookId, PERM_MEM_WRITE},
     errors::{EmuError, Result},
-    pyutil::parse_int,
     windows::winemu::{ExitEvent, ResumeAction, StopReason, WindowsEmulator},
     winenv::arch,
 };
@@ -108,11 +105,10 @@ fn decode_hex(text: &[u8]) -> Option<Vec<u8>> {
     Some(result)
 }
 
-fn parse_hex(text: &[u8]) -> Option<BigInt> {
-    if !text.is_ascii() {
-        return None;
-    }
-    parse_int(std::str::from_utf8(text).ok()?, 16).ok()
+fn parse_hex(text: &[u8]) -> Option<u64> {
+    // `from_str_radix` also accepts a sign.
+    let digits = std::str::from_utf8(text).ok().filter(|text| !text.starts_with('+'))?;
+    u64::from_str_radix(digits, 16).ok()
 }
 
 /// Split at the first `separator`.
@@ -124,7 +120,7 @@ fn split_once(data: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
 /// Parse the `address,size` of a memory command.
 fn parse_range(text: &[u8]) -> Option<(u64, usize)> {
     let (address, size) = split_once(text, b',')?;
-    Some((parse_hex(address)?.to_u64()?, parse_hex(size)?.to_usize()?))
+    Some((parse_hex(address)?, usize::try_from(parse_hex(size)?).ok()?))
 }
 
 fn escape_xml(text: &str) -> String {
@@ -838,10 +834,8 @@ impl GdbServer {
                     split_once(rest, b';').map_or(&b""[..], |(_, address)| address)
                 };
                 if !address.is_empty() {
-                    let modulus = BigInt::from(1u128 << 64);
                     let Some(address) = parse_hex(address) else { return self.reply_result(None) };
-                    let address = ((address % &modulus) + &modulus) % &modulus;
-                    emu.set_pc(address.to_u64().unwrap_or_default());
+                    emu.set_pc(address);
                 }
                 return Ok(Some(ResumeAction { step: b"sS".contains(&kind[0]), ..Default::default() }));
             }
@@ -884,16 +878,15 @@ impl GdbServer {
         let (address, size) = split_once(rest, b',')?;
         let size = size.split(|byte| *byte == b';').next()?;
         let (kind, address, size) = (parse_hex(kind)?, parse_hex(address)?, parse_hex(size)?);
-        let kind = kind.to_u32().filter(|kind| *kind <= ACCESS_WATCHPOINT);
+        let kind = u32::try_from(kind).ok().filter(|kind| *kind <= ACCESS_WATCHPOINT);
         let is_execution = matches!(kind, Some(SOFTWARE_BREAKPOINT | HARDWARE_BREAKPOINT));
         // For an execution breakpoint, the third field is a kind and not a length. IDA sends kind 0 for a breakpoint that it
         // adds with size 0, and a length for a range breakpoint. Kind 0 stops at one instruction.
-        let size = if is_execution { size.max(1.into()) } else { size };
-        if !size.is_positive() {
+        let size = if is_execution { size.max(1) } else { size };
+        if size == 0 {
             return None;
         }
         let Some(kind) = kind else { return Some(Vec::new()) };
-        let (address, size) = (address.to_u64()?, size.to_u64().unwrap_or(u64::MAX));
         self.target.breakpoints.borrow_mut().change(kind, address, size, payload[0] == b'Z');
         self.refresh_hooks(emu);
         Some(b"OK".to_vec())
@@ -902,7 +895,7 @@ impl GdbServer {
     // Registers and memory
 
     fn get_register(&self, index: &[u8]) -> Option<&RegisterInfo> {
-        self.registers.get(parse_hex(index)?.to_usize()?)
+        self.registers.get(usize::try_from(parse_hex(index)?).ok()?)
     }
 
     fn read_registers(&self, emu: &WindowsEmulator) -> Option<Vec<u8>> {
@@ -956,7 +949,7 @@ impl GdbServer {
         }
         let position = split_once(position, b',')
             .and_then(|(offset, length)| Some((parse_hex(offset)?, parse_hex(length)?)))
-            .filter(|(offset, length)| !offset.is_negative() && length.is_positive());
+            .filter(|(_, length)| *length != 0);
         let Some((offset, length)) = position else { return error() };
         let data = match object {
             b"features" if annex == b"target.xml" => self.render_target_xml(emu),
@@ -966,12 +959,12 @@ impl GdbServer {
             b"memory-map" if annex.is_empty() => render_memory_map_xml(emu),
             _ => return None,
         };
-        let offset = offset.to_usize().unwrap_or(usize::MAX);
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
         let Some(data) = data.as_bytes().get(offset..).filter(|data| !data.is_empty()) else {
             return Some(b"l".to_vec());
         };
         // Leave one byte for the marker m or l, and half of the rest, because the escapes can double the size.
-        let size = length.to_usize().unwrap_or(usize::MAX).min((PACKET_SIZE - 1) / 2).min(data.len());
+        let size = usize::try_from(length).unwrap_or(usize::MAX).min((PACKET_SIZE - 1) / 2).min(data.len());
         let mut response = vec![if size == data.len() { b'l' } else { b'm' }];
         response.extend(&data[..size]);
         Some(response)

@@ -10,8 +10,8 @@ use crate::{
     bail,
     common::{HookId, PERM_MEM_EXEC},
     errors::Result,
-    pyutil::ntpath,
     shared::Shared,
+    util::winpath,
     windows::{
         api_image::{API_ENTRY_OFFSET, API_SLOT_SIZE, encode_api_stub, encode_jump},
         loaders::{ExportEntry, ExportKind, ExportMap, ImageSource, RuntimeModule},
@@ -27,8 +27,8 @@ const TRAP_STRIDE: u64 = 16;
 /// Get the name of a module in lowercase, without its directory and its image extension.
 pub fn module_name(value: &str) -> String {
     // Strip only image extensions, so that a second call keeps a dotted name such as windows.storage.
-    let name = ntpath::basename(value).to_lowercase();
-    let (root, extension) = ntpath::splitext(&name);
+    let name = winpath::basename(value).to_lowercase();
+    let (root, extension) = winpath::split_extension(&name);
     if MODULE_EXTENSIONS.contains(&extension) { root.to_owned() } else { name }
 }
 

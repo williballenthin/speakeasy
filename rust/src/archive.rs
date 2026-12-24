@@ -36,7 +36,7 @@ impl ZipWriter {
     pub fn write_file(&mut self, name: &str, contents: &[u8]) -> Result<()> {
         let name = name.split('\0').next().unwrap_or_default();
         if self.names.iter().any(|other| other == name) {
-            log::warn!("Duplicate name: {}", crate::pyutil::repr_str(name));
+            log::warn!("Duplicate name: {name:?}");
         }
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         let compressed = encoder.write_all(contents).and_then(|()| encoder.finish());

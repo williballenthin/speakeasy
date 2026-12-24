@@ -11,8 +11,8 @@ use crate::{
     memmgr::PAGE_SIZE,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
-    pyutil::ntpath,
     shared::Shared,
+    util::winpath,
     windows::{
         api_registry::SymbolRef,
         common::normalize_dll_name,
@@ -719,7 +719,7 @@ impl Ntdll {
         let (run_name, event_type) = if emu.get_current_process().as_ref() == Some(&process) {
             (None, EventType::ThreadCreate)
         } else {
-            (Some(ntpath::basename(&path)), EventType::ThreadInject)
+            (Some(winpath::basename(&path)), EventType::ThreadInject)
         };
 
         let is_suspended = CreateFlags & u64::from(ddk::THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;

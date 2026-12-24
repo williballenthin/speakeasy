@@ -11,11 +11,11 @@ use crate::{
     memmgr::{MapOptions, MemMap},
     pe::Pe,
     profiler::{InputMetadata, Run},
-    pyutil::{ntpath, posixpath, subprocess::list2cmdline},
     report::{ErrorInfo, ErrorType, FileType, LoadedModule, MemoryRegion, RunType},
     shared::Shared,
+    util::{command_line::join_windows, winpath},
     windows::{
-        common::{MACHINE_BASE, THISCALL_MEMBER},
+        common::{MACHINE_BASE, THISCALL_MEMBER, get_host_file_name},
         loaders::{
             DLL_PROCESS_ATTACH, ExportEntry, ImageSource, RuntimeModule, ShellcodeLoader, get_prot_string,
             make_pe_image,
@@ -92,7 +92,7 @@ impl WindowsEmulator {
         if let Some(command_line) = self.config.process.command_line.as_deref().or(configured) {
             return command_line.to_owned();
         }
-        let args = list2cmdline(&self.win32.argv);
+        let args = join_windows(&self.win32.argv);
         match (path.is_empty(), args.is_empty()) {
             (true, _) => args,
             (false, true) => format!("\"{path}\""),
@@ -180,7 +180,7 @@ impl WindowsEmulator {
         if !emu_path.ends_with('\\') {
             emu_path.push('\\');
         }
-        emu_path.push_str(posixpath::basename(&self.win32.file_name));
+        emu_path.push_str(&self.win32.file_name);
         self.set_input_metadata(&pe, path, &data);
         self.fileman.add_existing_file(&emu_path, data);
 
@@ -424,7 +424,7 @@ impl WindowsEmulator {
         let path = child.borrow().path.clone();
         let module = Pe::parse(&data).and_then(|pe| {
             let mut image = make_pe_image(pe);
-            image.name = posixpath::splitext(ntpath::basename(&path)).0.to_owned();
+            image.name = winpath::file_stem(&path).to_owned();
             image.emu_path = path.clone();
             self.load_image(image, None, false)
         });
@@ -666,7 +666,7 @@ impl WindowsEmulator {
             }
             let mut name = module.name.to_lowercase();
             if name.is_empty() {
-                name = posixpath::splitext(module.get_base_name()).0.to_lowercase();
+                name = winpath::file_stem(&module.emu_path).to_lowercase();
             }
             match CORE_ORDER.iter().position(|core| *core == name) {
                 Some(order) => core_modules.push((order, shared.clone())),
@@ -970,11 +970,11 @@ pub(super) fn get_input_names(
     extension: &str,
 ) -> (String, String) {
     let file_name = match (filename.filter(|name| !name.is_empty()), path) {
-        (Some(filename), _) => ntpath::basename(filename).to_owned(),
-        (None, Some(path)) => posixpath::basename(path).to_owned(),
+        (Some(filename), _) => winpath::basename(filename).to_owned(),
+        (None, Some(path)) => get_host_file_name(path),
         (None, None) => format!("{}.{extension}", get_sha256(data)),
     };
-    let mod_name = posixpath::splitext(&file_name).0.to_owned();
+    let mod_name = winpath::split_extension(&file_name).0.to_owned();
     (file_name, mod_name)
 }
 
