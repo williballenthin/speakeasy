@@ -33,12 +33,20 @@ const BUSY: u16 = 1 << 15;
 const EXCEPTIONS: u16 = 0x3F;
 
 const INITIAL_CONTROL: u16 = 0x37F;
+/// The bits of the control word that a program can change, and the reserved bit that is always 1.
+const CONTROL_MASK: u16 = 0x1F3F;
+const CONTROL_ALWAYS_SET: u16 = 0x40;
 /// The number of bits of the significand of an 80-bit number.
 const FULL_PRECISION: u32 = 64;
 /// The largest exponent of an 80-bit number.
 const MAX_EXPONENT: i32 = 0x3FFF;
+/// The limit for the rounding to an integer, which has no overflow and no underflow.
+const NO_LIMIT: i32 = i32::MAX;
 const EMPTY: u16 = 3;
 const ALL_EMPTY: u16 = 0xFFFF;
+
+/// The bit of an 80-bit NaN that tells that it does not signal.
+const QUIET_BIT: u128 = 1 << 62;
 
 /// The BCD code of an undefined value.
 const BCD_INDEFINITE: u128 = 0xFFFF_C000_0000_0000_0000;
@@ -156,6 +164,15 @@ pub fn is_control_instruction(opcode: u8, modrm: u8) -> bool {
     }
 }
 
+/// Whether an instruction leaves C1 as it is, if its operands are not empty.
+fn keeps_condition(opcode: u8, modrm: u8) -> bool {
+    match (opcode, modrm) {
+        (0xDA | 0xDB, 0xC0..=0xDF) | (0xDB, 0xE0 | 0xE1 | 0xE4) | (0xDF, 0xE0) => true,
+        (0xDB | 0xDF, 0xE8..=0xF7) => true,
+        _ => is_control_instruction(opcode, modrm),
+    }
+}
+
 fn read_integer(bits: u128, kind: MemoryKind) -> i64 {
     match kind {
         MemoryKind::I16 => bits as i16 as i64,
@@ -182,7 +199,7 @@ fn to_bcd(value: Value, rounding: Rounding) -> u128 {
         return BCD_INDEFINITE;
     };
     let mut rest = integer.unsigned_abs();
-    let mut bits = if integer < 0 { 0x80 << 72 } else { 0 };
+    let mut bits = if value.sign { 0x80 << 72 } else { 0 };
     for i in 0..9 {
         let pair = rest % 100;
         rest /= 100;
@@ -274,16 +291,28 @@ impl X87 {
         cpu.write_var(self.tags, empty);
     }
 
+    /// Mask all exceptions, as `fnstenv` does after the store.
+    pub fn mask_exceptions(&self, cpu: &mut Cpu) {
+        let control = self.read16(cpu, self.control) | EXCEPTIONS;
+        cpu.write_var(self.control, control);
+        cpu.write_var(self.status, summarize_errors(self.read16(cpu, self.status), control));
+    }
+
+    /// Write the control word as an instruction writes it.
+    pub fn write_control(&self, cpu: &mut Cpu, control: u16) {
+        cpu.write_var(self.control, control & CONTROL_MASK | CONTROL_ALWAYS_SET);
+    }
+
     /// Run the instruction with this opcode and ModRM byte, from `X87::operand` to `X87::result`.
     pub fn run(&self, cpu: &mut Cpu, opcode: u8, modrm: u8) {
         let control = get_control(self.read16(cpu, self.control));
         let status = self.read16(cpu, self.status);
-        let keeps_conditions = is_control_instruction(opcode, modrm) || (opcode, modrm) == (0xDF, 0xE0);
         let mut unit = Unit {
-            status: if keeps_conditions { status } else { status & !C1 },
+            status: if keeps_condition(opcode, modrm) { status } else { status & !C1 },
             tags: self.read16(cpu, self.tags),
             control,
             has_empty_operand: false,
+            has_denormal_load: false,
             x87: self,
             cpu,
         };
@@ -298,6 +327,13 @@ impl X87 {
         cpu.write_var(if is_store { self.next_status } else { self.status }, status);
         cpu.write_var(if is_store { self.next_tags } else { self.tags }, tags);
     }
+}
+
+/// Set or clear the error summary and the busy flag. They tell whether there is an exception that the control word does
+/// not mask.
+pub fn summarize_errors(status: u16, control: u16) -> u16 {
+    let has_error = status & !control & EXCEPTIONS != 0;
+    status & !(ERROR_SUMMARY | BUSY) | if has_error { ERROR_SUMMARY | BUSY } else { 0 }
 }
 
 fn get_control(word: u16) -> Control {
@@ -318,6 +354,8 @@ struct Unit<'a> {
     control: Control,
     /// Whether the instruction read an empty register. Its result is then the default NaN.
     has_empty_operand: bool,
+    /// Whether the instruction loaded a denormal number of 32 or 64 bits.
+    has_denormal_load: bool,
 }
 
 impl Unit<'_> {
@@ -333,6 +371,7 @@ impl Unit<'_> {
     fn st(&mut self, index: usize) -> F80 {
         if self.is_empty(index) {
             self.report(INVALID | STACK_FAULT);
+            self.status &= !C1;
             self.has_empty_operand = true;
             return F80::DEFAULT_NAN;
         }
@@ -357,11 +396,27 @@ impl Unit<'_> {
     fn push(&mut self, value: F80) {
         self.move_top(7);
         let is_full = !self.is_empty(0);
-        if is_full {
+        if is_full && !self.has_empty_operand {
             self.report(INVALID | STACK_FAULT);
             self.status |= C1;
         }
         self.set_st(0, if is_full { F80::DEFAULT_NAN } else { value });
+    }
+
+    /// Give the results of an instruction that replaces the top of the stack and pushes a value, if the stack is full
+    /// or the operand is empty. Return whether that is so.
+    fn check_stack_fault(&mut self) -> bool {
+        let is_full = !self.is_empty(7);
+        if is_full && !self.has_empty_operand {
+            self.report(INVALID | STACK_FAULT);
+            self.status |= C1;
+        }
+        if is_full || self.has_empty_operand {
+            self.set_st(0, F80::DEFAULT_NAN);
+            self.move_top(7);
+            self.set_st(0, F80::DEFAULT_NAN);
+        }
+        is_full || self.has_empty_operand
     }
 
     fn pop(&mut self) {
@@ -373,13 +428,10 @@ impl Unit<'_> {
         self.status = self.status & !CONDITIONS | bits;
     }
 
-    /// Set exception flags, and the error summary if the control word does not mask them.
+    /// Set exception flags, and the error summary.
     fn report(&mut self, flags: u16) {
-        self.status |= flags;
         let masks = self.x87.read16(self.cpu, self.x87.control);
-        if self.status & !masks & EXCEPTIONS != 0 {
-            self.status |= ERROR_SUMMARY | BUSY;
-        }
+        self.status = summarize_errors(self.status | flags, masks);
     }
 
     /// Report the operands that signal or are denormal.
@@ -387,7 +439,7 @@ impl Unit<'_> {
         if operands.iter().any(|value| value.is_signaling()) {
             self.report(INVALID);
         } else if !operands.iter().any(|value| value.is_nan())
-            && operands.iter().any(|value| value.is_denormal())
+            && (self.has_denormal_load || operands.iter().any(|value| value.is_denormal()))
         {
             self.report(DENORMAL);
         }
@@ -422,7 +474,16 @@ impl Unit<'_> {
     /// Compute `a op b` for the operations with the numbers 0 to 7 of the ModRM byte, without the comparisons.
     fn compute(&mut self, operation: u8, a: F80, b: F80) -> F80 {
         let rounding = self.control.rounding;
-        self.check_operands(&[a, b]);
+        let (dividend, divisor) = if operation == 6 { (a, b) } else { (b, a) };
+        let divides_by_zero = operation >= 6
+            && divisor.unpack().is_zero()
+            && dividend.unpack().is_finite()
+            && !dividend.unpack().is_zero();
+        if divides_by_zero {
+            self.report(ZERO_DIVIDE);
+        } else {
+            self.check_operands(&[a, b]);
+        }
         if a.is_unsupported() || b.is_unsupported() {
             return F80::DEFAULT_NAN;
         }
@@ -432,20 +493,13 @@ impl Unit<'_> {
             1 => a.mul(b),
             4 => a.sub(b, rounding),
             5 => b.sub(a, rounding),
-            6 => self.divide(a, b),
-            _ => self.divide(b, a),
+            6 => a.div(b),
+            _ => b.div(a),
         };
         if value.is_nan() && !a.is_nan() && !b.is_nan() {
             self.report(INVALID);
         }
         self.pack(value)
-    }
-
-    fn divide(&mut self, a: Value, b: Value) -> Value {
-        if b.is_zero() && a.is_finite() && !a.is_zero() {
-            self.report(ZERO_DIVIDE);
-        }
-        a.div(b)
     }
 
     /// Order the top of the stack and a value. `is_quiet` tells whether a quiet NaN is a valid operand.
@@ -483,13 +537,19 @@ impl Unit<'_> {
         }
     }
 
+    /// Convert a memory operand. A signaling NaN stays one.
     fn load(&mut self, format: Format, bits: u64) -> F80 {
-        if format.is_signaling(bits) {
-            self.report(INVALID);
-        } else if format.is_denormal(bits) {
-            self.report(DENORMAL);
+        self.has_denormal_load = format.is_denormal(bits);
+        let F80(value) = F80::from_value(format.unpack(bits));
+        F80(if format.is_signaling(bits) { value & !QUIET_BIT } else { value })
+    }
+
+    /// Push a converted memory operand.
+    fn push_load(&mut self, value: F80) {
+        if self.is_empty(7) {
+            self.check_operands(&[value]);
         }
-        F80::from_value(format.unpack(bits))
+        self.push(if value.is_nan() { F80(value.0 | QUIET_BIT) } else { value });
     }
 
     fn store(&mut self, format: Format, value: Value, limit: i32) -> u128 {
@@ -504,7 +564,7 @@ impl Unit<'_> {
             self.report(INVALID);
             return (i64::MIN >> (64 - bits)) as u128;
         };
-        self.check_result(value, Value::from_i64(integer), MAX_EXPONENT);
+        self.check_result(value, Value::from_i64(integer), NO_LIMIT);
         integer as u128
     }
 
@@ -512,7 +572,8 @@ impl Unit<'_> {
     fn run_memory_instruction(&mut self, opcode: u8, reg: u8, operand: u128) -> bool {
         match get_memory_use(opcode, reg) {
             Some(MemoryUse::Load(MemoryKind::Word)) => {
-                self.cpu.write_var(self.x87.control, operand as u16);
+                self.x87.write_control(self.cpu, operand as u16);
+                self.status = summarize_errors(self.status, operand as u16);
                 false
             }
             Some(MemoryUse::Load(kind)) => {
@@ -523,10 +584,10 @@ impl Unit<'_> {
                     MemoryKind::Bcd => read_bcd(operand),
                     _ => F80::from_value(Value::from_i64(read_integer(operand, kind))),
                 };
-                if opcode & 1 != 0 {
-                    self.push(value);
-                } else {
-                    self.run_arithmetic(reg, value);
+                match kind {
+                    _ if opcode & 1 == 0 => self.run_arithmetic(reg, value),
+                    MemoryKind::F32 | MemoryKind::F64 => self.push_load(value),
+                    _ => self.push(value),
                 }
                 false
             }
@@ -551,7 +612,7 @@ impl Unit<'_> {
                         let result = to_bcd(value, rounding);
                         match result {
                             BCD_INDEFINITE => self.report(INVALID),
-                            _ => self.check_result(value, value.round(rounding), MAX_EXPONENT),
+                            _ => self.check_result(value, value.round(rounding), NO_LIMIT),
                         }
                         result
                     }
@@ -621,6 +682,7 @@ impl Unit<'_> {
                 self.set_st(0, b);
                 self.set_st(index, a);
             }
+            (0xD9, 3) if self.is_empty(0) => self.pop(),
             (0xD9, 3) | (0xDD | 0xDF, 2 | 3) => {
                 let value = self.st(0);
                 self.set_st(index, value);
@@ -679,29 +741,33 @@ impl Unit<'_> {
 
     /// Run an instruction with the opcode 0xD9 and a ModRM byte from 0xE0.
     fn run_function(&mut self, modrm: u8) {
-        const CONSTANTS: [F80; 7] = [
-            F80::ONE,
-            F80::new(0x4000, 0xD49A_784B_CD1B_8AFE),
-            F80::new(0x3FFF, 0xB8AA_3B29_5C17_F0BC),
-            F80::new(0x4000, 0xC90F_DAA2_2168_C235),
-            F80::new(0x3FFD, 0x9A20_9A84_FBCF_F799),
-            F80::new(0x3FFE, 0xB172_17F7_D1CF_79AC),
-            F80::ZERO,
+        /// The constants, rounded to zero. The second number has the next bit, and whether a bit after it is set.
+        const CONSTANTS: [(F80, u8); 7] = [
+            (F80::ONE, 0),
+            (F80::new(0x4000, 0xD49A_784B_CD1B_8AFE), 1),
+            (F80::new(0x3FFF, 0xB8AA_3B29_5C17_F0BB), 3),
+            (F80::new(0x4000, 0xC90F_DAA2_2168_C234), 3),
+            (F80::new(0x3FFD, 0x9A20_9A84_FBCF_F798), 3),
+            (F80::new(0x3FFE, 0xB172_17F7_D1CF_79AB), 3),
+            (F80::ZERO, 0),
         ];
         match modrm {
             0xE4 => return self.compare(F80::ZERO, false),
             0xE5 => return self.examine(),
-            0xE8..=0xEE => return self.push(CONSTANTS[(modrm - 0xE8) as usize]),
-            0xF6 | 0xF7 => {
-                self.move_top(if modrm == 0xF6 { 7 } else { 1 });
-                return self.set_conditions(0);
+            0xE8..=0xEE => {
+                let (F80(value), next) = CONSTANTS[(modrm - 0xE8) as usize];
+                let rounds_up =
+                    self.control.rounding.rounds_up(false, value & 1 != 0, next & 2 != 0, next & 1 != 0);
+                return self.push(F80(value + rounds_up as u128));
             }
+            0xF6 | 0xF7 => return self.move_top(if modrm == 0xF6 { 7 } else { 1 }),
             _ => {}
         }
         let st0 = self.st(0);
         match modrm {
             0xE0 => self.set_st(0, F80(st0.0 ^ 1 << 79)),
             0xE1 => self.set_st(0, F80(st0.0 & !(1 << 79))),
+            0xF0 if st0.unpack().is_finite() && self.to_f64(st0).abs() > 1.0 => self.report(INEXACT),
             0xF0 => {
                 let result = (self.to_f64(st0) * 2_f64.ln()).exp_m1();
                 self.set_approximation(0, result, &[st0]);
@@ -714,6 +780,9 @@ impl Unit<'_> {
                     0xF3 => y.atan2(x),
                     _ => x.ln_1p() / 2_f64.ln() * y,
                 };
+                if modrm == 0xF1 && x == 0.0 && y.is_finite() && y != 0.0 {
+                    self.report(ZERO_DIVIDE);
+                }
                 self.set_approximation(1, result, &[st0, st1]);
                 self.pop();
             }
@@ -732,7 +801,7 @@ impl Unit<'_> {
             0xFC => {
                 self.check_operands(&[st0]);
                 let result = st0.unpack().round(self.control.rounding);
-                self.check_result(st0.unpack(), result, MAX_EXPONENT);
+                self.check_result(st0.unpack(), result, NO_LIMIT);
                 self.set_st(0, F80::from_value(result));
             }
             0xFD => self.scale(st0),
@@ -760,6 +829,7 @@ impl Unit<'_> {
         let value = self.x87.read_register(self.cpu, self.physical(0));
         let class = match (value.exponent(), value.significand()) {
             _ if self.is_empty(0) => C0 | C3,
+            _ if value.is_unsupported() => 0,
             (0x7FFF, significand) if significand << 1 == 0 && significand != 0 => C0 | C2,
             (0x7FFF, _) => C0,
             (0, 0) => C3,
@@ -771,6 +841,10 @@ impl Unit<'_> {
 
     fn run_trigonometric_function(&mut self, modrm: u8, operand: F80) {
         let value = self.to_f64(operand);
+        self.status &= !C2;
+        if matches!(modrm, 0xF2 | 0xFB) && self.check_stack_fault() {
+            return;
+        }
         if value.is_finite() && value.abs() > TRIGONOMETRIC_LIMIT {
             self.status |= C2;
             return;
@@ -780,17 +854,26 @@ impl Unit<'_> {
             0xFF => value.cos(),
             _ => value.sin(),
         };
+        if modrm == 0xFF && value == 0.0 {
+            self.set_st(0, F80::ONE);
+            return;
+        }
         self.set_approximation(0, result, &[operand]);
         match modrm {
-            _ if result.is_nan() => {}
+            0xF2 | 0xFB if result.is_nan() => {
+                let value = self.st(0);
+                self.push(value);
+            }
             0xF2 => self.push(F80::ONE),
             0xFB => self.push(F80::from_f64(value.cos())),
             _ => {}
         }
-        self.status &= !C2;
     }
 
     fn extract(&mut self, value: F80) {
+        if self.check_stack_fault() {
+            return;
+        }
         self.check_operands(&[value]);
         let value = value.unpack();
         let (exponent, significand) = match value.class {
@@ -840,19 +923,24 @@ impl Unit<'_> {
         ) = (a.class, b.class)
         else {
             let result = match () {
+                _ if dividend.is_unsupported() || divisor.is_unsupported() => DEFAULT_NAN,
                 _ if a.is_nan() || b.is_nan() => a.add(b, Rounding::Nearest),
-                _ if a.is_finite() && !b.is_zero() => a,
+                _ if a.is_finite() && !b.is_zero() => {
+                    self.set_conditions(0);
+                    a
+                }
                 _ => {
                     self.report(INVALID);
                     DEFAULT_NAN
                 }
             };
             self.set_st(0, F80::from_value(result));
-            self.set_conditions(0);
+            self.status &= !C2;
             return;
         };
         let difference = ea - eb;
         if difference < -1 {
+            self.set_st(0, F80::from_value(a));
             self.set_conditions(0);
             return;
         }

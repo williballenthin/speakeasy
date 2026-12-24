@@ -24,7 +24,7 @@ impl Rounding {
     }
 
     /// Whether to round the magnitude of a value up, from its lowest bit, the first bit after it, and the rest.
-    fn rounds_up(self, sign: bool, is_odd: bool, half: bool, rest: bool) -> bool {
+    pub fn rounds_up(self, sign: bool, is_odd: bool, half: bool, rest: bool) -> bool {
         match self {
             Self::Nearest => half && (rest || is_odd),
             Self::Down => sign && (half || rest),

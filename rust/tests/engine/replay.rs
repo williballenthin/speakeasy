@@ -142,6 +142,14 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem, problems: &[Problem])
         "Unicorn reports the value of a failed store before it changes the order of the bytes";
     const RANDOM: &str = "the value is random";
     const ADDRESS: &str = "Unicorn reports 52 bits of an address";
+    const EXPONENT: &str =
+        "Unicorn does not set the sign and the exponent of a register that an MMX instruction writes";
+    const RESERVED: &str = "Unicorn loads the reserved bits of the x87 control word";
+    const ENVIRONMENT_HALVES: &str =
+        "Unicorn clears the reserved halves of the x87 environment, and Intel sets them";
+    const MMX_MEMORY: &str =
+        "Unicorn changes to the MMX state for `cvtpi2ps` and `cvtpi2pd` with a memory operand";
+    const PREDICATE: &str = "Unicorn gives #UD for the reserved bits of a predicate, and Intel ignores them";
     const NO_FETCH: &str = "the count ends before the processor fetches the next instruction";
     const INT1: &str = "Unicorn does not know `int1`, and Intel gives the debug exception";
     const STRING_INPUT: &str = "Unicorn reports the access of a string input twice";
@@ -193,6 +201,19 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem, problems: &[Problem])
         _ if is_stack_fault && (is_x87_number || matches!(part, "FPSW" | "FPTAG")) => Some(STACK),
         _ if part == "memory" && case.count > 1 && has_default_values(&problem.actual) => Some(STACK),
         _ if part == "FPSW" && difference & !STATUS_FLAGS == 0 => Some(EXCEPTIONS),
+        _ if has_mmx_exponent(problem) => Some(EXPONENT),
+        _ if part == "FPTAG" && problems.iter().any(has_mmx_exponent) && has_special_tags(problem) => {
+            Some(EXPONENT)
+        }
+        _ if part == "FPCW" && number(&problem.actual) == clear_reserved_bits(number(&problem.expected)) => {
+            Some(RESERVED)
+        }
+        _ if part == "memory" && case.count > 1 && is_stored_control_word(problem) => Some(RESERVED),
+        "fnsave" | "fnstenv" if part == "memory" && has_reserved_halves(problem) => Some(ENVIRONMENT_HALVES),
+        "cvtpi2ps" | "cvtpi2pd" if matches!(part, "FPSW" | "FPTAG") && code.is_memory() => Some(MMX_MEMORY),
+        _ if code.map == OpcodeMap::TwoByte && code.opcode == 0xC2 && last_event("invalid") => {
+            Some(PREDICATE)
+        }
         _ if part == "events" && is_fetch_after_the_end(case, &problem.actual) => Some(NO_FETCH),
         _ if part == "events" && has_short_address(&case.result.events, &problem.actual) => Some(ADDRESS),
         "int1" => Some(INT1),
@@ -299,6 +320,21 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem, problems: &[Problem])
     }
 }
 
+/// Whether the only difference of an x87 register is that all bits of the exponent are set, and perhaps the sign.
+fn has_mmx_exponent(problem: &Problem) -> bool {
+    const LOW: u128 = u64::MAX as u128;
+    let number = |text: &str| u128::from_str_radix(text, 16).unwrap_or(0);
+    problem.part.strip_prefix("FP").is_some_and(|index| index.parse::<u8>().is_ok())
+        && number(&problem.actual) & !(1 << 79) == number(&problem.expected) & LOW | 0x7FFF << 64
+}
+
+/// Whether the engine gives the tag of a NaN to each register whose tag differs.
+fn has_special_tags(problem: &Problem) -> bool {
+    let number = |text: &str| u16::from_str_radix(text, 16).unwrap_or(0);
+    let (expected, actual) = (number(&problem.expected), number(&problem.actual));
+    (0..8).map(|i| (expected >> (2 * i) & 3, actual >> (2 * i) & 3)).all(|(a, b)| a == b || b == 2)
+}
+
 /// Whether the last event is the fetch of an instruction that the count does not have.
 fn is_fetch_after_the_end(case: &Case, actual: &str) -> bool {
     let Some((last, first)) = case.result.events.split_last() else { return false };
@@ -335,13 +371,33 @@ fn has_default_values(actual: &str) -> bool {
     bytes.into_iter().all(|byte| matches!(byte.split(", ").nth(1), Some("0" | "80" | "c0" | "ff")))
 }
 
+/// Whether the bytes in memory differ only in halves that are zero in Unicorn and 0xFFFF in the engine.
+fn has_reserved_halves(problem: &Problem) -> bool {
+    problem.expected.replace(", 0)", ", ff)") == problem.actual
+        && problem.expected.matches(", 0)").count() == 8
+}
+
+/// Get the values of the bytes in memory from the text of a difference.
+fn get_bytes(text: &str) -> Vec<u8> {
+    let values =
+        text.split([',', ' ', '(', ')', '[', ']']).filter(|word| !word.is_empty()).skip(1).step_by(2);
+    values.map(|value| u8::from_str_radix(value, 16).unwrap()).collect()
+}
+
+/// Get the value of the x87 control word after a load.
+fn clear_reserved_bits(control: u64) -> u64 {
+    control & 0x1F3F | 0x40
+}
+
+/// Whether the two bytes that differ are an x87 control word without its reserved bits.
+fn is_stored_control_word(problem: &Problem) -> bool {
+    let get_word = |text: &str| Some(u16::from_le_bytes(get_bytes(text).try_into().ok()?) as u64);
+    get_word(&problem.expected).map(clear_reserved_bits) == get_word(&problem.actual)
+        && get_word(&problem.actual).is_some()
+}
+
 /// Whether the bytes in memory differ only in the carry, adjust and overflow flags of a stored EFLAGS.
 fn has_other_flags(problem: &Problem) -> bool {
-    let get_bytes = |text: &str| -> Vec<u8> {
-        let values =
-            text.split([',', ' ', '(', ')', '[', ']']).filter(|word| !word.is_empty()).skip(1).step_by(2);
-        values.map(|value| u8::from_str_radix(value, 16).unwrap()).collect()
-    };
     let bytes = get_bytes(&problem.expected).into_iter().zip(get_bytes(&problem.actual));
     let mut differences = bytes.map(|(expected, actual)| expected ^ actual);
     differences.all(|difference| difference == 0x08 || difference & !0x11 == 0)

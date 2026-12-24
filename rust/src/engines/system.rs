@@ -270,7 +270,6 @@ impl SystemInstruction {
                 _ => Self::LoadFarPointer(GS),
             },
             0x77 if has_prefix => Self::Undefined,
-            0xC2 if !(0..8).contains(&decoded.immediate) => Self::Undefined,
             0xBA if reg < 4 => Self::Undefined,
             0xC7 if is_memory && reg == 1 && decoded.operand_size == 8 => Self::CompareExchange16,
             0xC7 if is_memory && reg != 1 => Self::Undefined,
@@ -966,6 +965,8 @@ impl EmuEngine {
                     let start = address.wrapping_add(environment_size(decoded));
                     self.save_x87_registers(start, 10)?;
                     self.x87.reset(&mut self.vm.cpu);
+                } else {
+                    self.x87.mask_exceptions(&mut self.vm.cpu);
                 }
             }
             RestoreX87State => {
@@ -1093,6 +1094,9 @@ impl EmuEngine {
         let (code, segment) = (read(self, x87.code_selector), read(self, x87.data_selector));
         let tags = x87.compute_tags(&self.vm.cpu) as u64;
         let size = if decoded.operand_size == 2 { 2 } else { 4 };
+        // The processor sets the reserved upper halves.
+        let [control, status, tags, segment] =
+            [control, status, tags, segment].map(|word| 0xFFFF_0000 | word);
         for (i, value) in [control, status, tags, instruction, code, data, segment].into_iter().enumerate() {
             self.guest_write_integer(address.wrapping_add(i as u64 * size as u64), size, value)?;
         }
@@ -1133,9 +1137,8 @@ impl EmuEngine {
 
     fn write_x87_state(&mut self, control: u16, status: u16, tags: u16, registers: Option<[F80; 8]>) {
         let x87 = self.x87;
-        self.write_varnode(x87.control, control as u128);
-        // The busy flag is a copy of the error summary.
-        let status = status & 0x7FFF | (status & 0x80) << 8;
+        x87.write_control(&mut self.vm.cpu, control);
+        let status = x87::summarize_errors(status, control);
         self.write_varnode(x87.status, status as u128);
         x87.write_tags(&mut self.vm.cpu, tags);
         let top = self.read_x87_top();

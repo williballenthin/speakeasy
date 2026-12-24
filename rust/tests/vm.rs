@@ -120,7 +120,7 @@ fn run_step(
 }
 
 /// The scenarios that must differ from the results of Unicorn, and the reasons.
-const KNOWN_DIFFERENCES: [(&str, &str); 14] = [
+const KNOWN_DIFFERENCES: [(&str, &str); 24] = [
     ("change_next_instruction", RESTART),
     ("change_own_loop", RESTART),
     ("exit_int1", "Unicorn gives an invalid instruction, and a processor gives the debug exception"),
@@ -132,12 +132,26 @@ const KNOWN_DIFFERENCES: [(&str, &str); 14] = [
     ("fault_xchg_4_False", READ_FIRST),
     ("fault_xchg_None_False", READ_FIRST),
     ("fault_xchg_None_True", READ_FIRST),
+    ("initial_emms_32", EXPONENT),
+    ("initial_emms_64", EXPONENT),
+    ("initial_fldcw_32", RESERVED),
+    ("initial_fldcw_64", RESERVED),
+    ("initial_fnstenv_32", RESERVED),
+    ("initial_fnstenv_64", RESERVED),
     ("initial_free_32", EMPTY),
     ("initial_free_64", EMPTY),
     ("high_address_64", "Unicorn reports 52 bits of the address"),
+    ("wait_fnsave_32", RESERVED),
+    ("wait_fnsave_64", RESERVED),
+    ("wait_fnstenv_32", RESERVED),
+    ("wait_fnstenv_64", RESERVED),
 ];
 const EMPTY: &str =
     "Unicorn copies the value of an empty x87 register, and a processor gives the default NaN";
+const EXPONENT: &str =
+    "Unicorn does not set the sign and the exponent of a register that an MMX instruction writes";
+const RESERVED: &str =
+    "Unicorn does not know the reserved bits of the x87 control word and of the environment";
 const READ_FIRST: &str = "Unicorn reports the read of an instruction that changes a memory operand, and a processor \
                           reports a write";
 const RESTART: &str =

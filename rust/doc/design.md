@@ -78,6 +78,10 @@ An instruction counts once when it runs. A write to code takes effect from the n
 
 `tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, the order of accesses and exits. `replay.rs` has the list of the results of Unicorn that are wrong, with a reason for each. It does not compare the numbers of instructions and accesses with Unicorn.
 
+`tests/instructions` has 1,350 instructions and short sequences with the state of an Intel processor before and after each. `instructions.rs` runs them in the interpreter and in the JIT, and compares registers, flags and memory without a tolerance. It lists the 21 cases that must differ. They use ADX, AVX-512 mask registers, or AVX instructions that are not forms of SSE instructions, and the engine raises an invalid instruction for them. `record.py` records the cases on a Linux machine.
+
+These results are not those of an Intel processor, and the cases leave them out. `fsin`, `fcos`, `fptan`, `fpatan`, `f2xm1`, `fyl2x` and `fyl2xp1` have the precision and the range of a 64-bit number. `rcpps` and `rsqrtps` give the rounded result, and a processor gives an approximation. The engine does not set the exception flags of `MXCSR`. `fldenv` and `frstor` do not load the instruction pointer and the data pointer of the x87 unit, and `fxsave` does not write the reserved bytes of its area. The underflow flag of the x87 unit is also set for a value that rounds up to the smallest normal number.
+
 `tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/reports` uses the Python version with the corrections of `tests/compare/corrected.py`. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The numbers of instructions and memory accesses, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
 ### The version of the specification

@@ -74,6 +74,8 @@ pub struct Decoded {
     pub has_lock: bool,
     pub modrm: Option<u8>,
     pub memory: Option<MemoryOperand>,
+    /// The position of the SIB byte.
+    pub sib_at: Option<usize>,
     pub immediate: i64,
     /// The selector of a far pointer, or the nesting level of `enter`.
     pub second_immediate: u16,
@@ -300,6 +302,7 @@ impl Decoded {
             operand.base = Some(rm | (self.rex & 1) << 3);
             let mut low = rm;
             if rm == 4 {
+                self.sib_at = Some(reader.at);
                 let sib = reader.byte()?;
                 operand.scale = 1 << (sib >> 6);
                 let index = sib >> 3 & 7 | (self.rex & 2) << 2;
@@ -424,6 +427,10 @@ pub fn decode(bytes: &[u8], is_64bit: bool) -> Result<Decoded, DecodeError> {
     }
     let (first, second) = decoded.immediate_sizes();
     decoded.immediate = reader.signed(first)?;
+    if decoded.map == OpcodeMap::TwoByte && opcode == 0xc2 {
+        // The processor ignores the other bits of the predicate of a comparison.
+        decoded.immediate &= if decoded.vex.is_some() { 0x1f } else { 7 };
+    }
     decoded.second_immediate = reader.signed(second)? as u16;
     decoded.length = reader.at;
     Ok(decoded)

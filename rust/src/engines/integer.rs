@@ -141,6 +141,12 @@ pub fn is_short_pointer_branch(decoded: &Decoded) -> bool {
     decoded.is_relative_branch() && !decoded.is_64bit && decoded.operand_size == 2
 }
 
+/// Whether R12D is the index of the memory operand, and there is no base.
+pub fn has_only_r12d(decoded: &Decoded) -> bool {
+    decoded.address_size == 4
+        && decoded.memory.is_some_and(|memory| memory.base.is_none() && memory.index == Some(12))
+}
+
 impl Emitter<'_> {
     /// Set the flags that the SLEIGH specification leaves as they are.
     pub fn complete_flags(&mut self) {
@@ -199,6 +205,14 @@ impl Emitter<'_> {
             self.decoded.memory.is_some_and(|memory| memory.base.is_some() || memory.index.is_some());
         if !self.decoded.is_64bit || self.decoded.address_size != 4 || !has_register {
             return;
+        }
+        if has_only_r12d(&self.decoded) {
+            let [r12d, r13d] = [12, 13].map(|index| self.registers.general[index].truncate(4));
+            let product =
+                |op: &&mut pcode::Instruction| op.op == Op::IntMul && op.inputs.first() == r13d.into();
+            if let Some(op) = self.block.instructions.iter_mut().find(product) {
+                op.inputs = (r12d, op.inputs.second()).into();
+            }
         }
         // The address comes first. An address without a register is a constant.
         if let Some(op) = self.block.instructions.iter_mut().find(|op| op.op == Op::SignExtend) {
@@ -377,8 +391,9 @@ impl Emitter<'_> {
         let carry = self.get_bit(result, if is_left { 0 } else { bits - 1 });
         let lowest = self.get_bit(value, 0_u8);
         let overflow = self.get_shift_overflow(value, is_left, lowest);
-        // A rotation by a constant keeps the overflow flag, but not a rotation by one bit.
-        let overflow = if matches!(count, Value::Const(2.., _)) { flags.overflow } else { overflow };
+        // A rotation of a register by a constant keeps the overflow flag, but not a rotation by one bit.
+        let keeps_overflow = matches!(count, Value::Const(2.., _)) && matches!(operand, Operand::Register(_));
+        let overflow = if keeps_overflow { flags.overflow } else { overflow };
         self.write(operand, result);
         self.set_shift_flags(count, &[(flags.carry, carry.into()), (flags.overflow, overflow.into())]);
     }

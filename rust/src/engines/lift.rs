@@ -144,6 +144,12 @@ impl Instruction {
             // The specification has no branch for a distance of zero, but this one goes to another address.
             bytes[decoded.length - 1] = 1;
         }
+        if let Some(sib_at) = decoded.sib_at
+            && integer::has_only_r12d(decoded)
+        {
+            // The specification ignores this register. `Emitter::complete_address` replaces R13D, which it gets here.
+            bytes[sib_at] |= 1 << 3;
+        }
     }
 }
 
@@ -257,6 +263,16 @@ impl Patcher {
             let status =
                 emitter.compute(2, Op::IntAnd, self.x87.status, Value::Const(!x87::TOP_MASK as u64, 2));
             emitter.copy(self.x87.status, status);
+            self.fill_exponents(emitter.block);
+        }
+    }
+
+    /// Set the sign and the exponent of the x87 registers whose low 64 bits an MMX instruction writes.
+    fn fill_exponents(&self, block: &mut Block) {
+        for register in &self.x87.registers {
+            if block.instructions.iter().any(|op| op.output.id == register.id) {
+                block.push((register.slice(8, 2), Op::Copy, Value::Const(0xFFFF, 2)));
+            }
         }
     }
 
@@ -671,6 +687,7 @@ fn uses_mmx(decoded: &Decoded) -> bool {
         OpcodeMap::OneByte => false,
         OpcodeMap::TwoByte => match decoded.opcode {
             0x0F => true,
+            0x2A if decoded.is_memory() => false,
             0x2A | 0x2C | 0x2D => decoded.repeat.is_none(),
             0xD6 => decoded.repeat.is_some(),
             0x60..=0x77 | 0x7E | 0x7F | 0xC4 | 0xC5 | 0xD1..=0xFE => !has_prefix,

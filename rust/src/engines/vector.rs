@@ -2,6 +2,7 @@
 //!
 //! `decode_vector` gives the operation and the operands of an instruction, and `run` computes the result. The rounding
 //! mode and the handling of denormals come from MXCSR. The operations do not set the exception flags of MXCSR.
+//! `rcpps` and `rsqrtps` give the rounded results, where a processor gives an approximation.
 use std::cmp::Ordering;
 
 use super::{
@@ -495,13 +496,12 @@ impl Environment {
     }
 
     fn unpack(self, float: Float, bits: u64) -> Value {
-        let value = float.format().unpack(bits);
-        let is_denormal = !value.is_zero() && float.is_denormal(bits);
-        if self.denormals_are_zero && is_denormal {
-            float.format().unpack(bits & float.sign_bit())
-        } else {
-            value
-        }
+        float.format().unpack(self.read(float, bits))
+    }
+
+    /// Give an operand as the processor uses it.
+    fn read(self, float: Float, bits: u64) -> u64 {
+        if self.denormals_are_zero && float.is_denormal(bits) { bits & float.sign_bit() } else { bits }
     }
 
     fn pack(self, float: Float, value: Value) -> u64 {
@@ -659,6 +659,7 @@ fn compare(mxcsr: u32, float: Float, a: u64, b: u64) -> Option<Ordering> {
     environment.unpack(float, a).compare(environment.unpack(float, b))
 }
 
+/// Bit 3 of the predicate inverts the result for NaNs, and bit 4 changes only the exceptions.
 fn matches_predicate(predicate: u8, order: Option<Ordering>) -> bool {
     let holds = match predicate & 3 {
         0 => order == Some(Ordering::Equal),
@@ -666,7 +667,8 @@ fn matches_predicate(predicate: u8, order: Option<Ordering>) -> bool {
         2 => matches!(order, Some(Ordering::Less | Ordering::Equal)),
         _ => order.is_none(),
     };
-    holds != (predicate & 4 != 0)
+    let is_inverted = (predicate & 4 != 0) != (predicate & 8 != 0 && order.is_none());
+    holds != is_inverted
 }
 
 /// Get an element of a vector.
@@ -806,7 +808,10 @@ impl VectorInstruction {
             Minimum(float) | Maximum(float) => {
                 let wanted =
                     if matches!(self.operation, Minimum(_)) { Ordering::Less } else { Ordering::Greater };
-                floats(float, &|a, b| if compare(inputs.mxcsr, float, a, b) == Some(wanted) { a } else { b })
+                floats(float, &|a, b| {
+                    let is_first = compare(inputs.mxcsr, float, a, b) == Some(wanted);
+                    environment.read(float, if is_first { a } else { b })
+                })
             }
             SquareRoot(float) => floats(float, &|_, b| take_square_root(environment, float, b)),
             Reciprocal => {
