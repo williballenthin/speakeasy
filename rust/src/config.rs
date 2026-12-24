@@ -2,7 +2,7 @@
 //!
 //! The JSON schema of [`SpeakeasyConfig`] gives the command line flags of the fields (see `cli_config`). The comment of a
 //! field is the help text of its flag, and a field with `schemars(skip)` has no flag.
-use std::sync::LazyLock;
+use std::{net::Ipv4Addr, sync::LazyLock};
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -17,6 +17,7 @@ use crate::{
     report_types::hex_int,
     string_enum,
     util::parse_integer,
+    winenv::defs::windows::windows::convert_sid_str_to_struct,
 };
 
 const DEFAULT_ENV: &[(&str, &str)] = &[
@@ -450,6 +451,52 @@ fn read_byte<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Er
     Ok(text)
 }
 
+/// Get the bytes of a MAC address such as `00-13-CE-12-34-56`. The dashes are optional.
+pub fn parse_mac_address(text: &str) -> Option<[u8; 6]> {
+    let digits = text.replace('-', "");
+    if digits.len() != 12 || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(u64::from_str_radix(&digits, 16).ok()?.to_be_bytes()[2..].try_into().expect("6 bytes"))
+}
+
+/// Read an optional text that must have a form. An empty text gives None.
+fn read_checked_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    is_valid: impl Fn(&str) -> bool,
+    form: &str,
+) -> Result<Option<String>, D::Error> {
+    let text = Option::<String>::deserialize(deserializer)?.filter(|text| !text.is_empty());
+    match text {
+        Some(text) if !is_valid(&text) => Err(D::Error::custom(format!("{text:?} is not {form}"))),
+        text => Ok(text),
+    }
+}
+
+fn read_mac_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let is_valid = |text: &str| parse_mac_address(text).is_some();
+    read_checked_text(deserializer, is_valid, "a MAC address such as 00-13-CE-12-34-56")
+}
+
+fn read_ip_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    read_checked_text(deserializer, |text| text.parse::<Ipv4Addr>().is_ok(), "an IPv4 address")
+}
+
+/// Read the address of each domain name, with the names in lower case, because DNS ignores their case.
+fn read_dns_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IndexMap<String, String>, D::Error> {
+    let names = IndexMap::<String, String>::deserialize(deserializer)?;
+    if let Some((name, ip)) = names.iter().find(|(_, ip)| !ip.is_empty() && ip.parse::<Ipv4Addr>().is_err()) {
+        return Err(D::Error::custom(format!("the address {ip:?} of {name} is not an IPv4 address")));
+    }
+    Ok(names.into_iter().map(|(name, ip)| (name.to_lowercase(), ip)).collect())
+}
+
+fn read_sid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let sid = String::deserialize(deserializer)?;
+    convert_sid_str_to_struct(8, &sid).map_err(|error| D::Error::custom(error.to_string()))?;
+    Ok(sid)
+}
+
 /// Read an extension without its leading dot and in lower case, which is the form that the file manager compares.
 fn read_ext<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let ext = String::deserialize(deserializer)?;
@@ -546,6 +593,7 @@ pub struct UserConfig {
     #[default(true)]
     pub admin: bool,
     /// SID of the emulated user.
+    #[serde(deserialize_with = "read_sid")]
     #[default("S-1-5-21-1111111111-2222222222-3333333333-1001".to_owned())]
     pub sid: String,
 }
@@ -693,7 +741,9 @@ pub struct DnsTxtConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DnsConfig {
-    /// IP address of each domain name. default gives the address of all other names.
+    /// IPv4 address of each domain name. default gives the address of all other names. A name with an empty
+    /// address does not exist.
+    #[serde(deserialize_with = "read_dns_names")]
     #[default(get_default_dns_names())]
     pub names: IndexMap<String, String>,
     /// Host files that give the TXT records.
@@ -737,12 +787,15 @@ pub struct NetworkAdapterConfig {
     /// Adapter description string.
     pub description: Option<String>,
     /// Adapter MAC address.
+    #[serde(deserialize_with = "read_mac_address")]
     pub mac_address: Option<String>,
     /// Adapter media type.
     pub r#type: Option<String>,
     /// Adapter IPv4 address.
+    #[serde(deserialize_with = "read_ip_address")]
     pub ip_address: Option<String>,
     /// Adapter subnet mask.
+    #[serde(deserialize_with = "read_ip_address")]
     pub subnet_mask: Option<String>,
     /// If true, the adapter uses DHCP.
     pub dhcp_enabled: Option<bool>,

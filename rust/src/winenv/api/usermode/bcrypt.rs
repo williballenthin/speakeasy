@@ -3,7 +3,6 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     errors::Result,
     shared::Shared,
     windows::{
@@ -47,19 +46,21 @@ fn write_result_size(emu: &mut WindowsEmulator, pcbResult: u64, size: usize) -> 
 
 /// Get the algorithm context and the key of an algorithm or key handle. The key of an algorithm handle is None.
 ///
-/// Returns None if the handle does not refer to an algorithm or a CNG key.
+/// Returns None if the handle does not refer to a CNG algorithm or key, for example for a CryptoAPI handle.
 pub fn get_object(
     emu: &WindowsEmulator,
     hObject: u64,
 ) -> Option<(Shared<CryptContext>, Option<Shared<CryptKey>>)> {
-    match emu.cryptman.handles.get(hObject)? {
-        CryptObject::Context(context) => Some((context, None)),
+    let (context, key) = match emu.cryptman.handles.get(hObject)? {
+        CryptObject::Context(context) => (context, None),
         CryptObject::Key(key) => {
             let context = key.borrow().context.clone();
-            Some((context, Some(key)))
+            (context, Some(key))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let is_cryptoapi = matches!(context.borrow().ptype, Some(ProviderType::Number(_)));
+    (!is_cryptoapi).then_some((context, key))
 }
 
 /// The members of a BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO that AES-GCM uses.
@@ -110,9 +111,8 @@ fn aes_crypt(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext, encrypt:
     };
     let (cbInput, cbIV, cbOutput) = (cbInput as u32, cbIV as u32, cbOutput as u32 as usize);
 
-    let Some(key) = emu.cryptman.get_key(hKey) else { return Ok(ddk::STATUS_INVALID_HANDLE) };
-    let alg_ctx = key.borrow().context.clone();
-    if !is_aes(&alg_ctx)? {
+    let Some((alg_ctx, Some(key))) = get_object(emu, hKey) else { return Ok(ddk::STATUS_INVALID_HANDLE) };
+    if !is_aes(&alg_ctx) {
         return Ok(ddk::STATUS_NOT_SUPPORTED);
     }
     let chaining_mode = key.borrow().chaining_mode.clone().unwrap_or_default();
@@ -150,11 +150,11 @@ fn aes_crypt(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext, encrypt:
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
         if cipher.is_none() {
-            bail!(Value, "Incorrect AES key length ({} bytes)", secret.len());
+            return Ok(ddk::STATUS_INVALID_PARAMETER);
         }
         if encrypt {
             let Some((text, digest)) = encrypt_gcm(&secret, nonce, &aad, &data) else {
-                bail!(Value, "the data is too long for AES-GCM");
+                return Ok(ddk::STATUS_INVALID_PARAMETER);
             };
             api::mem_write(emu, tag, &digest[..tag_len as usize])?;
             out = text;
@@ -184,9 +184,7 @@ fn aes_crypt(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext, encrypt:
             }
             iv = emu.mem_read_array(pbIV)?;
         }
-        let Some(cipher) = cipher else {
-            bail!(Value, "Incorrect AES key length ({} bytes)", secret.len());
-        };
+        let Some(cipher) = cipher else { return Ok(ddk::STATUS_INVALID_PARAMETER) };
         let chaining = if is_cbc { AesChaining::Cbc(iv) } else { AesChaining::Ecb };
         let result = AesCipher::new(cipher, chaining).apply(&data, encrypt);
         let next_iv = if encrypt { &result } else { &data }.last_chunk::<AES_BLOCK_LEN>().copied();
@@ -339,11 +337,11 @@ impl Bcrypt {
 
         let Some((alg_ctx, key)) = get_object(emu, hObject) else { return Ok(ddk::STATUS_INVALID_HANDLE) };
         // Properties of other algorithms are not emulated
-        if !is_aes(&alg_ctx)? {
+        if !is_aes(&alg_ctx) {
             return Ok(ddk::STATUS_SUCCESS);
         }
 
-        let Some(value) = get_aes_property(&property, &alg_ctx, key.as_ref())? else {
+        let Some(value) = get_aes_property(&property, &alg_ctx, key.as_ref()) else {
             return Ok(ddk::STATUS_NOT_SUPPORTED);
         };
         write_result_size(emu, pcbResult, value.len())?;
@@ -391,11 +389,11 @@ impl Bcrypt {
             unreachable!()
         };
 
-        let Some(alg_ctx) = emu.cryptman.get_context(hAlgorithm) else {
+        let Some((alg_ctx, None)) = get_object(emu, hAlgorithm) else {
             return Ok(ddk::STATUS_INVALID_HANDLE);
         };
         let cbSecret = cbSecret as u32;
-        if phKey == 0 || (is_aes(&alg_ctx)? && !AES_KEY_LENGTHS.contains(&cbSecret)) {
+        if phKey == 0 || (is_aes(&alg_ctx) && !AES_KEY_LENGTHS.contains(&cbSecret)) {
             return Ok(ddk::STATUS_INVALID_PARAMETER);
         }
 
@@ -550,45 +548,32 @@ impl Bcrypt {
 }
 
 /// Test whether a context is for the AES algorithm.
-///
-/// # Errors
-/// `Value`: if the context is a CryptoAPI provider, which has a number and not an algorithm name.
-fn is_aes(alg_ctx: &Shared<CryptContext>) -> Result<bool> {
-    match &alg_ctx.borrow().ptype {
-        Some(ProviderType::Name(name)) => Ok(name.to_uppercase() == "AES"),
-        Some(ProviderType::Number(number)) if *number != 0 => {
-            bail!(Value, "'int' object has no attribute 'upper'")
-        }
-        _ => Ok(false),
-    }
+fn is_aes(alg_ctx: &Shared<CryptContext>) -> bool {
+    matches!(&alg_ctx.borrow().ptype, Some(ProviderType::Name(name)) if name.eq_ignore_ascii_case("AES"))
 }
 
 /// Get the value of an AES algorithm or key property, or None for a property that is not supported.
 ///
-/// # Errors
-/// `Value`: if the key has no chaining mode, for example after BCryptImportKeyPair, and `name` is ChainingMode.
+/// A key from BCryptImportKeyPair has no chaining mode.
 fn get_aes_property(
     name: &str,
     alg_ctx: &Shared<CryptContext>,
     key: Option<&Shared<CryptKey>>,
-) -> Result<Option<Vec<u8>>> {
+) -> Option<Vec<u8>> {
     let chaining_mode = match key {
         Some(key) => key.borrow().chaining_mode.clone(),
         None => Some(alg_ctx.borrow().chaining_mode.clone()),
     };
     let pack = |values: &[u32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
-    Ok(Some(match (name, key) {
+    Some(match (name, key) {
         ("ObjectLength", _) => pack(&[AES_OBJECT_LENGTH]),
         ("BlockLength", _) => pack(&[AES_BLOCK_LEN as u32]),
-        ("ChainingMode", _) => {
-            let Some(mode) = chaining_mode else { bail!(Value, "the key has no chaining mode") };
-            encode_utf16(&format!("{mode}\0"))
-        }
+        ("ChainingMode", _) => encode_utf16(&format!("{}\0", chaining_mode?)),
         ("KeyLengths", _) => pack(&[128, 256, 64]),
         ("KeyLength", Some(key)) => {
             pack(&[key.borrow().blob.as_ref().map_or(0, |blob| blob.len() as u32) * 8])
         }
         ("AuthTagLength", _) if chaining_mode.as_deref() == Some("ChainingModeGCM") => pack(&GCM_TAG_LENGTHS),
-        _ => return Ok(None),
-    }))
+        _ => return None,
+    })
 }

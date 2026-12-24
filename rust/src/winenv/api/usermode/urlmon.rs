@@ -9,16 +9,17 @@ use crate::{
     winenv::{api::api::ApiContext, defs::windows::windows as windefs},
 };
 
-/// Read the URL of a download, look up the name of its host, and return the path of the URL.
-fn read_url(emu: &mut WindowsEmulator, ctx: &ApiContext, szURL: u64) -> Result<String> {
+/// Read the URL of a download, look up the name of its host, and return the path of the URL, or `None` for a NULL
+/// pointer.
+fn read_url(emu: &mut WindowsEmulator, ctx: &ApiContext, szURL: u64) -> Result<Option<String>> {
     let Some(url) = read_string_arg(emu, ctx, "szURL", ctx.get_char_width(), szURL)? else {
-        return Ok(String::new());
+        return Ok(None);
     };
     let Url { host, path, .. } = Url::parse(&url);
     if !host.is_empty() {
         NetworkManager::name_lookup(emu, &host.trim_matches(['[', ']']).to_lowercase());
     }
-    Ok(path.to_owned())
+    Ok(Some(path.to_owned()))
 }
 
 pub struct Urlmon;
@@ -29,7 +30,9 @@ impl Urlmon {
     fn URLDownloadToFile(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[_pCaller, szURL, szFileName, _dwReserved, _lpfnCB] = argv else { unreachable!() };
 
-        read_url(emu, ctx, szURL)?;
+        if read_url(emu, ctx, szURL)?.is_none() {
+            return Ok(windefs::E_INVALIDARG);
+        }
 
         if let Some(name) = read_string_arg(emu, ctx, "szFileName", ctx.get_char_width(), szFileName)? {
             FileManager::record_download(emu, &name)?;
@@ -44,7 +47,7 @@ impl Urlmon {
             unreachable!()
         };
 
-        let path = read_url(emu, ctx, szURL)?;
+        let Some(path) = read_url(emu, ctx, szURL)? else { return Ok(windefs::E_INVALIDARG) };
         let tail = path.rsplit('/').next().filter(|tail| !tail.is_empty()).unwrap_or("urlcache.bin");
         let cache_name = format!("C:\\Windows\\Temp\\{tail}");
 

@@ -45,7 +45,7 @@ impl DnsApi {
             return Ok(windefs::ERROR_INVALID_PARAMETER);
         }
         let name = emu.read_mem_string(pszName, ctx.get_char_width(), 0)?;
-        let ip = NetworkManager::name_lookup(emu, &name).filter(|ip| !ip.is_empty());
+        let ip = NetworkManager::name_lookup(emu, &name);
 
         let mut rr = None;
         let mut rec = DnsRecord::new(emu.ptr_size);

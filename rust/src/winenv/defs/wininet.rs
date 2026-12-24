@@ -71,8 +71,7 @@ pub fn get_header_text(header_id: u64, lines: &[String]) -> Option<String> {
     if header_id == u64::from(WINHTTP_QUERY::WINHTTP_QUERY_RAW_HEADERS_CRLF) {
         return Some(lines.iter().map(|line| format!("{line}\r\n")).collect::<String>() + "\r\n");
     }
-    let name =
-        u32::try_from(header_id).ok().and_then(|id| get_value(HEADER_NAMES, id)).unwrap_or("").to_lowercase();
+    let name = u32::try_from(header_id).ok().and_then(|id| get_value(HEADER_NAMES, id))?.to_lowercase();
     lines.iter().skip(1).find_map(|line| {
         let (key, value) = line.split_once(':').unwrap_or((line, ""));
         (key.to_lowercase() == name).then(|| value.trim_matches(is_space).to_string())

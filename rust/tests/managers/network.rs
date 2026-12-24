@@ -55,7 +55,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
         };
         if op == "session" {
             let params = SessionParams {
-                server: args.optional_text(1),
+                server: args.optional_text(1).unwrap_or_default(),
                 port: args.number(2),
                 service: 3,
                 ..Default::default()
@@ -63,7 +63,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
             return Ok(json!(emu.netman.new_session(&instance, params).borrow().get_handle()));
         }
         let (url, server, port, flags) = (args.text(1), args.text(2), args.number(3), args.number(4));
-        let request = NetworkManager::open_url(emu, &instance, url, server, port, "H: 1", flags, 0, true)?;
+        let request = NetworkManager::open_url(emu, &instance, url, server, port, "H: 1", flags, 0, true);
         return Ok(json!(request.borrow().get_handle()));
     }
     if op == "request" {
@@ -82,7 +82,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
     let Some(request) = emu.netman.get_wininet::<Shared<WininetRequest>>(handle) else { return Ok(other) };
     Ok(match op {
         "send_request" => {
-            NetworkManager::send_request(emu, &request, args.optional_text(1).as_deref(), &args.bytes(2))?;
+            NetworkManager::send_request(emu, &request, args.optional_text(1).as_deref(), &args.bytes(2));
             Value::Null
         }
         "response" => json!(request.borrow_mut().read_response(args.signed(1) as u64)?),

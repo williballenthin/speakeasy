@@ -7,7 +7,6 @@ use crate::{
     winenv::{
         api::{
             api::{self, ApiContext},
-            kernelmode::ntoskrnl::get_current_irql,
             state::{ModuleState, get_state},
         },
         arch,
@@ -32,7 +31,7 @@ impl Hal {
     // KIRQL KeGetCurrentIrql();
     #[apihook("KeGetCurrentIrql", argc = 0)]
     fn KeGetCurrentIrql(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        get_current_irql(emu)
+        Ok(emu.kernel.irql)
     }
 
     // LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency);

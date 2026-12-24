@@ -26,7 +26,7 @@ The `release` profile has line tables for debuggers and profilers, and the `dist
 
 ## Test
 
-`cargo test` runs the tests. Their expected values come from the Python version, from Unicorn or from another reference program: each `generate.py` below `tests/` records them.
+`cargo test` runs the tests. Their expected values come from the Python version, from Unicorn or from another reference program: each `generate.py` below `tests/` records them. `tests/handlers/overrides.json` holds the results of the API handlers that follow Windows where the Python version does not. After a change of a handler, `UPDATE_OVERRIDES=1 cargo test --test handlers` writes this file again; review its diff.
 
 The scripts in `tests/compare` run both versions and compare what they do. `baseline.py` stores the reports of the Python version for a directory of samples, and `compare.py` runs the Rust version on the same samples:
 

@@ -3,7 +3,6 @@
 //! On Windows, GetTokenInformation calls NtQueryInformationToken, so the advapi32 and the ntoskrnl handlers use the
 //! same function. Each token has the user of the configuration.
 use crate::{
-    bail,
     emu_struct::EmuStruct,
     errors::Result,
     windows::winemu::WindowsEmulator,
@@ -49,11 +48,7 @@ pub fn query_token_information(
         if buf == 0 || length < size as u64 {
             return Ok((ddk::STATUS_BUFFER_TOO_SMALL, size as u32));
         }
-        let Some(sid_address) =
-            buf.checked_add(2 * ptr_size as u64).filter(|address| ptr_size == 8 || *address >> 32 == 0)
-        else {
-            bail!(Value, "int too big to convert");
-        };
+        let sid_address = buf.wrapping_add(2 * ptr_size as u64);
         let mut label = sid_address.to_le_bytes()[..ptr_size].to_vec();
         label.extend_from_slice(&u64::from(attributes).to_le_bytes()[..ptr_size]);
         label.extend_from_slice(&sid);

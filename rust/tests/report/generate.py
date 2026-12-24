@@ -204,7 +204,8 @@ def record_all(memory: MemoryConfig | None = None, code: CodeConfig | None = Non
                 profiler.record_process_event(run, pos(10 + i), target, event_type, details)
     profiler.record_process_event(run, pos(40), sample, EventType.MEM_READ, {"base": 1, "size": 0, "data": b""})
 
-    for ip in ("", "", "10.0.0.1", "10.0.0.1"):
+    # The Rust test adds the lookup without an address twice. The Python version gives an event for each of these.
+    for ip in ("", "10.0.0.1", "10.0.0.1"):
         profiler.record_dns_event(run, pos(41), "example.com", ip)
     for port, headers, secure in ((80, "GET /", False), (80, "GET /", False), (443, "GET /", True), (80, "", False)):
         profiler.record_http_event(run, pos(42), "example.com", port, headers, b"body" * 5000, secure)

@@ -277,32 +277,18 @@ impl Ntdll {
     pub fn LdrLoadDll(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
         const STATUS_DLL_INIT_FAILED: u64 = 0xC000_0142;
-        const FLAGS: [(u64, &str); 11] = [
-            (0x1, "DONT_RESOLVE_DLL_REFERENCES"),
-            (0x10, "LOAD_IGNORE_CODE_AUTHZ_LEVEL"),
-            (0x2, "LOAD_LIBRARY_AS_DATAFILE"),
-            (0x40, "LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE"),
-            (0x20, "LOAD_LIBRARY_AS_IMAGE_RESOURCE"),
-            (0x200, "LOAD_LIBRARY_SEARCH_APPLICATION_DIR"),
-            (0x1000, "LOAD_LIBRARY_SEARCH_DEFAULT_DIRS"),
-            (0x100, "LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR"),
-            (0x800, "LOAD_LIBRARY_SEARCH_SYSTEM32"),
-            (0x400, "LOAD_LIBRARY_SEARCH_USER_DIRS"),
-            (0x8, "LOAD_WITH_ALTERED_SEARCH_PATH"),
-        ];
 
         let &[DllPath, DllCharacteristics, DllName, DllHandle] = argv else { unreachable!() };
         let req_lib = api::read_unicode_string(emu, DllName)?;
         let hmod = emu.load_library(normalize_dll_name(&req_lib))?;
 
-        let names: Vec<_> =
-            FLAGS.iter().filter(|(bit, _)| DllCharacteristics & bit != 0).map(|(_, name)| *name).collect();
-
         if DllPath != 0 {
             ctx.arg("DllPath").set_display(api::read_wide_string(emu, DllPath)?);
         }
         ctx.arg("DllName").set_display(&req_lib);
-        ctx.arg("DllCharacteristics").set_display(names.join(" | "));
+        if DllCharacteristics != 0 {
+            ctx.arg("DllCharacteristics").set_display(format!("{:#x}", emu.read_u32(DllCharacteristics)?));
+        }
 
         if hmod == 0 {
             return Ok(STATUS_DLL_NOT_FOUND);

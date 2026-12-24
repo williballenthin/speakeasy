@@ -2,13 +2,13 @@
 use std::io::{Cursor, Read};
 use std::rc::Rc;
 
-use crate::bail;
-use crate::config::{FileEntry, HttpVerb, NetworkConfig};
+use crate::config::{FileEntry, HttpResponseConfig, NetworkConfig};
 use crate::errors::Result;
 use crate::profiler_events::{NetTrafficProtocol, NetTrafficType};
 use crate::resources::read_config_file;
 use crate::shared::Shared;
 use crate::util::{url::Url, winpath};
+use crate::windows::fileman::read_entry_data;
 use crate::windows::handles::HandleTable;
 use crate::windows::objman::HandleAllocator;
 use crate::windows::winemu::WindowsEmulator;
@@ -113,13 +113,13 @@ impl Socket {
         }
     }
 
+    /// Fill the queue with the data of the default entry.
+    ///
     /// # Errors
-    /// `EmuError::Value` if a response file is not readable.
+    /// `EmuError::Value` if the response file is not readable.
     pub fn fill_recv_queue(&mut self, responses: &[FileEntry]) -> Result<()> {
-        for response in responses {
-            if let (FileEntry::Default(_), Some(path)) = (response, get_path(response.path())) {
-                self.curr_packet = Cursor::new(read_config_file(path)?);
-            }
+        if let Some(response) = responses.iter().find(|entry| matches!(entry, FileEntry::Default(_))) {
+            self.curr_packet = Cursor::new(read_entry_data(response)?);
         }
         Ok(())
     }
@@ -171,9 +171,9 @@ impl_try_from!(Instance => WininetInstance, Session => WininetSession, Request =
 /// The values that a caller gives for a new WinInet session.
 #[derive(Clone, Debug, Default)]
 pub struct SessionParams {
-    /// None if the guest gives no server name. The other names have the same rule.
-    pub server: Option<String>,
+    pub server: String,
     pub port: u64,
+    /// None if the guest gives no user name. The password has the same rule.
     pub user: Option<String>,
     pub password: Option<String>,
     pub service: u64,
@@ -217,7 +217,7 @@ impl WininetRequest {
         self.handle
     }
 
-    pub fn get_server(&self) -> Option<String> {
+    pub fn get_server(&self) -> String {
         self.session.borrow().server.clone()
     }
 
@@ -242,7 +242,7 @@ impl WininetRequest {
     pub fn format_http_request(&self, headers: Option<&str>) -> String {
         let mut request = format!("{} {} {}\n", self.verb.to_uppercase(), self.path, self.ver.to_uppercase());
         request.push_str(headers.unwrap_or_default());
-        request.push_str(&format!("Host: {}\n", self.get_server().as_deref().unwrap_or("0")));
+        request.push_str(&format!("Host: {}\n", self.get_server()));
         if let Some(user_agent) =
             self.get_instance().borrow().user_agent.as_deref().filter(|ua| !ua.is_empty())
         {
@@ -275,12 +275,11 @@ impl WininetRequest {
 
     /// Get the response data from the HTTP config.
     ///
-    /// A `by_ext` entry for the verb that matches the URL extension gives the data, else the `default` entry. With no
-    /// entry, the response has no data.
+    /// The first `by_ext` entry for the verb that matches the URL extension gives the data, else the first `default`
+    /// entry for the verb. With no entry, the response has no data.
     ///
     /// # Errors
-    /// `EmuError::Network` if the config has no HTTP responses, and `EmuError::Value` if a response file is not
-    /// readable.
+    /// `EmuError::Value` if a response file is not readable.
     pub fn get_response(&mut self) -> Result<&mut Cursor<Vec<u8>>> {
         let response = match self.response.take() {
             Some(response) => response,
@@ -291,37 +290,20 @@ impl WininetRequest {
 
     fn load_response(&self) -> Result<Vec<u8>> {
         let config = self.get_instance().borrow().config.clone();
-        if config.http.responses.is_empty() {
-            bail!(Network, "No HTTP responses supplied");
-        }
-
         let url_ext = winpath::split_extension(&self.path).1.to_lowercase();
-        let mut data = None;
-        let mut default_path = None;
-        for response in &config.http.responses {
-            if response.verb.map_or("", HttpVerb::as_str).to_lowercase() != self.verb
-                || response.files.is_empty()
-            {
-                continue;
-            }
-            for file in &response.files {
-                match file {
-                    FileEntry::ByExt(entry)
-                        if entry.ext.to_lowercase().trim_matches('.') == url_ext.trim_matches('.') =>
-                    {
-                        if let Some(path) = get_path(entry.path.as_deref()) {
-                            data = Some(read_config_file(path)?);
-                        }
-                    }
-                    FileEntry::Default(entry) => default_path = get_path(entry.path.as_deref()),
-                    _ => {}
-                }
-            }
-            if let (None, Some(path)) = (&data, default_path) {
-                data = Some(read_config_file(path)?);
-            }
-        }
-        Ok(data.unwrap_or_default())
+        let has_verb = |response: &&HttpResponseConfig| {
+            response.verb.is_some_and(|verb| verb.as_str().eq_ignore_ascii_case(&self.verb))
+        };
+        let find = |matches: &dyn Fn(&FileEntry) -> bool| {
+            let mut files =
+                config.http.responses.iter().filter(has_verb).flat_map(|response| &response.files);
+            files.find(|file| matches(file))
+        };
+        let entry = find(
+            &|file| matches!(file, FileEntry::ByExt(entry) if entry.ext == url_ext.trim_start_matches('.')),
+        )
+        .or_else(|| find(&|file| matches!(file, FileEntry::Default(_))));
+        Ok(entry.map(read_entry_data).transpose()?.unwrap_or_default())
     }
 }
 
@@ -331,7 +313,7 @@ pub struct WininetSession {
     pub handle: u64,
     /// The handles of the requests.
     pub children: Vec<u64>,
-    pub server: Option<String>,
+    pub server: String,
     pub port: u64,
     pub user: Option<String>,
     pub password: Option<String>,
@@ -414,7 +396,8 @@ impl NetworkManager {
     /// Get the IP address of a domain name, or the default address of the config.
     pub fn get_address(&self, domain: &str) -> Option<String> {
         let names = &self.config.dns.names;
-        names.get(&domain.to_lowercase()).or_else(|| names.get("default")).cloned()
+        let ip = names.get(&domain.to_lowercase()).or_else(|| names.get("default"));
+        ip.filter(|ip| !ip.is_empty()).cloned()
     }
 
     /// Get the data of the configured TXT record of a domain, or of the default record.
@@ -422,8 +405,10 @@ impl NetworkManager {
     /// # Errors
     /// `EmuError::Value` if the file of the record is not readable.
     pub fn get_dns_txt(&self, domain: &str) -> Result<Option<Vec<u8>>> {
-        let find =
-            |name: &str| self.config.dns.txt.iter().find(|txt| txt.name.as_deref().unwrap_or("") == name);
+        let find = |name: &str| {
+            let mut records = self.config.dns.txt.iter();
+            records.find(|txt| txt.name.as_deref().unwrap_or_default().eq_ignore_ascii_case(name))
+        };
         let txt = find(domain).or_else(|| find("default"));
         txt.and_then(|txt| get_path(txt.path.as_deref())).map(read_config_file).transpose()
     }
@@ -560,7 +545,7 @@ impl NetworkManager {
             (socket.family, socket.r#type, socket.protocol, socket.local_port)
         };
         let new_socket = emu.netman.new_socket(family, stype, protocol, 0)?;
-        let address = emu.netman.get_address("default").filter(|address| !address.is_empty());
+        let address = emu.netman.get_address("default");
         new_socket.borrow_mut().set_connection_info(address.as_deref().unwrap_or("127.0.0.1"), port);
         Self::record_traffic(emu, &new_socket, NetTrafficType::Accept, "winsock.accept", b"");
         Ok(new_socket)
@@ -599,18 +584,13 @@ impl NetworkManager {
     }
 
     /// Send an HTTP request. A server name gets a name lookup first.
-    ///
-    /// # Errors
-    /// `EmuError::Value` if the session has no server name.
     pub fn send_request(
         emu: &mut WindowsEmulator,
         request: &Shared<WininetRequest>,
         headers: Option<&str>,
         body: &[u8],
-    ) -> Result<()> {
-        let Some(server) = request.borrow().get_server() else {
-            bail!(Value, "'int' object has no attribute 'lower'");
-        };
+    ) {
+        let server = request.borrow().get_server();
         if !is_ip_address(&server) {
             Self::name_lookup(emu, &server);
         }
@@ -619,13 +599,9 @@ impl NetworkManager {
             (request.format_http_request(headers), request.get_port(), request.is_secure())
         };
         Self::record_http_request(emu, &server, port, &text, body, secure);
-        Ok(())
     }
 
     /// Open a session and a GET request for a URL, and return the request.
-    ///
-    /// # Errors
-    /// `EmuError::Value` if the URL is not valid.
     #[allow(clippy::too_many_arguments)]
     pub fn open_url(
         emu: &mut WindowsEmulator,
@@ -637,16 +613,14 @@ impl NetworkManager {
         flags: u64,
         ctx: u64,
         secure: bool,
-    ) -> Result<Shared<WininetRequest>> {
+    ) -> Shared<WininetRequest> {
         Self::record_http_request(emu, server, port, headers, b"", secure);
-        let server = Some(server.to_string());
+        let server = server.to_string();
         let session = emu
             .netman
             .new_session(instance, SessionParams { server, port, flags, ctx, ..Default::default() });
         let (verb, objname) = (Some("GET".to_string()), Some(url.to_string()));
-        Ok(emu
-            .netman
-            .new_request(&session, RequestParams { verb, objname, flags, ctx, ..Default::default() }))
+        emu.netman.new_request(&session, RequestParams { verb, objname, flags, ctx, ..Default::default() })
     }
 
     /// Close a socket handle. Returns false if the socket handle is not open.

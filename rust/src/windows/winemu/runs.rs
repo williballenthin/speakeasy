@@ -16,6 +16,7 @@ use crate::{
         call_site::{GuestState, find_call_site},
         common::{EMU_RESERVED, EMU_RESERVED_END, GUEST_CALLBACK_RETURN_ADDR},
         cpu_exceptions::CpuException,
+        fileman::FileManager,
         guest_callbacks,
         loaders::LoadState,
         module_loader::{cancel_initializers, finish_initializer},
@@ -504,6 +505,7 @@ impl WindowsEmulator {
             // A run that ended while it held a spin lock does not change the IRQL of the next run.
             self.kernel.irql = crate::winenv::defs::nt::ddk::PASSIVE_LEVEL;
         }
+        FileManager::sync_mappings(self)?;
         log::info!("* exec: {}", run.borrow().get_label());
         self.curr_run = Some(run.clone());
         self.run_completed = false;
@@ -549,7 +551,9 @@ impl WindowsEmulator {
         }
         if let Some(thread) = thread {
             self.set_current_thread(&thread);
-        } else if !self.is_kernel_mode {
+        } else if self.is_kernel_mode {
+            self.curr_thread = None;
+        } else {
             let thread = Shared::new(Thread::new(self, self.stack_base, 0)?);
             self.om.add_object(thread.clone().into());
             if let Some(process) = &self.curr_process {

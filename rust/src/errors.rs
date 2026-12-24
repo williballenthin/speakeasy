@@ -1,7 +1,7 @@
 //! The errors of the emulator.
 use crate::{common::InvalidAccess, windows::guest_callbacks::CallbackError};
 
-/// An error of the emulator. The variants follow the error classes of the Python version.
+/// An error of the emulator.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum EmuError {
     /// The configuration is not valid.
@@ -43,7 +43,7 @@ pub enum EmuError {
     InvalidInstruction,
     #[error("Is a directory: {0}")]
     IsADirectory(String),
-    /// A value is not valid, where the Python version raises `ValueError` or a similar built-in exception.
+    /// A value is not valid.
     #[error("{0}")]
     Value(String),
     /// An API handler or an exception handler failed, and the run ends.
@@ -67,7 +67,7 @@ impl EmuError {
         matches!(self, Self::Memory { .. })
     }
 
-    /// Whether the error is `WindowsEmuError` or one of its subclasses in the Python version.
+    /// Whether the error comes from the emulated Windows: its files, its network, its registry or its loader.
     pub fn is_windows_error(&self) -> bool {
         matches!(self, Self::Windows(_) | Self::FileSystem(_) | Self::Network(_) | Self::Registry(_))
     }

@@ -22,7 +22,7 @@ impl ComApi {
             return Ok(comdefs::E_POINTER);
         }
 
-        let iid = comdefs::convert_guid_bytes_to_str(&emu.mem_read(riid, 16)?)?;
+        let iid = comdefs::convert_guid_bytes_to_str(emu.mem_read_array(riid)?);
         if let Some(iid_name) = comdefs::get_iid(&iid) {
             ctx.args.at(1).set_display(iid_name);
             api::write_ptr(emu, ppvObject, ptr)?;

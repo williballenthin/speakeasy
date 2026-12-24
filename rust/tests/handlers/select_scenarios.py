@@ -8,6 +8,7 @@ longer slices for the outcomes that the short slices did not reach. It leaves ou
 """
 
 import concurrent.futures
+import ipaddress
 import json
 import multiprocessing
 import re
@@ -28,6 +29,7 @@ CANDIDATES = 3
 BATCH = 400
 MAX_MEMORY = 2 << 30
 FOLLOWING = {"guest_call", "resume", "abandon", "read", "read_regs", "maps"}
+MAC = re.compile(r"([0-9A-Fa-f]{2}-?){5}[0-9A-Fa-f]{2}")
 NAME = re.compile(r"\*?([A-Za-z_]\w*)")
 
 
@@ -55,6 +57,21 @@ def map_host_paths(value):
     return value
 
 
+def is_accepted(config: dict) -> bool:
+    """Tell if the Rust version accepts the network addresses and the SID of a configuration."""
+    if (config.get("user") or {}).get("sid") == "":
+        return False
+    network = config.get("network") or {}
+    macs = [adapter.get("mac_address") for adapter in network.get("adapters") or []]
+    addresses = ((network.get("dns") or {}).get("names") or {}).values()
+    try:
+        for address in filter(None, addresses):
+            ipaddress.IPv4Address(address)
+    except ValueError:
+        return False
+    return all(mac is None or MAC.fullmatch(mac) for mac in macs)
+
+
 def read_scenarios(paths: list[Path]) -> list[dict]:
     samples: dict[str, str] = {}
     scenarios: dict[str, dict] = {}
@@ -64,6 +81,8 @@ def read_scenarios(paths: list[Path]) -> list[dict]:
             if sample not in samples:
                 samples[sample] = map_sample(sample)
             config = map_host_paths(scenario.get("config") or {})
+            if not is_accepted(config):
+                continue
             item = {"sample": samples[sample], "config": config, "steps": scenario["steps"]}
             scenarios.setdefault(json.dumps(item), item)
     return list(scenarios.values())

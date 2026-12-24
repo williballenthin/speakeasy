@@ -5,7 +5,6 @@ use regex::Regex;
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     emu_struct::{EmuStruct, overwrite},
     errors::{EmuError, Result},
     shared::Shared,
@@ -56,17 +55,6 @@ pub(crate) fn inet_aton(ip: &str) -> Result<[u8; 4]> {
         .ok_or_else(|| EmuError::Value("illegal IP address string passed to inet_aton".to_owned()))
 }
 
-/// Convert a port to network order.
-///
-/// # Errors
-/// `Value`: if the port is larger than 65535.
-fn htons(port: u64) -> Result<u16> {
-    match u16::try_from(port) {
-        Ok(port) => Ok(port.to_be()),
-        Err(_) => bail!(Value, "port {port} is larger than 65535"),
-    }
-}
-
 /// Read the address and the port of a sockaddr_in.
 pub(crate) fn read_sockaddr(emu: &mut WindowsEmulator, address: u64) -> Result<(String, u64)> {
     let mut sockaddr = wstypes::sockaddr_in::new(emu.ptr_size);
@@ -93,16 +81,18 @@ fn write_sockaddr(emu: &mut WindowsEmulator, name: u64, namelen: u64, host: &str
     }
     sockaddr.sin_family = ADDRESS_FAMILY::AF_INET as u16;
     sockaddr.sin_addr = u32::from_le_bytes(inet_aton(host)?);
-    sockaddr.sin_port = htons(port)?;
+    sockaddr.sin_port = (port as u16).to_be();
     api::mem_write(emu, name, &sockaddr.get_bytes())?;
     api::write_dword(emu, namelen, size)?;
     Ok(0)
 }
 
-/// Parse a service name that is a number.
-fn parse_port(service_name: &str) -> Option<u64> {
-    let is_number = !service_name.is_empty() && service_name.bytes().all(|c| c.is_ascii_digit());
-    is_number.then(|| service_name.parse().unwrap_or(u64::MAX))
+/// Parse a service name that is a number, as `strtoul` and a cast to a port do.
+fn parse_port(service_name: &str) -> Option<u16> {
+    if service_name.is_empty() || !service_name.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(service_name.parse().unwrap_or(u32::MAX) as u16)
 }
 
 pub struct Ws2_32;
@@ -210,9 +200,10 @@ impl Ws2_32 {
         ctx.arg("optname").set_display(decode(&SOCKET_OPTION::TABLE, optname));
 
         if SOCKET_BUFFER_OPTIONS.contains(&optname) {
-            let opt_val = emu.mem_read(optval, optlen as usize)?;
-            let Ok(opt_val) = opt_val.try_into().map(u32::from_le_bytes) else {
-                bail!(Value, "unpack requires a buffer of 4 bytes");
+            let opt_val = if optlen as i32 >= 4 { emu.read_u32(optval).ok() } else { None };
+            let Some(opt_val) = opt_val else {
+                emu.set_last_error(winsock::WSAEFAULT)?;
+                return Ok(winsock::SOCKET_ERROR);
             };
             ctx.arg("optval").set_display(format!("{opt_val:#x}"));
         }
@@ -250,7 +241,7 @@ impl Ws2_32 {
         let host = emu.read_mem_string(name, 1, 0)?;
         let mut ptr_hostent = 0;
 
-        let ip = NetworkManager::name_lookup(emu, &host).filter(|ip| !ip.is_empty());
+        let ip = NetworkManager::name_lookup(emu, &host);
 
         if let Some(ip) = ip {
             let ptr_size = emu.ptr_size as u64;
@@ -347,7 +338,7 @@ impl Ws2_32 {
             emu.mem_cast(&mut sockaddr, addr)?;
             sockaddr.sin_family = ADDRESS_FAMILY::AF_INET as u16;
             sockaddr.sin_addr = nip;
-            sockaddr.sin_port = htons(port)?;
+            sockaddr.sin_port = (port as u16).to_be();
             api::mem_write(emu, addr, &sockaddr.get_bytes())?;
         }
 
@@ -381,8 +372,7 @@ impl Ws2_32 {
     fn inet_ntoa(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[in_] = argv else { unreachable!() };
 
-        let Ok(address) = u32::try_from(in_) else { bail!(Value, "int too big to convert") };
-        let raddr = Ipv4Addr::from(address.to_le_bytes()).to_string();
+        let raddr = Ipv4Addr::from((in_ as u32).to_le_bytes()).to_string();
         if let Some(buf) = get_state::<Ws2_32State>(emu).addr_bufs.get(&raddr) {
             return Ok(*buf);
         }
@@ -458,7 +448,7 @@ impl Ws2_32 {
         let peek = flags & u64::from(winsock::MSG_PEEK) != 0;
 
         let Some(sock) = get_socket(emu, s)? else { return Ok(winsock::SOCKET_ERROR.into()) };
-        let data = NetworkManager::recv(emu, &sock, blen, peek)?;
+        let data = NetworkManager::recv(emu, &sock, u64::from(blen as u32), peek)?;
 
         api::mem_write(emu, buf, &data)?;
 
@@ -477,7 +467,7 @@ impl Ws2_32 {
             let (connected_host, port) = sock.borrow().get_connection_info();
             let host = Some(connected_host)
                 .filter(|host| !host.is_empty())
-                .or_else(|| emu.netman.get_address("default").filter(|address| !address.is_empty()))
+                .or_else(|| emu.netman.get_address("default"))
                 .unwrap_or_else(|| "127.0.0.1".to_owned());
             if write_sockaddr(emu, from_, fromlen, &host, port)? != 0 {
                 return Ok(winsock::SOCKET_ERROR.into());
@@ -485,7 +475,7 @@ impl Ws2_32 {
         }
 
         let peek = flags & u64::from(winsock::MSG_PEEK) != 0;
-        let data = NetworkManager::recv(emu, &sock, blen, peek)?;
+        let data = NetworkManager::recv(emu, &sock, u64::from(blen as u32), peek)?;
         if data.is_empty() {
             emu.set_last_error(winsock::WSAEWOULDBLOCK)?;
             return Ok(winsock::SOCKET_ERROR.into());
@@ -543,7 +533,7 @@ impl Ws2_32 {
             if let Some(number) = parse_port(&service_name) {
                 port = number;
             } else if let Some(number) = get_value(winsock::SERVICE_PORTS, service_name.as_str()) {
-                port = number.into();
+                port = number;
             } else {
                 return Ok(winsock::WSATYPE_NOT_FOUND);
             }
@@ -554,8 +544,9 @@ impl Ws2_32 {
             emu.mem_cast(&mut hints_ai, pHints)?;
         }
 
-        let ip_addr = if let Some(captures) = IP_URL.captures(&host) {
-            captures[1].to_owned()
+        let url_address = IP_URL.captures(&host).map(|captures| captures[1].to_owned());
+        let ip_addr = if let Some(address) = url_address.filter(|address| is_ip_address(address)) {
+            address
         } else if is_ip_address(&host) {
             host
         } else {
@@ -564,7 +555,7 @@ impl Ws2_32 {
             } else {
                 NetworkManager::name_lookup(emu, &host)
             };
-            address.filter(|address| !address.is_empty()).unwrap_or_else(|| "127.0.0.1".to_owned())
+            address.unwrap_or_else(|| "127.0.0.1".to_owned())
         };
 
         let ip_bytes = inet_aton(&ip_addr)?;
@@ -572,7 +563,7 @@ impl Ws2_32 {
         // Populate sockaddr_in
         let mut sockaddr_in = wstypes::sockaddr_in::new(emu.ptr_size);
         sockaddr_in.sin_family = ADDRESS_FAMILY::AF_INET as u16;
-        sockaddr_in.sin_port = htons(port)?;
+        sockaddr_in.sin_port = port.to_be();
         sockaddr_in.sin_addr = u32::from_le_bytes(ip_bytes);
         let p_sockaddr = emu.mem_alloc(sockaddr_in.sizeof() as u64, "api.struct.sockaddr_in")?;
         api::mem_write(emu, p_sockaddr, &sockaddr_in.get_bytes())?;
@@ -610,12 +601,12 @@ impl Ws2_32 {
 
         ctx.arg("optname").set_display(decode(&SOCKET_OPTION::TABLE, optname));
         if SOCKET_BUFFER_OPTIONS.contains(&optname) {
-            if opt_len < 2 {
-                bail!(Value, "int too big to convert");
+            if opt_len < 4 || optval == 0 {
+                emu.set_last_error(winsock::WSAEFAULT)?;
+                return Ok(winsock::SOCKET_ERROR);
             }
-            let mut opt_val = vec![0; opt_len as usize];
-            overwrite(&mut opt_val, &(winsock::SOCK_BUF_SIZE as u16).to_le_bytes());
-            api::mem_write(emu, optval, &opt_val)?;
+            api::write_dword(emu, optval, winsock::SOCK_BUF_SIZE)?;
+            api::write_dword(emu, optlen, 4)?;
         }
 
         Ok(0)

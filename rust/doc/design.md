@@ -50,7 +50,7 @@ The instruction semantics come from the SLEIGH specification of Ghidra in `deps/
 
 `tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, accesses and exits.
 
-`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/handlers/windows_results.json` holds the results of the calls where the handlers follow Windows and the Python version does not. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
+`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
 ## Known differences
 
@@ -72,6 +72,14 @@ pefile rejects some files with a malformed table and drops some export names tha
 
 The date and time pictures of `GetDateFormat` and `GetTimeFormat` follow Windows, and the years go up to 30827. The Python version knows only some of the pictures, and its years stop at 9999. A wildcard in a file name has only `*` and `?`, and brackets are normal characters. The name of a registry key is not a pattern.
 
-A URL needs no valid host or port. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote.
+A URL needs no valid host or port. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote. The recorded HTTP request does not contain the query of the URL.
 
-The Rust version keeps the behavior of the Python version for the other defects that the report or the guest shows. For example, the recorded HTTP request does not contain the query of the URL.
+The object of a driver has the name of its file, for example `\Driver\sample`. The Python version uses the whole path of the file.
+
+An API handler gives the results of Windows. Where the Python version gives a different result, or ends the run with an `internal_error`, `tests/handlers/overrides.json` has the result of the Rust version for each such call of the scenarios. The docstring of a handler states where the handler is only an approximation of Windows.
+
+Each view of a section has its own memory. When the guest writes through one shared view, the other views show the write after the next run starts, or after the guest maps or unmaps a view of the section. A write of an API handler reaches all views at once.
+
+On x64, a fault in a `__finally` block during an unwind continues the unwind after the scope of the block, as on Windows. In kernel mode, a run without a thread has the `tid` 0, and an exception does not walk the x86 registration chain.
+
+The config is checked when it is read. The addresses of DNS names and of network adapters must be IPv4 addresses or empty, a MAC address must have six bytes, and the SID of the user must be valid. DNS names match in any case.

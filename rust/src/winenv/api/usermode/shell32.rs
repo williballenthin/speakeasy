@@ -4,7 +4,6 @@ use std::{collections::HashMap, sync::LazyLock};
 use regex::{Captures, Regex};
 
 use crate::{
-    bail,
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     profiler::ProcessEventDetails,
@@ -36,9 +35,6 @@ static ENVIRONMENT_VARIABLE: LazyLock<Regex> =
 /// Fill a DLLVERSIONINFO or DLLVERSIONINFO2 as DllGetVersion does, and return the HRESULT.
 ///
 /// The size in cbSize selects the structure.
-///
-/// # Errors
-/// `Value`: if a number does not fit in its field.
 pub fn write_dll_version(
     emu: &mut WindowsEmulator,
     pdvi: u64,
@@ -52,13 +48,11 @@ pub fn write_dll_version(
     }
     let mut data = Vec::new();
     for value in [major, minor, build] {
-        let Ok(value) = u32::try_from(value) else { bail!(Value, "argument out of range") };
-        data.extend_from_slice(&value.to_le_bytes());
+        data.extend_from_slice(&(value as u32).to_le_bytes());
     }
     data.extend_from_slice(&DLLVER_PLATFORM_NT.to_le_bytes());
     if size == 32 {
-        let version = i128::from(major) << 48 | i128::from(minor) << 32 | i128::from(build) << 16;
-        let Ok(version) = u64::try_from(version) else { bail!(Value, "argument out of range") };
+        let version = major << 48 | minor << 32 | build << 16;
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&version.to_le_bytes());
     }
@@ -182,7 +176,7 @@ fn get_folder_path(emu: &WindowsEmulator, csidl: u64) -> String {
 
 /// Read a KNOWNFOLDERID and get the path of its folder. Show the name of its folder, or the GUID of an unknown folder, as the argument `rfid`.
 fn read_known_folder(emu: &mut WindowsEmulator, rfid: u64, ctx: &ApiContext) -> Result<Option<String>> {
-    let guid = comdefs::convert_guid_bytes_to_str(&emu.mem_read(rfid, 16)?)?;
+    let guid = comdefs::convert_guid_bytes_to_str(emu.mem_read_array(rfid)?);
     let guid = guid.trim_matches(['{', '}']);
     let folder_x64 = if emu.ptr_size == 8 { get_value(shell32_defs::KNOWN_FOLDERS_X64, guid) } else { None };
     let folder = folder_x64.or_else(|| get_value(shell32_defs::KNOWN_FOLDERS, guid));
@@ -190,12 +184,13 @@ fn read_known_folder(emu: &mut WindowsEmulator, rfid: u64, ctx: &ApiContext) -> 
     Ok(folder.map(|(_, path)| expand_folder_path(emu, path)))
 }
 
-/// Allocate an ITEMIDLIST with one item that holds the path, and remember the path for SHGetPathFromIDList.
+/// Allocate an ITEMIDLIST with one item that holds the path, and remember the path for SHGetPathFromIDList. Returns 0 if
+/// the path is too long for one item.
 fn new_pidl(emu: &mut WindowsEmulator, path: &str) -> Result<u64> {
     let item = encode_utf16(&format!("{path}\0"));
     let cb = 2 + item.len();
+    let Ok(size) = u16::try_from(cb) else { return Ok(0) };
     let pidl = emu.heap_alloc(cb as u64 + 2, "CoTaskMemAlloc")?;
-    let Ok(size) = u16::try_from(cb) else { bail!(Value, "int too big to convert") };
     let mut data = size.to_le_bytes().to_vec();
     data.extend_from_slice(&item);
     data.extend_from_slice(&[0, 0]);
@@ -320,10 +315,7 @@ impl Shell32 {
         if let Some(process) = process
             && sei.fMask & shell32_defs::SEE_MASK_NOCLOSEPROCESS != 0
         {
-            let Some(handle) = emu.get_object_handle(&process.into()) else {
-                bail!(Value, "the process has no handle");
-            };
-            sei.handle = handle;
+            sei.handle = emu.get_object_handle(&process.into()).unwrap_or(0);
         }
         api::mem_write(emu, pExecInfo, &sei.get_bytes())?;
 
@@ -385,6 +377,9 @@ impl Shell32 {
     #[apihook("SHGetFolderPath", argc = 5)]
     fn SHGetFolderPath(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[_hwnd, csidl, _hToken, _dwFlags, pszPath] = argv else { unreachable!() };
+        if pszPath == 0 {
+            return Ok(windefs::E_INVALIDARG);
+        }
         let csidl = get_csidl(csidl);
         ctx.arg("csidl").set_display(get_csidl_value(shell32_defs::CSIDL, csidl));
         let path = get_folder_path(emu, csidl);
@@ -442,7 +437,7 @@ impl Shell32 {
         if ppidl != 0 {
             api::write_ptr(emu, ppidl, pidl)?;
         }
-        Ok(if folder.is_some() { windefs::S_OK } else { windefs::E_FILE_NOT_FOUND })
+        Ok(if pidl != 0 { windefs::S_OK } else { windefs::E_FILE_NOT_FOUND })
     }
 
     #[apihook("SHGetPathFromIDList", argc = 2)]

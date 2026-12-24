@@ -313,6 +313,9 @@ impl Shlwapi {
     #[apihook("PathFindExtension", argc = 1)]
     fn PathFindExtension(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[pszPath] = argv else { unreachable!() };
+        if pszPath == 0 {
+            return Ok(0);
+        }
         let s = read_string_arg(emu, ctx, "pszPath", pszPath)?;
         let index = find_extension(&s);
         if let Some(index) = index {

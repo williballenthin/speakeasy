@@ -429,16 +429,20 @@ impl RegistryManager {
         Ok(Some(emu.new_handle(Object::RegKey(key))))
     }
 
+    /// Remove the key of a path. After this, the configuration does not give the key.
+    pub fn remove_key(&mut self, path: &str) {
+        let path = self.normalize_reg_path(path).to_lowercase();
+        self.keys.retain(|key| key.borrow().path.to_lowercase() != path);
+        self.deleted_paths.insert(path);
+    }
+
     /// Delete the key that a handle names. Returns false when the handle is not valid.
     ///
     /// The delete does not close the handle. After the delete, the configuration does not give the key.
     pub fn delete_key(emu: &mut WindowsEmulator, handle: u64) -> Result<bool> {
         let Some(key) = Self::get_key(emu, handle) else { return Ok(false) };
-        if let Some(index) = emu.regman.keys.iter().position(|other| *other == key) {
-            emu.regman.keys.remove(index);
-        }
         let path = key.borrow().path.clone();
-        emu.regman.deleted_paths.insert(path.to_lowercase());
+        emu.regman.remove_key(&path);
         Self::record_event(
             emu,
             &path,

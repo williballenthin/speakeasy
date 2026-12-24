@@ -87,6 +87,19 @@ fn the_error_of_an_invalid_config_has_the_path_of_the_field() {
 }
 
 #[test]
+fn a_config_has_only_addresses_and_sids_that_the_guest_can_use() {
+    for data in [
+        json!({"user": {"sid": "S-1"}}),
+        json!({"network": {"dns": {"names": {"a.example": "10.0.0.256"}}}}),
+        json!({"network": {"adapters": [{"ip_address": "10.0.0"}]}}),
+        json!({"network": {"adapters": [{"mac_address": "00-11"}]}}),
+    ] {
+        let Err(error) = SpeakeasyConfig::from_json(data.clone()) else { panic!("{data} is valid") };
+        assert!(error.to_string().contains("is not a"), "{data}: {error}");
+    }
+}
+
+#[test]
 fn each_config_field_has_the_flags_of_the_python_version() {
     let get_names = |arg: &clap::Arg| {
         let long = arg.get_long().map(|name| format!("--{name}"));

@@ -2,7 +2,6 @@
 use std::collections::HashMap;
 
 use crate::{
-    bail,
     errors::Result,
     rng::swap_uuid_byte_order,
     windows::winemu::WindowsEmulator,
@@ -10,6 +9,7 @@ use crate::{
         api::{
             api::{self, ApiContext},
             state::{ModuleState, get_state},
+            usermode::kernel32,
         },
         codepage::encode_utf16,
         defs::{
@@ -40,9 +40,7 @@ impl ModuleState for Ole32State {
 }
 
 fn get_thread_id(emu: &WindowsEmulator) -> Result<u32> {
-    let Some(thread) = emu.get_current_thread() else { bail!(Value, "no thread runs") };
-    let id = thread.borrow().id;
-    Ok(id)
+    Ok(kernel32::current_thread(emu)?.borrow().id)
 }
 
 fn co_initialize(emu: &mut WindowsEmulator, model: u64) -> Result<u32> {
@@ -70,16 +68,14 @@ fn co_uninitialize(emu: &mut WindowsEmulator) -> Result<()> {
 
 /// Read a GUID as text, for example `{00000000-0000-0000-C000-000000000046}`.
 fn read_guid(emu: &mut WindowsEmulator, address: u64) -> Result<String> {
-    comdefs::convert_guid_bytes_to_str(&emu.mem_read_array::<16>(address)?)
+    Ok(comdefs::convert_guid_bytes_to_str(emu.mem_read_array(address)?))
 }
 
 /// Get the bytes of a GUID in memory from its text.
-fn get_guid_bytes(guid: &str) -> Result<[u8; 16]> {
+fn get_guid_bytes(guid: &str) -> [u8; 16] {
     let digits: String = guid.chars().filter(char::is_ascii_hexdigit).collect();
-    let Ok(value) = u128::from_str_radix(&digits, 16) else {
-        bail!(Value, "badly formed hexadecimal UUID string");
-    };
-    Ok(swap_uuid_byte_order(value.to_be_bytes()))
+    let value = u128::from_str_radix(&digits, 16).expect("the GUID is valid");
+    swap_uuid_byte_order(value.to_be_bytes())
 }
 
 fn write_null(emu: &mut WindowsEmulator, address: u64) -> Result<()> {
@@ -216,13 +212,16 @@ impl Ole32 {
     fn CLSIDFromProgID(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[lpszProgID, lpclsid] = argv else { unreachable!() };
 
-        let progid = if lpszProgID != 0 { api::read_wide_string(emu, lpszProgID)? } else { String::new() };
+        if lpszProgID == 0 || lpclsid == 0 {
+            return Ok(windefs::E_INVALIDARG);
+        }
+        let progid = api::read_wide_string(emu, lpszProgID)?;
         let Some(clsid) = get_value(comdefs::PROGID_CLSIDS, &*progid.to_lowercase()) else {
             api::mem_write(emu, lpclsid, &[0; 16])?;
             return Ok(comdefs::CO_E_CLASSSTRING);
         };
 
-        api::mem_write(emu, lpclsid, &get_guid_bytes(clsid)?)?;
+        api::mem_write(emu, lpclsid, &get_guid_bytes(clsid))?;
         ctx.arg("lpclsid").set_display(clsid);
         Ok(windefs::S_OK)
     }

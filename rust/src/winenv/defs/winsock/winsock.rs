@@ -29,4 +29,4 @@ pub const AI_NUMERICHOST: u32 = 4;
 pub const SERVICE_PORTS: &[(&str, u16)] =
     &[("ftp", 21), ("ssh", 22), ("smtp", 25), ("http", 80), ("https", 443)];
 
-pub const SOCK_BUF_SIZE: usize = 0x2000;
+pub const SOCK_BUF_SIZE: u32 = 0x2000;

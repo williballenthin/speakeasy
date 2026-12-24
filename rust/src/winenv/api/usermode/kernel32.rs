@@ -6,7 +6,6 @@ use indexmap::IndexMap;
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     common::{PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_WRITE},
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
@@ -287,19 +286,14 @@ pub fn get_performance_counter(emu: &mut WindowsEmulator) -> Result<u64> {
 }
 
 /// Move the tick count, the system time and the performance counter forward, and write the new time to
-/// KUSER_SHARED_DATA.
-///
-/// # Errors
-/// `Value`: if the time does not fit in KUSER_SHARED_DATA.
+/// KUSER_SHARED_DATA. The clock stops at the end of the year 9999.
 pub fn advance_tick_count(emu: &mut WindowsEmulator, millisec: u64) -> Result<()> {
+    const MAX_SYSTEM_TIME: i64 = 2_650_467_743_999_990_000;
     let state = state(emu);
-    let tick_count = i128::from(state.tick_counter) + i128::from(millisec);
-    let system_time = i128::from(state.boot_time) + tick_count * 10000;
-    state.tick_counter = i64::try_from(tick_count).unwrap_or(i64::MAX);
-    if [tick_count * 10000, system_time].iter().any(|time| time >> 32 > i32::MAX.into()) {
-        bail!(Value, "'i' format requires -2147483648 <= number <= 2147483647");
-    }
-    emu.update_user_shared_time(tick_count as u64)
+    let last = ((MAX_SYSTEM_TIME - state.boot_time) / 10000).max(state.tick_counter);
+    state.tick_counter = state.tick_counter.saturating_add_unsigned(millisec).min(last);
+    let tick_count = state.tick_counter as u64;
+    emu.update_user_shared_time(tick_count)
 }
 
 /// Move the tick count, the system time, the performance counter and the time stamp counter forward.
@@ -309,18 +303,17 @@ pub fn advance_clock(emu: &mut WindowsEmulator, millisec: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn get_system_time_struct(emu: &WindowsEmulator, quad: u64) -> Result<k32defs::SYSTEMTIME> {
+fn get_system_time_struct(emu: &WindowsEmulator, time: &DateTime<Utc>) -> k32defs::SYSTEMTIME {
     let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
-    let dt = winemu::get_datetime_from_filetime(quad)?;
-    st.wYear = dt.year() as u16;
-    st.wMonth = dt.month() as u16;
-    st.wDayOfWeek = dt.weekday().num_days_from_sunday() as u16;
-    st.wDay = dt.day() as u16;
-    st.wHour = dt.hour() as u16;
-    st.wMinute = dt.minute() as u16;
-    st.wSecond = dt.second() as u16;
-    st.wMilliseconds = (quad / 10000 % 1000) as u16;
-    Ok(st)
+    st.wYear = time.year() as u16;
+    st.wMonth = time.month() as u16;
+    st.wDayOfWeek = time.weekday().num_days_from_sunday() as u16;
+    st.wDay = time.day() as u16;
+    st.wHour = time.hour() as u16;
+    st.wMinute = time.minute() as u16;
+    st.wSecond = time.second() as u16;
+    st.wMilliseconds = time.timestamp_subsec_millis() as u16;
+    st
 }
 
 fn get_date(st: &k32defs::SYSTEMTIME) -> Option<NaiveDate> {
@@ -413,11 +406,11 @@ pub fn get_max_application_address(emu: &WindowsEmulator) -> u64 {
     if emu.get_ptr_size() == 4 { 0x7FFEFFFF } else { 0x7FFFFFFEFFFF }
 }
 
-fn current_process(emu: &WindowsEmulator) -> Result<Shared<Process>> {
+pub(crate) fn current_process(emu: &WindowsEmulator) -> Result<Shared<Process>> {
     emu.get_current_process().ok_or_else(|| EmuError::Value("no process is active".to_owned()))
 }
 
-fn current_thread(emu: &WindowsEmulator) -> Result<Shared<Thread>> {
+pub(crate) fn current_thread(emu: &WindowsEmulator) -> Result<Shared<Thread>> {
     emu.get_current_thread().ok_or_else(|| EmuError::Value("no thread is active".to_owned()))
 }
 
@@ -440,13 +433,13 @@ fn encode_terminated(string: &str, width: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Write a string and its terminator to the start of an array field.
+/// Write a string and its terminator to the start of an array field. The field keeps the part of the string that fits
+/// before the terminator.
 fn set_text(field: &mut [u8], string: &str, width: usize) -> Result<()> {
-    let data = encode_terminated(string, width)?;
-    let Some(start) = field.get_mut(..data.len()) else {
-        bail!(Value, "Can only assign sequence of same size");
-    };
-    start.copy_from_slice(&data);
+    let data = api::encode_string(string, width)?;
+    let length = data.len().min(field.len() - width);
+    field[..length].copy_from_slice(&data[..length]);
+    field[length..length + width].fill(0);
     Ok(())
 }
 
@@ -520,7 +513,7 @@ fn write_process_entry(
     pe.cntThreads = proc.borrow().threads.len().max(1) as u32;
     pe.th32ParentProcessID = get_parent_pid(emu, proc);
     pe.pcPriClassBase = 8;
-    set_text(&mut pe.szExeFile, &take_chars(&proc.borrow().image, k32defs::MAX_PATH - 1), cw)?;
+    set_text(&mut pe.szExeFile, &proc.borrow().image, cw)?;
     api::mem_write(emu, pe32, &pe.get_bytes())
 }
 
@@ -590,8 +583,8 @@ fn write_module_entry(
         entry.modBaseAddr = module.base;
         entry.modBaseSize = module.image_size as u32;
         entry.hModule = module.base;
-        set_text(&mut entry.szModule, &take_chars(&module.name, k32defs::MAX_MODULE_NAME32), cw)?;
-        set_text(&mut entry.szExePath, &take_chars(&module.emu_path, k32defs::MAX_PATH - 1), cw)?;
+        set_text(&mut entry.szModule, &module.name, cw)?;
+        set_text(&mut entry.szExePath, &module.emu_path, cw)?;
     }
     // The padding between the fields keeps the bytes of the guest.
     let bytes = entry.get_bytes();
@@ -734,10 +727,11 @@ fn shift_system_time(emu: &mut WindowsEmulator, tzi: u64, src: u64, dst: u64, si
     let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
     emu.mem_cast(&mut st, src)?;
     let quad = get_datetime(&st).map(|dt| winemu::get_filetime(&dt) + sign * bias * 60 * 10_000_000);
-    let out = quad.and_then(|quad| u64::try_from(quad).ok());
-    let Some(out) = out.and_then(|quad| get_system_time_struct(emu, quad).ok()) else {
+    let time = quad.and_then(|quad| winemu::get_datetime_from_filetime(u64::try_from(quad).ok()?).ok());
+    let Some(time) = time else {
         fail!(emu, ERROR_INVALID_PARAMETER, 0);
     };
+    let out = get_system_time_struct(emu, &time);
     api::mem_write(emu, dst, &out.get_bytes())?;
     Ok(1)
 }
@@ -824,8 +818,7 @@ fn get_final_path(emu: &WindowsEmulator, path: &str, flags: u64) -> Option<Strin
 fn reallocate(emu: &mut WindowsEmulator, block: u64, size: u64, heap: &str) -> Result<u64> {
     let Some(map) = emu.get_address_map(block) else { return Ok(0) };
     let (map_size, tag) = (map.borrow().size, map.borrow().tag.clone());
-    let Some(tag) = tag else { bail!(Value, "'NoneType' object has no attribute 'startswith'") };
-    if !tag.starts_with("api.heap") {
+    if !tag.is_some_and(|tag| tag.starts_with("api.heap")) {
         return Ok(0);
     }
     let data = emu.mem_read(block, map_size.min(size) as usize)?;
@@ -932,8 +925,9 @@ fn combine_offset(high: u64, low: u64) -> u64 {
     u64::try_from(u128::from(high) << 32 | u128::from(low)).unwrap_or(u64::MAX)
 }
 
-/// Get a free range for a view of a file mapping, or the base 0 if another allocation uses `base_address`.
-fn get_view_range(emu: &WindowsEmulator, size: u64, base_address: u64) -> Result<(u64, u64)> {
+/// Get the size of a view of a file mapping and a free base for it, or the base 0 if another allocation uses
+/// `base_address`.
+pub fn get_view_range(emu: &WindowsEmulator, size: u64, base_address: u64) -> Result<(u64, u64)> {
     if base_address == 0 {
         return emu.get_valid_ranges(size, None, Some(ALLOCATION_GRANULARITY));
     }
@@ -951,79 +945,56 @@ fn map_view(emu: &mut WindowsEmulator, argv: &[u64], base_address: u64) -> Resul
     }
     let file = mapping.borrow().backed_file.clone();
     let (mapping_size, prot) = (mapping.borrow().size, mapping.borrow().prot);
-    let full_offset = combine_offset(offset_high, offset_low);
-    let view_perms = map_view_access_to_emu_perms(access, prot);
-    let (buf, size);
+    let offset = combine_offset(offset_high, offset_low);
+    // The guest changes only its own copy of an image view and of a FILE_MAP_COPY view.
+    let is_image = file.is_some() && prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
+    let is_copy = access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0;
+
+    let mut data = Vec::new();
+    let mut tag_name = String::new();
+    let mut size = if bytes_to_map != 0 { bytes_to_map } else { mapping_size.saturating_sub(offset) };
     if let Some(file) = file {
-        let mut data = file.borrow_mut().get_contents()?;
-        data.drain(..data.len().min(usize::try_from(full_offset).unwrap_or(usize::MAX)));
+        data = file.borrow_mut().get_contents()?;
+        data.drain(..data.len().min(usize::try_from(offset).unwrap_or(usize::MAX)));
         if bytes_to_map != 0 {
             data.truncate(usize::try_from(bytes_to_map).unwrap_or(usize::MAX));
         }
-        let fname = winpath::basename(&file.borrow().path).replace('.', "_");
+        size = data.len() as u64;
+        tag_name = format!(".{}", winpath::basename(&file.borrow().path).replace('.', "_"));
+    }
+    if is_image {
+        let Ok(pe) = Pe::parse(&data) else { fail!(emu, ERROR_BAD_EXE_FORMAT, 0) };
+        (data, size) = (pe.mapped, pe.headers.image_size);
+    }
 
-        // SEC_IMAGE maps the file as an image, and not as the bytes of the file.
-        if prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0 {
-            let pe = Pe::parse(&data)?;
-            let image_size = pe.headers.image_size;
-            let (base, view_size) = get_view_range(emu, image_size, base_address)?;
-            if base == 0 {
-                fail!(emu, ERROR_INVALID_ADDRESS, 0);
-            }
-            let tag = format!("{TAG_PREFIX}.{fname}.0x{base:x}");
-            let options =
-                MapOptions { base: Some(base), perms: view_perms, tag: Some(&tag), ..Default::default() };
-            emu.mem_map(image_size, options)?;
-            mapping.borrow_mut().add_view(base, full_offset, view_size, access as u32);
-            api::mem_write(emu, base, &pe.mapped)?;
-            (buf, size) = (base, view_size);
-        } else {
-            let (base, view_size) = get_view_range(emu, data.len() as u64, base_address)?;
-            if base == 0 {
-                fail!(emu, ERROR_INVALID_ADDRESS, 0);
-            }
-            let options =
-                MapOptions { base: Some(base), perms: view_perms, shared: true, ..Default::default() };
-            buf = emu.mem_map(view_size, options)?;
-            size = view_size;
-            if let Some(map) = emu.get_address_map(buf) {
-                map.borrow_mut().tag = Some(format!("{TAG_PREFIX}.{fname}.0x{buf:x}"));
-            }
-            mapping.borrow_mut().add_view(buf, full_offset, size, access as u32);
-            api::mem_write(emu, buf, &data)?;
-            emu.set_last_error(windefs::ERROR_SUCCESS)?;
-        }
+    let (base, size) = match get_view_range(emu, size, base_address) {
+        Err(EmuError::OutOfMemory(_)) => fail!(emu, ERROR_NOT_ENOUGH_MEMORY, 0),
+        range => range?,
+    };
+    if base == 0 {
+        fail!(emu, ERROR_INVALID_ADDRESS, 0);
+    }
+    let tag = if tag_name.is_empty() {
+        TAG_PREFIX.to_owned()
     } else {
-        let bytes_to_map =
-            if bytes_to_map != 0 { bytes_to_map } else { mapping_size.saturating_sub(full_offset) };
-        let (base, view_size) = match get_view_range(emu, bytes_to_map, base_address) {
-            Err(EmuError::OutOfMemory(_)) => fail!(emu, ERROR_NOT_ENOUGH_MEMORY, 0),
-            range => range?,
-        };
-        if base == 0 {
-            fail!(emu, ERROR_INVALID_ADDRESS, 0);
-        }
-        let options = MapOptions {
-            base: Some(base),
-            perms: view_perms,
-            tag: Some(TAG_PREFIX),
-            shared: true,
-            ..Default::default()
-        };
-        buf = emu.mem_map(view_size, options)?;
-        size = view_size;
-        emu.set_last_error(windefs::ERROR_SUCCESS)?;
-        mapping.borrow_mut().add_view(buf, full_offset, size, access as u32);
+        format!("{TAG_PREFIX}{tag_name}.0x{base:x}")
+    };
+    let options = MapOptions {
+        base: Some(base),
+        perms: map_view_access_to_emu_perms(access, prot),
+        tag: Some(&tag),
+        shared: !is_image && !is_copy,
+        ..Default::default()
+    };
+    emu.mem_map(size, options)?;
+    emu.mem_write(base, &data)?;
+    if is_image {
+        mapping.borrow_mut().add_view(base, offset, size, access as u32);
+    } else {
+        FileManager::add_view(emu, &mapping, base, offset, size, access as u32)?;
     }
-
-    let views: Vec<_> = mapping.borrow().views.iter().map(|(base, view)| (*base, view.clone())).collect();
-    for (base, view) in views {
-        if base != buf && view.size == size && view.offset == full_offset {
-            let data = emu.mem_read(base, size as usize)?;
-            api::mem_write(emu, buf, &data)?;
-        }
-    }
-    Ok(buf)
+    emu.set_last_error(windefs::ERROR_SUCCESS)?;
+    Ok(base)
 }
 
 /// Read the two file names of CopyFile and MoveFile, or `None` with the last error set if a name is missing.
@@ -1150,11 +1121,7 @@ fn write_find_data(
     let mut find_data = k32defs::WIN32_FIND_DATA::new(emu.get_ptr_size(), cw);
     find_data.dwFileAttributes =
         if is_dir { windefs::FILE_ATTRIBUTE_DIRECTORY } else { windefs::FILE_ATTRIBUTE_NORMAL };
-    let name = api::encode_string(name, cw)?;
-    let Some(field) = find_data.cFileName.get_mut(..name.len()) else {
-        bail!(Value, "Can only assign sequence of same size");
-    };
-    field.copy_from_slice(&name);
+    set_text(&mut find_data.cFileName, name, cw)?;
     api::mem_write(emu, lpFindFileData, &find_data.get_bytes())
 }
 
@@ -1450,25 +1417,6 @@ fn is_large_address_aware(emu: &mut WindowsEmulator) -> Result<bool> {
 /// Get the number of the atom of a string such as `#123`, or `None` if the string is a name.
 fn get_integer_atom(s: &str) -> Option<u64> {
     s.strip_prefix('#')?.parse().ok().filter(|number| *number < ATOM_RESERVED)
-}
-
-/// Get the low 64 bits of the quotient of two integers as a double-precision division rounds it, without its fraction.
-fn divide_as_double(numerator: u128, denominator: u64) -> u64 {
-    const PRECISE_BITS: u32 = 55;
-    let denominator = u128::from(denominator);
-    let mut quotient = numerator / denominator;
-    let mut rest = numerator % denominator;
-    let mut shift = 0;
-    while rest != 0 && quotient >> PRECISE_BITS == 0 && shift < 128 {
-        rest <<= 1;
-        quotient = quotient << 1 | u128::from(rest >= denominator);
-        rest %= denominator;
-        shift += 1;
-    }
-    let quotient = quotient | u128::from(rest != 0);
-    // The rounding can give 2 to the power of 128, which has no set bit in a u128.
-    let quotient = quotient as f64 / f64::from(shift).exp2();
-    if quotient < 128f64.exp2() { quotient as u128 as u64 } else { 0 }
 }
 
 /// Call `proc` for each name, with a buffer of the name and `args`. Stop at a call that returns FALSE.
@@ -2171,10 +2119,7 @@ impl Kernel32 {
                 (region.begin, region.end.wrapping_add(1).wrapping_sub(region.begin))
             });
             mbi.AllocationBase = map.base;
-            let Some(prot) = map.prot else {
-                bail!(Value, "unsupported operand type(s) for &: 'NoneType' and 'int'")
-            };
-            mbi.AllocationProtect = api::emu_perms_to_win_perms(prot);
+            mbi.AllocationProtect = api::emu_perms_to_win_perms(map.prot.unwrap_or(PERM_MEM_NONE));
             mbi.State = windefs::MEM_COMMIT;
             mbi.Protect = api::get_page_protection(emu, lpAddress);
         } else {
@@ -2344,11 +2289,11 @@ impl Kernel32 {
     fn FileTimeToSystemTime(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[lpFileTime, lpSystemTime] = argv else { unreachable!() };
         let quad = emu.read_u64(lpFileTime)?;
-        if let Ok(st) = get_system_time_struct(emu, quad)
-            && lpSystemTime != 0
-        {
-            api::mem_write(emu, lpSystemTime, &st.get_bytes())?;
-        }
+        let Ok(time) = winemu::get_datetime_from_filetime(quad) else {
+            fail!(emu, ERROR_INVALID_PARAMETER, false);
+        };
+        let st = get_system_time_struct(emu, &time);
+        api::mem_write(emu, lpSystemTime, &st.get_bytes())?;
         Ok(true)
     }
 
@@ -2404,8 +2349,8 @@ impl Kernel32 {
     #[apihook("GetSystemTime", argc = 1)]
     fn GetSystemTime(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[lpSystemTime] = argv else { unreachable!() };
-        let time = get_system_time(emu)?;
-        let st = get_system_time_struct(emu, time)?;
+        let time = get_local_time(emu)?;
+        let st = get_system_time_struct(emu, &time);
         api::mem_write(emu, lpSystemTime, &st.get_bytes())
     }
 
@@ -2857,9 +2802,10 @@ impl Kernel32 {
         let cw = ctx.get_char_width();
         let s = emu.read_mem_string(lpString2, cw, 0)?;
         ctx.arg("lpString2").set_display(&s);
-        // A length of 0 drops the last character.
-        let length = iMaxLength.checked_sub(1).unwrap_or(count_chars(&s).saturating_sub(1));
-        emu.write_mem_string(&(take_chars(&s, length as usize) + "\0"), lpString1, cw)?;
+        let length = iMaxLength as i32;
+        if length > 0 {
+            emu.write_mem_string(&(take_chars(&s, length as usize - 1) + "\0"), lpString1, cw)?;
+        }
         Ok(lpString1)
     }
 
@@ -3584,6 +3530,7 @@ impl Kernel32 {
         if emu.get_address_map(lpBaseAddress).is_none() {
             fail!(emu, ERROR_INVALID_PARAMETER, false);
         }
+        FileManager::remove_view(emu, lpBaseAddress)?;
         emu.mem_free(lpBaseAddress)?;
         fail!(emu, ERROR_SUCCESS, true)
     }
@@ -3880,11 +3827,12 @@ impl Kernel32 {
         let Some(file) = emu.get_handle_object::<Shared<File>>(hFile) else {
             fail!(emu, ERROR_INVALID_HANDLE, false);
         };
+        let size = u64::from(nNumberOfBytesToRead as u32);
         let is_pipe = file.borrow().is_pipe();
         let data = if is_pipe || lpBuffer == 0 {
-            file.borrow_mut().get_data(nNumberOfBytesToRead)?
+            file.borrow_mut().get_data(size)?
         } else {
-            FileManager::read_file(emu, &file, nNumberOfBytesToRead, lpBuffer)?
+            FileManager::read_file(emu, &file, size, lpBuffer)?
         };
         if lpBuffer != 0 && !(is_pipe && data.is_empty()) {
             api::mem_write(emu, lpBuffer, &data)?;
@@ -4324,7 +4272,7 @@ impl Kernel32 {
     fn InterlockedCompareExchange(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[Destination, ExChange, Comperand] = argv else { unreachable!() };
         let dest = read_dword(emu, Destination)?;
-        if u64::from(dest) == Comperand {
+        if dest == Comperand as u32 {
             api::write_dword(emu, Destination, ExChange as u32)?;
         }
         Ok(dest)
@@ -4334,8 +4282,7 @@ impl Kernel32 {
     fn InterlockedExchange(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[Target, Value] = argv else { unreachable!() };
         let tgt = read_dword(emu, Target)?;
-        let Ok(val) = u32::try_from(Value) else { bail!(Value, "int too big to convert") };
-        api::write_dword(emu, Target, val)?;
+        api::write_dword(emu, Target, Value as u32)?;
         Ok(tgt)
     }
 
@@ -4709,9 +4656,7 @@ impl Kernel32 {
     #[apihook("CompareFileTime", argc = 2)]
     fn CompareFileTime(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i32> {
         let &[lpFileTime1, lpFileTime2] = argv else { unreachable!() };
-        emu.read_u64(lpFileTime1)?;
-        emu.read_u64(lpFileTime2)?;
-        Ok(0)
+        Ok(emu.read_u64(lpFileTime1)?.cmp(&emu.read_u64(lpFileTime2)?) as i32)
     }
 
     #[apihook("FindResource", argc = 3)]
@@ -5150,11 +5095,14 @@ impl Kernel32 {
         Ok(length)
     }
 
+    /// The APC runs as a new thread in the process of the target thread, and not when the target thread waits.
     #[apihook("QueueUserAPC", argc = 3)]
     fn QueueUserAPC(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        let &[pfnAPC, _hThread, dwData] = argv else { unreachable!() };
-        emu.create_thread(pfnAPC, dwData, None, Some("apc"), false)?;
-        Ok(1)
+        let &[pfnAPC, hThread, dwData] = argv else { unreachable!() };
+        let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
+        let process = thread.borrow().process.clone();
+        let apc = emu.create_thread(pfnAPC, dwData, process.as_ref(), Some("apc"), false)?;
+        Ok(apc.is_some().into())
     }
 
     #[apihook("DuplicateHandle", argc = 7)]
@@ -5387,11 +5335,9 @@ impl Kernel32 {
             ctx.arg("lpszVolumeName").set_display(&volume_guid_path);
         }
         let Some(drive) = emu.driveman.get_drive("", &volume_guid_path) else { return Ok(1) };
-        let Some(root_path) = drive.root_path.clone() else {
-            bail!(Value, "unsupported operand type(s) for +: 'NoneType' and 'str'");
-        };
+        let root_path = drive.root_path.clone();
         // An additional NUL ends the list.
-        let names = format!("{root_path}\0\0");
+        let names = root_path.as_ref().map_or_else(|| "\0".to_owned(), |path| format!("{path}\0\0"));
         let length = count_chars(&names);
         let fits = lpszVolumePathNames != 0 && cchBufferLength >= length;
         if fits {
@@ -6123,12 +6069,18 @@ impl Kernel32 {
     }
 
     #[apihook("MulDiv", argc = 3)]
-    fn MulDiv(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
+    fn MulDiv(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i32> {
         let &[nNumber, nNumerator, nDenominator] = argv else { unreachable!() };
-        if nDenominator == 0 {
-            return Ok(0);
+        let [number, numerator, denominator] =
+            [nNumber, nNumerator, nDenominator].map(|value| i64::from(value as i32));
+        if denominator == 0 {
+            return Ok(-1);
         }
-        Ok(divide_as_double(u128::from(nNumber) * u128::from(nNumerator), nDenominator))
+        let product = number * numerator;
+        // Round a half away from zero.
+        let quotient = (product.abs() + denominator.abs() / 2) / denominator.abs();
+        let quotient = quotient * product.signum() * denominator.signum();
+        Ok(i32::try_from(quotient).ok().filter(|value| *value != i32::MIN).unwrap_or(-1))
     }
 
     #[apihook("GlobalAddAtomA", argc = 1)]

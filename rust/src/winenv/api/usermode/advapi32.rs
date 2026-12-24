@@ -5,7 +5,6 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::MapOptions,
@@ -60,15 +59,89 @@ fn get_hash_algorithm(algid: u64) -> Option<(&'static str, HashAlgorithm)> {
     })
 }
 
-/// The hash states of MD5Init, by the address of the MD5_CTX.
 struct AdvApi32State {
+    /// The hash states of MD5Init, by the address of the MD5_CTX.
     md5_contexts: HashMap<u64, Hasher>,
+    /// The registry paths of the open services, by handle.
+    services: HashMap<u64, String>,
 }
 
 impl ModuleState for AdvApi32State {
     fn new(_emu: &WindowsEmulator) -> Self {
-        Self { md5_contexts: HashMap::new() }
+        Self { md5_contexts: HashMap::new(), services: HashMap::new() }
     }
+}
+
+const SID_TYPE_USER: u32 = 1;
+const SID_TYPE_ALIAS: u32 = 4;
+const SID_TYPE_WELL_KNOWN_GROUP: u32 = 5;
+const SID_TYPE_LABEL: u32 = 10;
+
+/// The SID, name, domain and SID_NAME_USE of accounts that each Windows computer has.
+const WELL_KNOWN_ACCOUNTS: &[(&str, &str, &str, u32)] = &[
+    ("S-1-1-0", "Everyone", "", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-3-0", "CREATOR OWNER", "", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-2", "NETWORK", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-4", "INTERACTIVE", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-6", "SERVICE", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-7", "ANONYMOUS LOGON", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-11", "Authenticated Users", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-18", "SYSTEM", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-19", "LOCAL SERVICE", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-20", "NETWORK SERVICE", "NT AUTHORITY", SID_TYPE_WELL_KNOWN_GROUP),
+    ("S-1-5-32-544", "Administrators", "BUILTIN", SID_TYPE_ALIAS),
+    ("S-1-5-32-545", "Users", "BUILTIN", SID_TYPE_ALIAS),
+    ("S-1-5-32-546", "Guests", "BUILTIN", SID_TYPE_ALIAS),
+    ("S-1-5-32-555", "Remote Desktop Users", "BUILTIN", SID_TYPE_ALIAS),
+    ("S-1-16-4096", "Low Mandatory Level", "Mandatory Label", SID_TYPE_LABEL),
+    ("S-1-16-8192", "Medium Mandatory Level", "Mandatory Label", SID_TYPE_LABEL),
+    ("S-1-16-12288", "High Mandatory Level", "Mandatory Label", SID_TYPE_LABEL),
+    ("S-1-16-16384", "System Mandatory Level", "Mandatory Label", SID_TYPE_LABEL),
+];
+
+const FIRST_PRIVILEGE_LUID: u64 = 2;
+
+/// The privileges in the order of their LUID.
+const PRIVILEGE_NAMES: &[&str] = &[
+    "SeCreateTokenPrivilege",
+    "SeAssignPrimaryTokenPrivilege",
+    "SeLockMemoryPrivilege",
+    "SeIncreaseQuotaPrivilege",
+    "SeMachineAccountPrivilege",
+    "SeTcbPrivilege",
+    "SeSecurityPrivilege",
+    "SeTakeOwnershipPrivilege",
+    "SeLoadDriverPrivilege",
+    "SeSystemProfilePrivilege",
+    "SeSystemtimePrivilege",
+    "SeProfileSingleProcessPrivilege",
+    "SeIncreaseBasePriorityPrivilege",
+    "SeCreatePagefilePrivilege",
+    "SeCreatePermanentPrivilege",
+    "SeBackupPrivilege",
+    "SeRestorePrivilege",
+    "SeShutdownPrivilege",
+    "SeDebugPrivilege",
+    "SeAuditPrivilege",
+    "SeSystemEnvironmentPrivilege",
+    "SeChangeNotifyPrivilege",
+    "SeRemoteShutdownPrivilege",
+    "SeUndockPrivilege",
+    "SeSyncAgentPrivilege",
+    "SeEnableDelegationPrivilege",
+    "SeManageVolumePrivilege",
+    "SeImpersonatePrivilege",
+    "SeCreateGlobalPrivilege",
+    "SeTrustedCredManAccessPrivilege",
+    "SeRelabelPrivilege",
+    "SeIncreaseWorkingSetPrivilege",
+    "SeTimeZonePrivilege",
+    "SeCreateSymbolicLinkPrivilege",
+    "SeDelegateSessionUserImpersonatePrivilege",
+];
+
+fn get_service_path(name: &str) -> String {
+    format!("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{name}")
 }
 
 /// Set the last error and return 0.
@@ -237,6 +310,21 @@ fn write_token_handle(emu: &mut WindowsEmulator, token: Shared<Token>, address: 
     succeed(emu)
 }
 
+/// Read a SID as a string such as `S-1-5-18`. Returns `None` if the address is not valid.
+fn read_sid_text(emu: &mut WindowsEmulator, sid: u64) -> Result<Option<String>> {
+    let length = get_sid_length(emu, sid)?;
+    if length == 0 {
+        return Ok(None);
+    }
+    let data = emu.mem_read(sid, length as usize)?;
+    let authority = data[2..8].iter().fold(0_u64, |value, byte| value << 8 | u64::from(*byte));
+    let mut text = format!("S-{}-{authority}", data[0]);
+    for subauthority in data[8..].as_chunks::<4>().0 {
+        text += &format!("-{}", u32::from_le_bytes(*subauthority));
+    }
+    Ok(Some(text))
+}
+
 /// Get the length of a SID, or 0 if the address is not valid.
 fn get_sid_length(emu: &mut WindowsEmulator, sid: u64) -> Result<u32> {
     let count_address = sid.wrapping_add(1);
@@ -301,7 +389,6 @@ impl AdvApi32 {
 
     // LSTATUS RegQueryValueEx(HKEY hKey, LPCTSTR lpValueName, LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData,
     //     LPDWORD lpcbData);
-    /// A value that does not exist gives a buffer of zeros.
     #[apihook("RegQueryValueEx", argc = 6)]
     fn RegQueryValueEx(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[hKey, lpValueName, _lpReserved, lpType, lpData, lpcbData] = argv else { unreachable!() };
@@ -320,17 +407,8 @@ impl AdvApi32 {
         };
         let size = u64::from(length);
         let val = RegistryManager::read_value(emu, &key, &value_name, cw as u64, hKey, lpData, Some(size))?;
-        if let Some(val) = val {
-            let type_arg = ctx.arg("lpType");
-            return write_value_data(emu, &val, cw, lpType, &type_arg, lpData, lpcbData, size);
-        }
-        if lpData != 0 && api::mem_write(emu, lpData, &vec![0; length as usize]).is_err() {
-            return Ok(windefs::ERROR_INVALID_PARAMETER);
-        }
-        if lpcbData != 0 {
-            api::write_dword(emu, lpcbData, length)?;
-        }
-        Ok(windefs::ERROR_SUCCESS)
+        let Some(val) = val else { return Ok(windefs::ERROR_FILE_NOT_FOUND) };
+        write_value_data(emu, &val, cw, lpType, &ctx.arg("lpType"), lpData, lpcbData, size)
     }
 
     // LSTATUS RegSetValueEx(HKEY hKey, LPCTSTR lpValueName, DWORD Reserved, DWORD dwType, const BYTE *lpData,
@@ -347,7 +425,11 @@ impl AdvApi32 {
         let cw = ctx.get_char_width();
         let value_name = read_arg_string(emu, ctx, "lpValueName", lpValueName, cw)?;
 
-        let mut value_data = RegData::Str(String::new());
+        let is_text = matches!(
+            dwType,
+            REG_VALUE_TYPE::REG_SZ | REG_VALUE_TYPE::REG_EXPAND_SZ | REG_VALUE_TYPE::REG_MULTI_SZ
+        );
+        let mut value_data = if is_text { RegData::Str(String::new()) } else { RegData::Bytes(Vec::new()) };
         let mut raw = Vec::new();
         if lpData != 0 && cbData != 0 {
             raw = emu.mem_read(lpData, cbData as usize)?;
@@ -356,7 +438,7 @@ impl AdvApi32 {
                 RegData::Int(bytes.fold(0, |value, byte| value << 8 | i128::from(*byte)))
             };
             value_data = match dwType {
-                REG_VALUE_TYPE::REG_SZ | REG_VALUE_TYPE::REG_EXPAND_SZ | REG_VALUE_TYPE::REG_MULTI_SZ => {
+                _ if is_text => {
                     let text = api::decode_string(&raw, cw)?.trim_end_matches('\0').to_owned();
                     ctx.arg("lpData").set_display(&text);
                     RegData::Str(text)
@@ -432,7 +514,7 @@ impl AdvApi32 {
 
         let size = if lpcbData != 0 { emu.read_u32(lpcbData)?.into() } else { 0 };
         let val = RegistryManager::read_value(emu, &key, &name, cw as u64, hKey, lpData, Some(size))?;
-        let Some(val) = val else { bail!(Value, "the key has no value {name}") };
+        let val = val.unwrap_or(value);
         write_value_data(emu, &val, cw, lpType, &ctx.arg("lpType"), lpData, lpcbData, size)
     }
 
@@ -757,10 +839,14 @@ impl AdvApi32 {
         let dname = read_arg_string(emu, ctx, "lpDisplayName", lpDisplayName, cw)?;
         let bpname = read_arg_string(emu, ctx, "lpBinaryPathName", lpBinaryPathName, cw)?;
 
+        let path = get_service_path(&sname);
         if lpServiceName != 0 {
-            let path = format!("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{sname}");
             let key = emu.regman.create_key(&path)?;
             let mut key = key.borrow_mut();
+            if key.get_value("ImagePath").is_some() {
+                emu.set_last_error(windefs::ERROR_SERVICE_EXISTS)?;
+                return Ok(0);
+            }
             for (name, value) in
                 [("Type", dwServiceType), ("Start", dwStartType), ("ErrorControl", dwErrorControl)]
             {
@@ -773,6 +859,7 @@ impl AdvApi32 {
         }
 
         let hSvc = emu.mem_map(8, MapOptions::default())?;
+        state::get_state::<AdvApi32State>(emu).services.insert(hSvc, path);
         emu.set_last_error(windefs::ERROR_SUCCESS)?;
         Ok(hSvc)
     }
@@ -1127,11 +1214,16 @@ impl AdvApi32 {
     // BOOL LookupPrivilegeValue(LPCTSTR lpSystemName, LPCTSTR lpName, PLUID lpLuid);
     #[apihook("LookupPrivilegeValue", argc = 3)]
     fn LookupPrivilegeValue(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<bool> {
-        let &[lpSystemName, lpName, _lpLuid] = argv else { unreachable!() };
+        let &[lpSystemName, lpName, lpLuid] = argv else { unreachable!() };
         let cw = ctx.get_char_width();
         read_arg_string(emu, ctx, "lpSystemName", lpSystemName, cw)?;
-        read_arg_string(emu, ctx, "lpName", lpName, cw)?;
-        Ok(lpName != 0)
+        let name = read_arg_string(emu, ctx, "lpName", lpName, cw)?;
+        let Some(index) = PRIVILEGE_NAMES.iter().position(|known| known.eq_ignore_ascii_case(&name)) else {
+            emu.set_last_error(windefs::ERROR_NO_SUCH_PRIVILEGE)?;
+            return Ok(false);
+        };
+        api::write_qword(emu, lpLuid, index as u64 + FIRST_PRIVILEGE_LUID)?;
+        Ok(true)
     }
 
     // BOOL AdjustTokenPrivileges(HANDLE TokenHandle, BOOL DisableAllPrivileges, PTOKEN_PRIVILEGES NewState,
@@ -1166,20 +1258,11 @@ impl AdvApi32 {
     #[apihook("ConvertSidToStringSid", argc = 2)]
     fn ConvertSidToStringSid(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[Sid, StringSid] = argv else { unreachable!() };
-        let length = get_sid_length(emu, Sid)?;
-        if length == 0 {
-            return fail(emu, windefs::ERROR_INVALID_SID);
-        }
+        let Some(text) = read_sid_text(emu, Sid)? else { return fail(emu, windefs::ERROR_INVALID_SID) };
         if StringSid == 0 {
             return fail(emu, windefs::ERROR_INVALID_PARAMETER);
         }
 
-        let data = emu.mem_read(Sid, length as usize)?;
-        let authority = data[2..8].iter().fold(0_u64, |value, byte| value << 8 | u64::from(*byte));
-        let mut text = format!("S-{}-{authority}", data[0]);
-        for subauthority in data[8..].as_chunks::<4>().0 {
-            text += &format!("-{}", u32::from_le_bytes(*subauthority));
-        }
         let cw = ctx.get_char_width();
         let buf = emu.heap_alloc((text.len() as u64 + 1) * cw as u64, "LocalAlloc")?;
         emu.write_mem_string(&text, buf, cw)?;
@@ -1272,8 +1355,7 @@ impl AdvApi32 {
         api::write_dword(emu, cchReferencedDomainName, domain_length)?;
         ctx.arg("ReferencedDomainName").set_display(domain);
 
-        // SidTypeUser
-        api::write_dword(emu, peUse, 1)?;
+        api::write_dword(emu, peUse, SID_TYPE_USER)?;
         ctx.arg("peUse").set_display("0x1");
 
         Ok(1)
@@ -1281,10 +1363,10 @@ impl AdvApi32 {
 
     // BOOL LookupAccountSid(LPCTSTR lpSystemName, PSID Sid, LPTSTR Name, LPDWORD cchName, LPTSTR ReferencedDomainName,
     //     LPDWORD cchReferencedDomainName, PSID_NAME_USE peUse);
-    /// Each SID has the same user and domain.
+    /// Only the user of the config and the well-known SIDs of `WELL_KNOWN_ACCOUNTS` have a name.
     #[apihook("LookupAccountSid", argc = 7)]
     fn LookupAccountSid(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
-        let &[lpSystemName, _Sid, Name, cchName, ReferencedDomainName, cchReferencedDomainName, peUse] = argv
+        let &[lpSystemName, Sid, Name, cchName, ReferencedDomainName, cchReferencedDomainName, peUse] = argv
         else {
             unreachable!()
         };
@@ -1296,11 +1378,21 @@ impl AdvApi32 {
             return Ok(0);
         }
 
+        let Some(sid) = read_sid_text(emu, Sid)? else { return fail(emu, windefs::ERROR_INVALID_SID) };
+        ctx.arg("Sid").set_display(&sid);
+        let (user, domain, sid_type) = if sid == emu.config.user.sid {
+            let domain = emu.config.system.domain.clone().unwrap_or_default();
+            (emu.config.user.name.clone(), domain, SID_TYPE_USER)
+        } else if let Some(account) = WELL_KNOWN_ACCOUNTS.iter().find(|account| account.0 == sid) {
+            (account.1.to_owned(), account.2.to_owned(), account.3)
+        } else {
+            return fail(emu, windefs::ERROR_NONE_MAPPED);
+        };
+
         let name_size = emu.read_u32(cchName)?;
         let dom_size = emu.read_u32(cchReferencedDomainName)?;
 
-        let (user, domain) = ("myuser", "mydomain");
-        let (user_length, domain_length) = (count_chars(user), count_chars(domain));
+        let (user_length, domain_length) = (count_chars(&user), count_chars(&domain));
         if Name == 0
             || ReferencedDomainName == 0
             || name_size < user_length + 1
@@ -1311,12 +1403,12 @@ impl AdvApi32 {
             return fail(emu, windefs::ERROR_INSUFFICIENT_BUFFER);
         }
 
-        emu.write_mem_string(user, Name, cw)?;
-        emu.write_mem_string(domain, ReferencedDomainName, cw)?;
+        emu.write_mem_string(&user, Name, cw)?;
+        emu.write_mem_string(&domain, ReferencedDomainName, cw)?;
         api::write_dword(emu, cchName, user_length)?;
         api::write_dword(emu, cchReferencedDomainName, domain_length)?;
         if peUse != 0 {
-            api::write_dword(emu, peUse, 1)?;
+            api::write_dword(emu, peUse, sid_type)?;
         }
         Ok(1)
     }
@@ -1487,9 +1579,11 @@ impl AdvApi32 {
     }
 
     // BOOL CryptDestroyHash(HCRYPTHASH hHash);
-    /// Speakeasy does not model the lifetime of hash objects, so the handle stays valid.
     #[apihook("CryptDestroyHash", argc = 1)]
-    fn CryptDestroyHash(_emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+    fn CryptDestroyHash(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+        if !emu.cryptman.destroy_hash(argv[0]) {
+            return fail(emu, windefs::ERROR_INVALID_HANDLE);
+        }
         Ok(1)
     }
 
@@ -1698,7 +1792,6 @@ impl AdvApi32 {
 
     // LSTATUS RegGetValue(HKEY hkey, LPCTSTR lpSubKey, LPCTSTR lpValue, DWORD dwFlags, LPDWORD pdwType, PVOID pvData,
     //     LPDWORD pcbData);
-    /// A value that does not exist gives a buffer of zeros.
     #[apihook("RegGetValue", argc = 7)]
     fn RegGetValue(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[hkey, lpSubKey, lpValue, _dwFlags, pdwType, pvData, pcbData] = argv else { unreachable!() };
@@ -1719,19 +1812,14 @@ impl AdvApi32 {
                 return Ok(windefs::ERROR_FILE_NOT_FOUND);
             };
             let Some(sub_key) = RegistryManager::get_key(emu, handle) else {
-                return Ok(windefs::ERROR_SUCCESS);
+                return Ok(windefs::ERROR_INVALID_HANDLE);
             };
             (hnd, key) = (handle, sub_key);
         }
         let size = u64::from(length);
         let val = RegistryManager::read_value(emu, &key, &value_name, cw as u64, hnd, pvData, Some(size))?;
-        if let Some(val) = val {
-            return write_value_data(emu, &val, cw, pdwType, &ctx.arg("pdwType"), pvData, pcbData, size);
-        }
-        if pvData != 0 {
-            api::mem_write(emu, pvData, &vec![0; length as usize])?;
-        }
-        Ok(windefs::ERROR_SUCCESS)
+        let Some(val) = val else { return Ok(windefs::ERROR_FILE_NOT_FOUND) };
+        write_value_data(emu, &val, cw, pdwType, &ctx.arg("pdwType"), pvData, pcbData, size)
     }
 
     // BOOL EnumServicesStatus(SC_HANDLE hSCManager, DWORD dwServiceType, DWORD dwServiceState,
@@ -1818,14 +1906,20 @@ impl AdvApi32 {
     #[apihook("OpenService", argc = 3)]
     fn OpenService(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let svcname = emu.read_mem_string(argv[1], ctx.get_char_width(), 0)?;
-        ctx.arg("lpServiceName").set_display(svcname);
-        Ok(emu.handle_allocator.allocate_handle())
+        ctx.arg("lpServiceName").set_display(&svcname);
+        let hSvc = emu.handle_allocator.allocate_handle();
+        state::get_state::<AdvApi32State>(emu).services.insert(hSvc, get_service_path(&svcname));
+        Ok(hSvc)
     }
 
     // BOOL DeleteService(SC_HANDLE hService);
-    /// Speakeasy does not model the state of services. DeleteService only returns success.
+    /// The registry key of the service goes at once, also when the service runs or has other open handles.
     #[apihook("DeleteService", argc = 1)]
-    fn DeleteService(_emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+    fn DeleteService(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+        let Some(path) = state::get_state::<AdvApi32State>(emu).services.get(&argv[0]).cloned() else {
+            return fail(emu, windefs::ERROR_INVALID_HANDLE);
+        };
+        emu.regman.remove_key(&path);
         Ok(1)
     }
 }

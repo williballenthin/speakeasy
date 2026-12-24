@@ -10,7 +10,7 @@ use crate::{
         defs::{
             enums::{NET_RESOURCE_SCOPE, NET_RESOURCE_TYPE, WNET_OPEN_ENUM_USAGE},
             lookup::decode,
-            windows::mpr,
+            windows::{mpr, windows as windefs},
         },
     },
 };
@@ -44,6 +44,9 @@ impl Mpr {
     fn WNetGetConnection(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[lpLocalName, _lpRemoteName, _lpnLength] = argv else { unreachable!() };
 
+        if lpLocalName == 0 {
+            return Ok(windefs::ERROR_BAD_DEVICE);
+        }
         let local_name = emu.read_mem_string(lpLocalName, ctx.get_char_width(), 0)?;
         if !local_name.is_empty() {
             ctx.arg("lpLocalName").set_display(local_name);

@@ -46,6 +46,7 @@ const EEXIST: u32 = 17;
 const EINVAL: u32 = 22;
 const EDOM: u32 = 33;
 const ERANGE: u32 = 34;
+const EOVERFLOW: u32 = 132;
 const EILSEQ: u32 = 42;
 const THRD_SUCCESS: u32 = 0;
 const THRD_TIMEDOUT: u32 = 2;
@@ -376,11 +377,6 @@ fn is_in_class(class: &TextRegex, c: u64) -> bool {
     char::from_u32((c & 0xFFFF) as u32).is_some_and(|c| class.is_match(c.encode_utf8(&mut [0; 4])))
 }
 
-/// Remove the sign of a zero, because the result of a rounding is an integer first.
-fn drop_zero_sign(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
-}
-
 fn is_integer(x: f64) -> bool {
     x.is_finite() && x.fract() == 0.0
 }
@@ -404,23 +400,11 @@ fn get_scanf_set(spec: &[u8]) -> ([bool; 256], bool) {
     (chars, is_negated)
 }
 
-/// Convert a double to the bytes of a float.
-///
-/// # Errors
-/// `Value`: if a finite value is too large.
-fn pack_float(value: f64) -> Result<[u8; 4]> {
-    let single = value as f32;
-    if single.is_infinite() && value.is_finite() {
-        bail!(Value, "float too large to pack with f format");
-    }
-    Ok(single.to_le_bytes())
-}
-
 /// Match `text` against a narrow scanf format. Return the bytes to store for each conversion that takes a pointer, in
 /// argument order, and the scanf return value.
 ///
 /// The integer, float, %s, %c, %[...] and %n conversions are supported, with widths, %* and length modifiers.
-fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> Result<(Vec<Vec<u8>>, i32)> {
+fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> (Vec<Vec<u8>>, i32) {
     let mut out = Vec::new();
     let (mut pos, mut i, mut assigned) = (0, 0, 0);
     let skip_space = |pos: usize| text.len() - trim_scanf_space(&text[pos..]).len();
@@ -440,9 +424,9 @@ fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> Result<(Vec<Vec
                 pos = skip_space(pos);
             }
             if pos >= text.len() {
-                return Ok((out, at_end(assigned)));
+                return (out, at_end(assigned));
             }
-            let literal = if percent.is_some() { format[i + 1] } else { format[i] };
+            let literal = if percent.is_some() { b'%' } else { format[i] };
             if text[pos] != literal {
                 break;
             }
@@ -471,7 +455,7 @@ fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> Result<(Vec<Vec
             pos = skip_space(pos);
         }
         if pos >= text.len() {
-            return Ok((out, at_end(assigned)));
+            return (out, at_end(assigned));
         }
         let mut rest = &text[pos..];
         if width != 0 {
@@ -494,8 +478,11 @@ fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> Result<(Vec<Vec
                     let number = String::from_utf8_lossy(number.as_bytes()).into_owned();
                     let value: f64 = number.parse().expect("the pattern matches only a number");
                     let is_double = matches!(modifier, b"l" | b"L");
-                    let data =
-                        if is_double { value.to_le_bytes().to_vec() } else { pack_float(value)?.to_vec() };
+                    let data = if is_double {
+                        value.to_le_bytes().to_vec()
+                    } else {
+                        (value as f32).to_le_bytes().to_vec()
+                    };
                     (number.len(), data)
                 }
                 None => (0, Vec::new()),
@@ -527,7 +514,7 @@ fn scan_c_format(text: &[u8], format: &[u8], ptr_size: usize) -> Result<(Vec<Vec
             assigned += 1;
         }
     }
-    Ok((out, assigned))
+    (out, assigned)
 }
 
 /// Get the part of a command line that the CRT passes to WinMain, after the program name.
@@ -601,8 +588,8 @@ fn get_struct_tm(t: &DateTime<Utc>) -> Vec<u8> {
 /// Encode a struct _stat* for a regular file of `size` bytes.
 ///
 /// The variants differ in the width of st_size and of the three time fields. st_size and the times follow 4 bytes of
-/// padding when they are 64-bit.
-fn render_stat(size: u64, is_size64: bool, is_time64: bool) -> Result<Vec<u8>> {
+/// padding when they are 64-bit. Returns `None` if the size does not fit in st_size.
+fn render_stat(size: u64, is_size64: bool, is_time64: bool) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     data.extend(DRIVE_C.to_le_bytes()); // st_dev
     data.extend(0u16.to_le_bytes()); // st_ino
@@ -614,16 +601,13 @@ fn render_stat(size: u64, is_size64: bool, is_time64: bool) -> Result<Vec<u8>> {
         data.extend([0; 4]);
         data.extend(size.to_le_bytes());
     } else {
-        let Ok(size) = i32::try_from(size) else {
-            bail!(Value, "'i' format requires -2147483648 <= number <= 2147483647");
-        };
-        data.extend(size.to_le_bytes());
+        data.extend(i32::try_from(size).ok()?.to_le_bytes());
     }
     data.extend(render_file_times(is_time64));
     if is_size64 || is_time64 {
         data.resize(data.len().next_multiple_of(8), 0);
     }
-    Ok(data)
+    Some(data)
 }
 
 fn render_file_times(is_time64: bool) -> Vec<u8> {
@@ -714,7 +698,7 @@ fn get_prefix(text: &str, count: u64) -> &str {
 /// `Memory`: if the range is not mapped. The function checks a large range before it allocates the data.
 fn write_filled(emu: &mut WindowsEmulator, address: u64, data: &[u8], byte: u8, size: u64) -> Result<()> {
     if size > isize::MAX as u64 {
-        bail!(Value, "cannot fit 'int' into an index-sized integer");
+        return Err(EmuError::Memory { access: InvalidAccess::Write, address, size });
     }
     let end = address.saturating_add(size);
     let mut next = address;
@@ -884,7 +868,7 @@ impl Msvcrt {
 
     /// Get the command line of the current process without the program name, as WinMain gets it.
     fn get_winmain_command_line_ptr(emu: &mut WindowsEmulator, width: usize) -> Result<u64> {
-        let Some(process) = emu.get_current_process() else { bail!(Value, "no process is active") };
+        let process = kernel32::current_process(emu)?;
         let buffer = process.borrow().winmain_command_line_buffers.get(&width).copied();
         if let Some(address) = buffer {
             return Ok(address);
@@ -1327,17 +1311,17 @@ impl Msvcrt {
 
     #[apihook("floor", argc = 1, conv = arch::CALL_CONV_FLOAT)]
     fn floor(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
-        Ok(drop_zero_sign(f64::from_bits(argv[0]).floor()).to_bits())
+        Ok(f64::from_bits(argv[0]).floor().to_bits())
     }
 
     #[apihook("ceil", argc = 1, conv = arch::CALL_CONV_FLOAT)]
     fn ceil(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
-        Ok(drop_zero_sign(f64::from_bits(argv[0]).ceil()).to_bits())
+        Ok(f64::from_bits(argv[0]).ceil().to_bits())
     }
 
     /// Round a float argument. x64 returns a float in xmm0. x86 returns it in ST(0), which holds it as a double.
     fn round_single(emu: &WindowsEmulator, bits: u64, round: fn(f64) -> f64) -> u64 {
-        let rounded = drop_zero_sign(round(f32::from_bits(bits as u32).into()));
+        let rounded = round(f32::from_bits(bits as u32).into());
         if emu.is_x64() { (rounded as f32).to_bits().into() } else { rounded.to_bits() }
     }
 
@@ -1375,15 +1359,12 @@ impl Msvcrt {
     fn sin(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[x] = argv else { unreachable!() };
         let x = f64::from_bits(x);
-        if x.is_infinite() {
-            bail!(Value, "math domain error");
-        }
-        Ok(x.sin().to_bits())
+        Ok(if x.is_infinite() { f64::NAN } else { x.sin() }.to_bits())
     }
 
     #[apihook("abs", argc = 1, conv = arch::CALL_CONV_CDECL)]
-    fn abs(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
-        Ok(argv[0])
+    fn abs(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i32> {
+        Ok((argv[0] as i32).wrapping_abs())
     }
 
     #[apihook("strstr", argc = 2, conv = arch::CALL_CONV_CDECL)]
@@ -1441,24 +1422,10 @@ impl Msvcrt {
     #[apihook("wcsstr", argc = 2, conv = arch::CALL_CONV_CDECL)]
     fn wcsstr(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[str, strSearch] = argv else { unreachable!() };
-        let mut text = None;
-        if str != 0 {
-            let string = api::read_wide_string(emu, str)?;
-            ctx.args.at(0).set_display(&string);
-            text = Some(string);
-        }
-        let mut needle = None;
-        if strSearch != 0 {
-            let string = api::read_wide_string(emu, strSearch)?;
-            ctx.args.at(1).set_display(&string);
-            needle = Some(string);
-        }
-        let Some(text) = text else {
-            bail!(Value, "cannot access local variable '_hay' where it is not associated with a value");
-        };
-        let Some(needle) = needle else {
-            bail!(Value, "cannot access local variable '_needle' where it is not associated with a value");
-        };
+        let text = api::read_wide_string(emu, str)?;
+        ctx.args.at(0).set_display(&text);
+        let needle = api::read_wide_string(emu, strSearch)?;
+        ctx.args.at(1).set_display(&needle);
         Ok(text.find(&needle).map_or(0, |at| str.wrapping_add(2 * count_chars(&text[..at]) as u64)))
     }
 
@@ -1626,14 +1593,11 @@ impl Msvcrt {
     }
 
     fn write_time(emu: &mut WindowsEmulator, dest: u64, size: usize) -> Result<u64> {
-        let now = Self::get_clock_ticks(emu)?.div_euclid(10_000_000);
+        let mut now = Self::get_clock_ticks(emu)?.div_euclid(10_000_000);
+        if size == 4 && now > i32::MAX.into() {
+            now = -1;
+        }
         if dest != 0 {
-            if now < 0 {
-                bail!(Value, "can't convert negative int to unsigned");
-            }
-            if size == 4 && now > u32::MAX.into() {
-                bail!(Value, "int too big to convert");
-            }
             api::mem_write(emu, dest, &now.to_le_bytes()[..size])?;
         }
         Ok(now as u64)
@@ -2210,7 +2174,8 @@ impl Msvcrt {
     ) -> Result<()> {
         const MAX_ELEMENTS: u64 = 1 << 28;
         if number > MAX_ELEMENTS {
-            bail!(Value, "MemoryError");
+            let size = number.saturating_mul(width);
+            return Err(EmuError::Memory { access: InvalidAccess::Read, address: base, size });
         }
         let mut order: Vec<u64> =
             (0..number).map(|index| base.wrapping_add(index.wrapping_mul(width))).collect();
@@ -2363,14 +2328,14 @@ impl Msvcrt {
             (first, last, end) = (0, 0, 0);
         }
         if last == end {
-            let count = (i128::from(last) - i128::from(first)).div_euclid(ptr_size.into());
-            let capacity = u64::try_from(count.saturating_mul(2).max(32)).unwrap_or(u64::MAX);
-            let array_size = capacity.saturating_mul(ptr_size);
+            let Some(size) = last.checked_sub(first) else { return Ok(-1) };
+            let count = size / ptr_size;
+            let size = count * ptr_size;
+            let array_size = count.saturating_mul(2).max(32).saturating_mul(ptr_size);
             let array = emu.heap_alloc(array_size, "HeapAlloc")?;
-            if count < 0 {
-                bail!(Value, "Array length must be >= 0, not {}", count * i128::from(ptr_size));
+            if array == 0 {
+                return Ok(-1);
             }
-            let size = count as u64 * ptr_size;
             if count != 0 {
                 let data = emu.mem_read(first, size as usize)?;
                 api::mem_write(emu, array, &data)?;
@@ -2859,9 +2824,7 @@ impl Msvcrt {
     }
 
     fn end_thread(emu: &mut WindowsEmulator, exit_code: u64) -> Result<()> {
-        let Some(thread) = emu.get_current_thread() else {
-            bail!(Value, "'NoneType' object has no attribute 'id'")
-        };
+        let thread = kernel32::current_thread(emu)?;
         thread.borrow_mut().exit_code = Some(exit_code);
         emu.exit_process()
     }
@@ -2940,10 +2903,10 @@ impl Msvcrt {
         width: usize,
     ) -> Result<usize> {
         let &[str, numberOfElements] = argv else { unreachable!() };
-        ctx.args.at(0).set_display(emu.read_mem_string(str, width, numberOfElements as usize)?);
         if numberOfElements == 0 {
             return Ok(0);
         }
+        ctx.args.at(0).set_display(emu.read_mem_string(str, width, numberOfElements as usize)?);
         Ok(Self::read_cstr(emu, str, numberOfElements, width)?.len() / width)
     }
 
@@ -3278,10 +3241,7 @@ impl Msvcrt {
 
     #[apihook("iswspace", argc = 1, conv = arch::CALL_CONV_CDECL)]
     fn iswspace(_emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
-        let Ok(c) = u8::try_from(argv[0] as u16) else {
-            bail!(Value, "byte must be in range(0, 256)");
-        };
-        Ok(if c.is_ascii() { SCANF_SPACE.contains(&c) } else { char::from(c).is_whitespace() })
+        Ok(char::from_u32((argv[0] as u16).into()).is_some_and(char::is_whitespace))
     }
 
     #[apihook("iswalpha", argc = 1, conv = arch::CALL_CONV_CDECL)]
@@ -3502,13 +3462,11 @@ impl Msvcrt {
         }
         let is_new = has(O_CREAT) && (!exists || has(O_TRUNC));
         let options = OpenOptions { create: is_new, truncate: is_new, ..Default::default() };
-        let Some(handle) = emu.file_open(&path, options)? else {
+        let handle = emu.file_open(&path, options)?;
+        let file = handle.and_then(|handle| FileManager::get_file_from_handle(emu, handle));
+        let (Some(handle), Some(file)) = (handle, file) else {
             Self::set_errno(emu, ENOENT)?;
             return Ok(-1);
-        };
-
-        let Some(file) = FileManager::get_file_from_handle(emu, handle) else {
-            bail!(Value, "'NoneType' object has no attribute 'append'");
         };
         if has(O_TRUNC) && file.borrow_mut().get_size()? != 0 {
             file.borrow_mut().remove_data()?;
@@ -3729,9 +3687,7 @@ impl Msvcrt {
         let remaining =
             i128::from(seconds) * 10_000_000 + i128::from(nanoseconds.div_euclid(100)) - i128::from(now);
         if remaining > 0 {
-            let Ok(milliseconds) = u64::try_from((remaining + 9999) / 10_000) else {
-                bail!(Value, "int too big to convert");
-            };
+            let milliseconds = u64::try_from((remaining + 9999) / 10_000).unwrap_or(u64::MAX);
             kernel32::advance_clock(emu, milliseconds)?;
         }
         Ok(THRD_TIMEDOUT)
@@ -3739,11 +3695,7 @@ impl Msvcrt {
 
     #[apihook("_Thrd_id", argc = 0, conv = arch::CALL_CONV_CDECL)]
     fn _Thrd_id(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        let Some(thread) = emu.get_current_thread() else {
-            bail!(Value, "'NoneType' object has no attribute 'id'")
-        };
-        let id = thread.borrow().id;
-        Ok(id)
+        Ok(kernel32::current_thread(emu)?.borrow().id)
     }
 
     /// The emulator does not close the thread handle. On x86, the _Thrd_t struct uses two stack slots, and the call shows
@@ -3782,11 +3734,7 @@ impl Msvcrt {
 
     #[apihook("_getpid", argc = 0, conv = arch::CALL_CONV_CDECL)]
     fn _getpid(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        let Some(process) = emu.get_current_process() else {
-            bail!(Value, "'NoneType' object has no attribute 'id'");
-        };
-        let id = process.borrow().id;
-        Ok(id)
+        Ok(kernel32::current_process(emu)?.borrow().id)
     }
 
     #[apihook("setbuf", argc = 2, conv = arch::CALL_CONV_CDECL)]
@@ -3799,7 +3747,7 @@ impl Msvcrt {
         let args = emu.get_func_argv(arch::CALL_CONV_CDECL, 2)?;
         let text = Self::read_cstr(emu, args[0], 0, 1)?;
         let format = Self::read_cstr(emu, args[1], 0, 1)?;
-        let (values, rv) = scan_c_format(&text, &format, emu.ptr_size)?;
+        let (values, rv) = scan_c_format(&text, &format, emu.ptr_size);
         let args = emu.get_func_argv(arch::CALL_CONV_CDECL, 2 + values.len())?;
         for (dest, data) in args[2..].iter().zip(&values) {
             api::mem_write(emu, *dest, data)?;
@@ -3823,7 +3771,7 @@ impl Msvcrt {
         ctx.args.at(first).set_display(decode_ansi(&text));
         ctx.args.at(first + 2).set_display(decode_ansi(&format));
 
-        let (values, rv) = scan_c_format(&text, &format, emu.ptr_size)?;
+        let (values, rv) = scan_c_format(&text, &format, emu.ptr_size);
         let conversions = SCANF_SPEC
             .captures_iter(&format)
             .filter(|spec| spec[1].is_empty() && &spec[4] != b"%")
@@ -4371,10 +4319,9 @@ impl Msvcrt {
         }
         let fopen_mode = format!("{fopen_mode}{}", if has(IOS_BINARY) { "b" } else { "" });
         let stream = Self::open_stream(emu, &path, &fopen_mode, "api.msvcrt._Fiopen")?;
-        if stream != 0 && has(IOS_ATE) {
-            let Some(file) = Self::get_stream_file(emu, stream) else {
-                bail!(Value, "'NoneType' object has no attribute 'seek'");
-            };
+        if has(IOS_ATE)
+            && let Some(file) = Self::get_stream_file(emu, stream)
+        {
             let mut file = file.borrow_mut();
             let size = file.get_size()?;
             file.seek(size);
@@ -4602,7 +4549,7 @@ impl Msvcrt {
         };
         let prefix = if flags & IOS_SHOWBASE != 0 && value != 0 { prefix } else { "" };
         if width > MAX_WIDTH {
-            bail!(Value, "MemoryError");
+            bail!(Value, "a field of {width} characters is too large");
         }
         let padding = usize::try_from(width).unwrap_or(0).saturating_sub(prefix.len() + digits.len());
         let padding = vec![fill; padding];
@@ -5136,6 +5083,9 @@ impl Msvcrt {
     #[apihook("wcstombs", argc = 3, conv = arch::CALL_CONV_CDECL)]
     fn wcstombs(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[mbstr, wcstr, count] = argv else { unreachable!() };
+        if mbstr != 0 && count == 0 {
+            return Ok(0);
+        }
         let data = Self::read_cstr(emu, wcstr, if mbstr == 0 { 0 } else { count }, 2)?;
         ctx.args.at(1).set_display(api::decode_string(&data, 2)?);
         let Some(mut text) = Self::get_latin1(&data) else { return Ok(Self::get_max_int(emu)) };
@@ -5713,10 +5663,9 @@ impl Msvcrt {
         let is_append = mode.contains('a');
         let create = is_append && !emu.does_file_exist(path);
         let handle = emu.file_open(path, OpenOptions { create, ..Default::default() })?;
-        if let Some(handle) = handle.filter(|_| is_append) {
-            let Some(file) = FileManager::get_file_from_handle(emu, handle) else {
-                bail!(Value, "'NoneType' object has no attribute 'append'");
-            };
+        if is_append
+            && let Some(file) = handle.and_then(|handle| FileManager::get_file_from_handle(emu, handle))
+        {
             file.borrow_mut().append = true;
         }
         Ok(handle)
@@ -5817,7 +5766,10 @@ impl Msvcrt {
         let Some(size) = FileManager::get_file_size(emu, &path)? else {
             return Self::fail_with_errno(emu, ENOENT);
         };
-        api::mem_write(emu, buffer, &render_stat(size, is_size64, is_time64)?)?;
+        let Some(data) = render_stat(size, is_size64, is_time64) else {
+            return Self::fail_with_errno(emu, EOVERFLOW);
+        };
+        api::mem_write(emu, buffer, &data)?;
         Ok(0)
     }
 
@@ -5829,7 +5781,10 @@ impl Msvcrt {
             return Self::fail_with_errno(emu, EBADF);
         }
         let size = file.map_or(Ok(0), |file| file.borrow_mut().get_size())?;
-        api::mem_write(emu, buffer, &render_stat(size, is_size64, is_time64)?)?;
+        let Some(data) = render_stat(size, is_size64, is_time64) else {
+            return Self::fail_with_errno(emu, EOVERFLOW);
+        };
+        api::mem_write(emu, buffer, &data)?;
         Ok(0)
     }
 
@@ -6134,7 +6089,11 @@ impl Msvcrt {
             return Ok(0);
         }
         let Some(file) = Self::get_stream_file(emu, stream) else { return Ok(0) };
-        let data = FileManager::read_file(emu, &file, size.saturating_mul(count), buffer)?;
+        let Some(total) = size.checked_mul(count) else {
+            Self::set_errno(emu, EINVAL)?;
+            return Ok(0);
+        };
+        let data = FileManager::read_file(emu, &file, total, buffer)?;
         if data.is_empty() {
             return Ok(0);
         }

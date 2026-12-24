@@ -61,7 +61,7 @@ CONFIG = {
     },
     "network": {
         "dns": {
-            "names": {"default": "10.0.0.9", "Upper.com": "1.1.1.1", "known.com": "2.2.2.2"},
+            "names": {"default": "10.0.0.9", "upper.com": "1.1.1.1", "known.com": "2.2.2.2"},
             "txt": [
                 {"name": "t.com", "path": "$ROOT$/resources/web/stager.bin"},
                 {"path": "/missing"},

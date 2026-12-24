@@ -2,7 +2,7 @@
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
+    config::parse_mac_address,
     emu_struct::{EmuStruct, overwrite},
     errors::Result,
     windows::winemu::WindowsEmulator,
@@ -13,30 +13,11 @@ use crate::{
     },
 };
 
-/// Write data to the start of an array field.
-///
-/// # Errors
-/// `Value`: if the field is too small.
-fn set_array(field: &mut [u8], data: &[u8]) -> Result<()> {
-    if data.len() > field.len() {
-        bail!(Value, "Can only assign sequence of same size");
-    }
-    overwrite(field, data);
-    Ok(())
-}
-
-/// Get the bytes of a MAC address with dashes between the bytes.
-///
-/// # Errors
-/// `Value`: if the address is not a sequence of hex bytes.
-fn parse_mac_address(text: &str) -> Result<Vec<u8>> {
-    let digits: Option<Vec<u8>> =
-        text.chars().filter(|c| *c != '-').map(|c| c.to_digit(16).map(|digit| digit as u8)).collect();
-    let Some(digits) = digits else { bail!(Value, "Non-hexadecimal digit found") };
-    if digits.len() % 2 != 0 {
-        bail!(Value, "Odd-length string");
-    }
-    Ok(digits.chunks_exact(2).map(|pair| pair[0] << 4 | pair[1]).collect())
+/// Write a text to a field of zeros. The field keeps the part of the text that fits before the terminator.
+fn set_text(field: &mut [u8], text: Option<&str>) {
+    let data = encode_ansi(text.unwrap_or_default());
+    let length = data.len().min(field.len() - 1);
+    overwrite(field, &data[..length]);
 }
 
 pub struct Iphlpapi;
@@ -57,19 +38,17 @@ impl Iphlpapi {
 
         for (index, adapter) in adapters.iter().enumerate() {
             let mut adapter_info = iphlpapi_types::IP_ADAPTER_INFO::new(emu.ptr_size);
-            let get_text = |text: &Option<String>| text.clone().unwrap_or_default();
 
-            set_array(&mut adapter_info.AdapterName, &encode_ansi(&get_text(&adapter.name)))?;
-            set_array(&mut adapter_info.Description, &encode_ansi(&get_text(&adapter.description)))?;
-            adapter_info.AddressLength = 6;
-            let mac_address = adapter.mac_address.as_deref().filter(|address| !address.is_empty());
-            let mac_address = parse_mac_address(mac_address.unwrap_or("00-00-00-00-00-00"))?;
-            set_array(&mut adapter_info.Address, &mac_address)?;
+            set_text(&mut adapter_info.AdapterName, adapter.name.as_deref());
+            set_text(&mut adapter_info.Description, adapter.description.as_deref());
+            let mac_address = adapter.mac_address.as_deref().and_then(parse_mac_address).unwrap_or_default();
+            adapter_info.AddressLength = mac_address.len() as u32;
+            overwrite(&mut adapter_info.Address, &mac_address);
             adapter_info.Type =
                 iphlpapi_types::get_adapter_type(adapter.r#type.as_deref().unwrap_or_default());
             let addresses = &mut adapter_info.IpAddressList;
-            set_array(&mut addresses.IpAddress, get_text(&adapter.ip_address).as_bytes())?;
-            set_array(&mut addresses.IpMask, get_text(&adapter.subnet_mask).as_bytes())?;
+            set_text(&mut addresses.IpAddress, adapter.ip_address.as_deref());
+            set_text(&mut addresses.IpMask, adapter.subnet_mask.as_deref());
             adapter_info.DhcpEnabled = adapter.dhcp_enabled.unwrap_or(false).into();
 
             let ptr_next = if index + 1 < adapters.len() {

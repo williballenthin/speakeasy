@@ -127,7 +127,7 @@ fn com_definitions_have_the_recorded_values() {
         assert_eq!(fields, behavior.interfaces[*name], "{name}");
     }
     for (data, text) in behavior.guids {
-        assert_eq!(com::convert_guid_bytes_to_str(&parse_hex(&data)).unwrap(), text);
+        assert_eq!(com::convert_guid_bytes_to_str(parse_hex(&data).try_into().unwrap()), text);
     }
     for (text, clsid, iid) in behavior.defines {
         assert_eq!(

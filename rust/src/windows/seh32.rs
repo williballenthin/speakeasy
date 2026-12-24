@@ -75,14 +75,21 @@ fn pack_dwords(values: &[u64]) -> Vec<u8> {
     values.iter().flat_map(|value| (*value as u32).to_le_bytes()).collect()
 }
 
-/// Get the head of the registration chain of the thread, at fs:[0].
+/// Get the head of the registration chain of the thread, at fs:[0]. The chain is empty in kernel mode, where the
+/// emulated thread has no TEB.
 fn exception_list(emu: &mut WindowsEmulator) -> Result<u64> {
+    if emu.is_kernel_mode {
+        return Ok(0);
+    }
     let Some(thread) = emu.get_current_thread() else { return Ok(0) };
     let mut thread = thread.borrow_mut();
     Ok(thread.get_teb(emu)?.object.NtTib.ExceptionList)
 }
 
 fn set_exception_list(emu: &mut WindowsEmulator, registration: u64) -> Result<()> {
+    if emu.is_kernel_mode {
+        return Ok(());
+    }
     let Some(thread) = emu.get_current_thread() else { crate::bail!(Value, "no thread runs") };
     let mut thread = thread.borrow_mut();
     let teb = thread.get_teb(emu)?;

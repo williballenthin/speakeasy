@@ -823,11 +823,9 @@ impl Profiler {
     }
 
     /// Record a DNS lookup. The profiler adds one event for each query and response in a run.
-    ///
-    /// Each lookup without a response gets its own event.
     pub fn record_dns_event(&mut self, run: &mut Run, pos: &TracePosition, domain: &str, ip: &str) {
         let is_known = run.events.iter().any(|event| {
-            matches!(event, AnyEvent::NetDns(e) if e.query == domain && e.response.as_deref() == Some(ip))
+            matches!(event, AnyEvent::NetDns(e) if e.query == domain && e.response.as_deref().unwrap_or_default() == ip)
         });
         if is_known {
             return;

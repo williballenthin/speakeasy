@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 
 use crate::{
-    bail,
     emu_struct::{EmuStruct, overwrite},
     errors::Result,
     shared::Shared,
@@ -19,6 +18,7 @@ use crate::{
         api::{
             api::{self, ApiContext},
             state::{ModuleState, get_state},
+            usermode::kernel32,
         },
         arch,
         codepage::decode_utf16,
@@ -67,9 +67,6 @@ const RT_STRING: u32 = 6;
 
 const WS_POPUP: u64 = 0x8000_0000;
 const WS_CHILD: u64 = 0x4000_0000;
-
-/// The deepest nesting of windows that EnumChildWindows walks.
-const MAX_WINDOW_DEPTH: usize = 900;
 
 struct DisplayDevice {
     name: &'static str,
@@ -441,11 +438,6 @@ fn get_thread(emu: &WindowsEmulator, tid: u64) -> Option<Shared<Thread>> {
     emu.get_object_from_id(tid)?.try_into().ok()
 }
 
-fn get_running_thread(emu: &WindowsEmulator) -> Result<Shared<Thread>> {
-    let Some(thread) = emu.get_current_thread() else { bail!(Value, "no thread runs") };
-    Ok(thread)
-}
-
 fn post_message(
     emu: &WindowsEmulator,
     thread: &Shared<Thread>,
@@ -473,7 +465,7 @@ fn get_posted_message(
     filter_max: u64,
     remove: bool,
 ) -> Result<Option<ThreadMessage>> {
-    let thread = get_running_thread(emu)?;
+    let thread = kernel32::current_thread(emu)?;
     let mut thread = thread.borrow_mut();
     let matches = |msg: &ThreadMessage| {
         if msg.message == u32defs::WM_QUIT {
@@ -640,26 +632,6 @@ fn get_child_windows(emu: &WindowsEmulator, parent: &Shared<Window>) -> Vec<Shar
         .filter(|window| get_parent_window(emu, window).as_ref() == Some(parent))
         .cloned()
         .collect()
-}
-
-/// Add the descendants of a window to `windows`, with each window before its children.
-///
-/// # Errors
-/// `Value`: if the windows are nested too deeply. A window that is its own ancestor has this effect.
-fn add_descendant_windows(
-    emu: &WindowsEmulator,
-    parent: &Shared<Window>,
-    depth: usize,
-    windows: &mut Vec<Shared<Window>>,
-) -> Result<()> {
-    if depth > MAX_WINDOW_DEPTH {
-        bail!(Value, "maximum recursion depth exceeded");
-    }
-    for child in get_child_windows(emu, parent) {
-        windows.push(child.clone());
-        add_descendant_windows(emu, &child, depth + 1, windows)?;
-    }
-    Ok(())
 }
 
 /// Get the window of a handle. Set ERROR_INVALID_WINDOW_HANDLE if there is none.
@@ -871,7 +843,7 @@ impl User32 {
     #[apihook("PostQuitMessage", argc = 1)]
     fn PostQuitMessage(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[nExitCode] = argv else { unreachable!() };
-        post_message(emu, &get_running_thread(emu)?, 0, u32defs::WM_QUIT.into(), nExitCode, 0);
+        post_message(emu, &kernel32::current_thread(emu)?, 0, u32defs::WM_QUIT.into(), nExitCode, 0);
         Ok(())
     }
 
@@ -1128,7 +1100,7 @@ impl User32 {
     fn PostMessage(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[hWnd, Msg, wParam, lParam] = argv else { unreachable!() };
         if hWnd == 0 {
-            post_message(emu, &get_running_thread(emu)?, hWnd, Msg, wParam, lParam);
+            post_message(emu, &kernel32::current_thread(emu)?, hWnd, Msg, wParam, lParam);
             return Ok(true);
         }
         if let Some(window) = emu.sessman.get_window(hWnd) {
@@ -1374,7 +1346,7 @@ impl User32 {
         Ok(1)
     }
 
-    /// Call lpEnumFunc only for the first descendant of hWndParent, or for the first top-level window if hWndParent is
+    /// Call lpEnumFunc only for the first child of hWndParent, or for the first top-level window if hWndParent is
     /// NULL.
     ///
     /// Malware uses EnumChildWindows to run its payload as the callback. As in Wine, return FALSE if there is no window or
@@ -1385,9 +1357,7 @@ impl User32 {
         let emu = co.emu();
         let windows = if hWndParent != 0 {
             let Some(parent) = get_valid_window(emu, hWndParent)? else { return Ok(false) };
-            let mut windows = Vec::new();
-            add_descendant_windows(emu, &parent, 0, &mut windows)?;
-            windows
+            get_child_windows(emu, &parent)
         } else {
             get_top_level_windows(emu)
         };

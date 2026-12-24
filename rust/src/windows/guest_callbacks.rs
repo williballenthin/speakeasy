@@ -226,6 +226,8 @@ pub struct HandlerState {
     pub scratch: u64,
     /// Address of the CONTEXT of the guest state that the handler interrupted, if the handler has no caller.
     pub context: u64,
+    /// Address of the DISPATCHER_CONTEXT of the unwind that the handler does, or 0.
+    pub dispatcher: u64,
 }
 
 impl std::fmt::Debug for HandlerState {
@@ -243,7 +245,7 @@ pub fn start(
     let exchange = Rc::new(Exchange::default());
     let future = handler(Coroutine(exchange.clone()));
     frame.borrow_mut().handler =
-        Some(HandlerState { exchange, future: Some(future), scratch: 0, context: 0 });
+        Some(HandlerState { exchange, future: Some(future), scratch: 0, context: 0, dispatcher: 0 });
     emu.get_running_run()?.borrow_mut().guest_callbacks.push(frame.clone());
     step(emu, frame, None)
 }
@@ -399,6 +401,14 @@ pub fn set_interrupted_context(emu: &WindowsEmulator, context: u64) -> Result<()
     Ok(())
 }
 
+/// Set the address of the DISPATCHER_CONTEXT of the unwind that the running coroutine handler does.
+pub fn set_unwind_dispatcher(emu: &WindowsEmulator, dispatcher: u64) -> Result<()> {
+    if let Some(state) = &mut get_current_frame(emu)?.borrow_mut().handler {
+        state.dispatcher = dispatcher;
+    }
+    Ok(())
+}
+
 /// Copy data to the guest stack below the frame of the running handler, 16-byte aligned.
 pub fn alloca(emu: &mut WindowsEmulator, data: &[u8]) -> Result<u64> {
     let frame = get_current_frame(emu)?;
@@ -435,7 +445,9 @@ pub fn caller_context(emu: &mut WindowsEmulator) -> Result<Context> {
 }
 
 /// Unwind `context` at `GUEST_CALLBACK_RETURN_ADDR` to the guest state that its frame interrupted.
-pub fn unwind_frame(emu: &mut WindowsEmulator, context: &mut CONTEXT64) -> Result<()> {
+///
+/// If the handler of the frame does an unwind, keep `context` and return the address of the DISPATCHER_CONTEXT.
+pub fn unwind_frame(emu: &mut WindowsEmulator, context: &mut CONTEXT64) -> Result<Option<u64>> {
     let run = emu.get_running_run()?;
     let frame = {
         let run = run.borrow();
@@ -445,15 +457,16 @@ pub fn unwind_frame(emu: &mut WindowsEmulator, context: &mut CONTEXT64) -> Resul
     // No frame has this return address, for example a guest copy on a corrupt stack. End the walk.
     let Some(frame) = frame else {
         context.Rip = 0;
-        return Ok(());
+        return Ok(None);
     };
     let frame = frame.borrow();
     match &frame.handler {
-        Some(state) if state.context != 0 => emu.mem_cast(context, state.context),
+        Some(state) if state.dispatcher != 0 => return Ok(Some(state.dispatcher)),
+        Some(state) if state.context != 0 => emu.mem_cast(context, state.context)?,
         _ => {
             context.Rip = frame.return_address;
             context.Rsp = frame.stack_pointer.wrapping_add(emu.ptr_size as u64);
-            Ok(())
         }
     }
+    Ok(None)
 }

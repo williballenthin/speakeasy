@@ -373,9 +373,10 @@ pub fn allocate_virtual_memory(
     let protect = protect as u32;
     let page_mask = PAGE_SIZE - 1;
     let types = windefs::MEM_COMMIT | windefs::MEM_RESERVE | windefs::MEM_RESET | windefs::MEM_RESET_UNDO;
-    if size == 0 || alloc_type & types == 0 {
+    let aligned_end = address.checked_add(size).and_then(|end| end.checked_next_multiple_of(PAGE_SIZE));
+    let (false, Some(aligned_end)) = (size == 0 || alloc_type & types == 0, aligned_end) else {
         return Ok((ddk::STATUS_INVALID_PARAMETER, 0, 0));
-    }
+    };
 
     let perms = win_perms_to_emu_perms(protect);
     let guard = protect & PAGE::PAGE_GUARD != 0;
@@ -395,10 +396,7 @@ pub fn allocate_virtual_memory(
             map.base + map.size
         };
         let base = address & !page_mask;
-        let end = address
-            .saturating_add(size)
-            .checked_next_multiple_of(PAGE_SIZE)
-            .map_or(map_end, |end| end.min(map_end));
+        let end = aligned_end.min(map_end);
         if alloc_type & windefs::MEM_COMMIT != 0 {
             emu.protect_pages(base, end - base, perms, guard)?;
         }
@@ -412,10 +410,7 @@ pub fn allocate_virtual_memory(
 
     let (start, region_size, alignment) = if address != 0 {
         let start = address & !page_mask;
-        let Some(end) = address.checked_add(size).and_then(|end| end.checked_add(page_mask)) else {
-            return Ok((ddk::STATUS_NO_MEMORY, 0, 0));
-        };
-        (start, (end & !page_mask) - start, PAGE_SIZE)
+        (start, aligned_end - start, PAGE_SIZE)
     } else {
         (emu.virtual_mem_base, size, ALLOCATION_GRANULARITY)
     };
@@ -662,30 +657,8 @@ pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result
         let map = map.borrow();
         map.shared.then_some(map.base)
     });
-    let views = shared_base.and_then(|base| {
-        let mapping = emu.fileman.get_mapping_from_addr(base)?;
-        let mapping = mapping.borrow();
-        let source = mapping.views.get(&base)?.clone();
-        Some((source, mapping.views.values().cloned().collect::<Vec<_>>()))
-    });
-    if let Some((source, views)) = views {
-        let start = source.offset.saturating_add(address - source.base);
-        let end = start.saturating_add(data.len() as u64);
-        for view in views {
-            if view.base == source.base
-                || !emu.get_address_map(view.base).is_some_and(|map| map.borrow().shared)
-            {
-                continue;
-            }
-            let low = start.max(view.offset);
-            let high = end.min(view.offset.saturating_add(view.size));
-            if low < high {
-                emu.mem_write(
-                    view.base + (low - view.offset),
-                    &data[(low - start) as usize..(high - start) as usize],
-                )?;
-            }
-        }
+    if let Some(base) = shared_base {
+        FileManager::write_view(emu, base, address - base, data)?;
     }
     emu.mem_write(address, data)
 }

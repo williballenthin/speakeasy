@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     emu_struct::EmuStruct,
     errors::Result,
     windows::winemu::WindowsEmulator,
@@ -21,7 +20,7 @@ use crate::{
     },
 };
 
-const WSK_FLAG_DATAGRAM_SOCKET: u64 = 0x00000004;
+const WSK_FLAG_DATAGRAM_SOCKET: u32 = 0x00000004;
 
 /// A WSK socket.
 #[derive(Debug)]
@@ -39,13 +38,8 @@ pub struct WskSocket {
 }
 
 impl WskSocket {
-    /// # Errors
-    /// `Api`: if the socket is not a datagram socket.
     fn new(emu: &mut WindowsEmulator, family: u64, stype: u64, protocol: u64, flags: u64) -> Result<Self> {
         let id = emu.handle_allocator.allocate_kernel_object_id();
-        if flags != WSK_FLAG_DATAGRAM_SOCKET {
-            bail!(Api, "Unsupported WSK socket type: 0x{flags:x}");
-        }
         let mut dispatch = wsk::WSK_PROVIDER_DATAGRAM_DISPATCH::new(emu.ptr_size);
         let ptr_size = emu.ptr_size as u64;
         let dispatch_ptr =
@@ -147,6 +141,7 @@ impl Netio {
         Ok(ddk::STATUS_SUCCESS)
     }
 
+    /// Only datagram sockets have a dispatch table. The other socket categories give STATUS_NOT_SUPPORTED.
     #[apihook("callback_WskSocket", argc = 11)]
     fn WskSocket(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[
@@ -167,6 +162,9 @@ impl Netio {
         };
         if Irp == 0 {
             return Ok(ddk::STATUS_INVALID_PARAMETER);
+        }
+        if Flags as u32 != WSK_FLAG_DATAGRAM_SOCKET {
+            return Ok(ddk::STATUS_NOT_SUPPORTED);
         }
 
         let mut irp = ntos::IRP::new(emu.ptr_size);
@@ -252,14 +250,14 @@ impl Netio {
         Ok(())
     }
 
-    /// The Nsi interface is undocumented. The handler takes no arguments and does not change the return register.
+    /// The Nsi interface is undocumented. The handler takes no arguments and gives no objects.
     #[apihook("NsiEnumerateObjectsAllParametersEx", argc = 0)]
     fn NsiEnumerateObjectsAllParametersEx(
         _emu: &mut WindowsEmulator,
         _argv: &[u64],
         _ctx: &ApiContext,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<u32> {
+        Ok(ddk::STATUS_SUCCESS)
     }
 
     #[apihook("WskDeregister", argc = 1)]

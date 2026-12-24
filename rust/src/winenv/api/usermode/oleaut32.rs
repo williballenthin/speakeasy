@@ -1,7 +1,6 @@
 //! The API handlers of oleaut32.dll.
 use crate::{
-    bail,
-    errors::Result,
+    errors::{EmuError, Result},
     memmgr::MapOptions,
     windows::winemu::WindowsEmulator,
     winenv::{
@@ -10,36 +9,32 @@ use crate::{
     },
 };
 
-/// Allocate a BSTR for `size` bytes of characters, and return the address of its length prefix.
-fn alloc_bstr(emu: &mut WindowsEmulator, size: u64) -> Result<u64> {
-    emu.mem_map(size.saturating_add(6), MapOptions::default())
-}
-
-/// Write the length prefix of a BSTR, its characters and its terminator. Without characters, write only the prefix.
+/// Allocate a BSTR with `size` bytes of characters from `source`. A NULL source gives zeros.
 ///
-/// # Errors
-/// `Value`: if the size does not fit in the prefix.
-fn write_bstr(emu: &mut WindowsEmulator, address: u64, size: u64, characters: Option<&[u8]>) -> Result<()> {
-    let Ok(size) = u32::try_from(size) else { bail!(Value, "argument out of range") };
-    let mut data = size.to_le_bytes().to_vec();
-    if let Some(characters) = characters {
-        data.extend_from_slice(characters);
-        data.extend_from_slice(&[0, 0]);
-    }
-    api::mem_write(emu, address, &data)
+/// Returns 0 if the size does not fit in the length prefix or if there is not enough memory.
+fn alloc_bstr(emu: &mut WindowsEmulator, source: u64, size: u64) -> Result<u64> {
+    let Ok(prefix) = u32::try_from(size) else { return Ok(0) };
+    let address = match emu.mem_map(size + 6, MapOptions::default()) {
+        Err(EmuError::OutOfMemory(_)) => return Ok(0),
+        result => result?,
+    };
+    let characters = if source != 0 { emu.mem_read(source, size as usize)? } else { vec![0; size as usize] };
+    api::mem_write(emu, address, &[&prefix.to_le_bytes(), characters.as_slice(), &[0, 0]].concat())?;
+    Ok(address + 4)
 }
 
-/// Read the characters for a BSTR and show them as the argument `arg`.
-fn read_characters(
+/// Show the characters of a new BSTR as the argument `arg`.
+fn show_characters(
     emu: &mut WindowsEmulator,
-    address: u64,
-    size: u64,
     ctx: &ApiContext,
     arg: &str,
-) -> Result<Vec<u8>> {
-    let ws = emu.mem_read(address, size as usize)?;
-    ctx.arg(arg).set_display(decode_utf16(&ws));
-    Ok(ws)
+    bstr: u64,
+    size: u64,
+) -> Result<()> {
+    if bstr != 0 {
+        ctx.arg(arg).set_display(decode_utf16(&emu.mem_read(bstr, size as usize)?));
+    }
+    Ok(())
 }
 
 fn read_bstr_size(emu: &mut WindowsEmulator, bstr: u64) -> Result<u32> {
@@ -58,46 +53,42 @@ impl OleAut32 {
         }
         let alloc_str = api::read_wide_string(emu, psz)?;
         ctx.arg("psz").set_display(&alloc_str);
-        let ws = encode_utf16(&alloc_str);
-        let size = ws.len() as u64;
-        let bstr = alloc_bstr(emu, size)?;
-        write_bstr(emu, bstr, size, Some(&ws))?;
-        Ok(bstr + 4)
+        alloc_bstr(emu, psz, encode_utf16(&alloc_str).len() as u64)
     }
 
     #[apihook("SysAllocStringLen", argc = 2, ordinal = 4)]
     fn SysAllocStringLen(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[strIn, ui] = argv else { unreachable!() };
-        let size = ui.saturating_mul(2);
-        let bstr = alloc_bstr(emu, size)?;
-        let ws = if strIn != 0 { Some(read_characters(emu, strIn, size, ctx, "strIn")?) } else { None };
-        write_bstr(emu, bstr, size, ws.as_deref())?;
-        Ok(bstr + 4)
+        let size = u64::from(ui as u32) * 2;
+        let bstr = alloc_bstr(emu, strIn, size)?;
+        if strIn != 0 {
+            show_characters(emu, ctx, "strIn", bstr, size)?;
+        }
+        Ok(bstr)
     }
 
     #[apihook("SysAllocStringByteLen", argc = 2, ordinal = 150)]
     fn SysAllocStringByteLen(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[psz, len] = argv else { unreachable!() };
-        let data = if psz != 0 { Some(emu.mem_read(psz, len as usize)?) } else { None };
-        let bstr = alloc_bstr(emu, len)?;
-        let data = data.unwrap_or_else(|| vec![0; len as usize]);
-        write_bstr(emu, bstr, len, Some(&data))?;
-        Ok(bstr + 4)
+        alloc_bstr(emu, psz, u64::from(len as u32))
     }
 
     #[apihook("SysReAllocStringLen", argc = 3, ordinal = 5)]
-    fn SysReAllocStringLen(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
+    fn SysReAllocStringLen(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<bool> {
         let &[pbstr, psz, len] = argv else { unreachable!() };
         if pbstr == 0 {
-            return Ok(0);
+            return Ok(false);
         }
-        let size = len.saturating_mul(2);
-        let ws = if psz != 0 { Some(read_characters(emu, psz, size, ctx, "psz")?) } else { None };
-        let bstr = alloc_bstr(emu, size)?;
-        let ws = ws.unwrap_or_else(|| vec![0; size as usize]);
-        write_bstr(emu, bstr, size, Some(&ws))?;
-        api::write_ptr(emu, pbstr, bstr + 4)?;
-        Ok(1)
+        let size = u64::from(len as u32) * 2;
+        let bstr = alloc_bstr(emu, psz, size)?;
+        if bstr == 0 {
+            return Ok(false);
+        }
+        if psz != 0 {
+            show_characters(emu, ctx, "psz", bstr, size)?;
+        }
+        api::write_ptr(emu, pbstr, bstr)?;
+        Ok(true)
     }
 
     #[apihook("SysFreeString", argc = 1, ordinal = 6)]

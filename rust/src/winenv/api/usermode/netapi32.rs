@@ -5,23 +5,29 @@ use super::kernel32;
 use crate::{
     emu_struct::EmuStruct,
     errors::Result,
-    memmgr::MapOptions,
     windows::{common::FILETIME_UNIX_EPOCH, winemu::WindowsEmulator},
     winenv::{
         api::{
             api::{self, ApiContext},
             compare::{Fold, get_string_order},
         },
+        codepage::encode_utf16,
         defs::windows::{netapi32 as netapi32defs, windows as windefs},
     },
 };
 
-/// Allocate a UTF-16 string with its null character.
-fn alloc_wide_string(emu: &mut WindowsEmulator, string: &str) -> Result<u64> {
-    let size = (string.chars().count() as u64 + 1) * 2;
-    let address = emu.mem_map(size, MapOptions::default())?;
-    api::write_wide_string(emu, string, address)?;
+/// Allocate a buffer that NetApiBufferFree frees, and write the data to it.
+fn alloc_buffer(emu: &mut WindowsEmulator, data: &[u8]) -> Result<u64> {
+    let address = emu.heap_alloc(data.len() as u64, "NetApiBufferAllocate")?;
+    if address != 0 {
+        api::mem_write(emu, address, data)?;
+    }
     Ok(address)
+}
+
+/// Get a UTF-16 string with its null character.
+fn encode_wide_string(string: &str) -> Vec<u8> {
+    encode_utf16(&format!("{string}\0"))
 }
 
 pub struct NetApi32;
@@ -40,7 +46,10 @@ impl NetApi32 {
 
         let domain = emu.config.system.domain.clone().unwrap_or_default();
         ctx.arg("lpNameBuffer").set_display(&domain);
-        let namebuf = alloc_wide_string(emu, &domain)?;
+        let namebuf = alloc_buffer(emu, &encode_wide_string(&domain))?;
+        if namebuf == 0 {
+            return Ok(windefs::ERROR_NOT_ENOUGH_MEMORY);
+        }
         api::write_ptr(emu, lpNameBuffer, namebuf)?;
 
         ctx.arg("BufferType").set_display("NetSetupDomainName");
@@ -62,25 +71,26 @@ impl NetApi32 {
             102 => wki.sizeof(),
             _ => return Ok(windefs::ERROR_INVALID_LEVEL),
         };
-        if level > 100 {
-            wki.wki_lanroot = alloc_wide_string(emu, "")?;
-            wki.wki_logged_on_users = 2;
-        }
-
-        let wki_addr = emu.mem_map(size as u64, MapOptions::default())?;
-
         wki.wki_platform_id = PLATFORM_ID_NT;
+        wki.wki_logged_on_users = 2;
 
-        let hostname = emu.config.system.hostname.clone();
-        wki.wki_computername = alloc_wide_string(emu, &hostname)?;
-
-        let domain = emu.config.system.domain.clone().unwrap_or_default();
-        wki.wki_langroup = alloc_wide_string(emu, &domain)?;
+        let lanroot = encode_wide_string("");
+        let hostname = encode_wide_string(&emu.config.system.hostname);
+        let domain = encode_wide_string(emu.config.system.domain.as_deref().unwrap_or_default());
 
         let osver = &emu.config.system.os_ver;
         wki.wki_ver_major = osver.major.unwrap_or(0) as u32;
         wki.wki_ver_minor = osver.minor.unwrap_or(0) as u32;
 
+        // The strings are in the same block, because the guest frees only the structure.
+        let wki_addr =
+            alloc_buffer(emu, &[vec![0; size], hostname.clone(), domain.clone(), lanroot].concat())?;
+        if wki_addr == 0 {
+            return Ok(windefs::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        wki.wki_computername = wki_addr + size as u64;
+        wki.wki_langroup = wki.wki_computername + hostname.len() as u64;
+        wki.wki_lanroot = wki.wki_langroup + domain.len() as u64;
         api::mem_write(emu, wki_addr, &wki.get_bytes()[..size])?;
         api::write_ptr(emu, bufptr, wki_addr)?;
 
@@ -126,11 +136,10 @@ impl NetApi32 {
             return Ok(windefs::ERROR_INVALID_PARAMETER);
         }
 
-        let buf = emu.heap_alloc(stats.len() as u64, "NetApiBufferAllocate")?;
+        let buf = alloc_buffer(emu, &stats)?;
         if buf == 0 {
             return Ok(windefs::ERROR_NOT_ENOUGH_MEMORY);
         }
-        api::mem_write(emu, buf, &stats)?;
         api::write_ptr(emu, Buffer, buf)?;
 
         Ok(netapi32defs::NERR_Success)
@@ -149,7 +158,7 @@ impl NetApi32 {
     }
 
     #[apihook("NetApiBufferFree", argc = 1)]
-    fn NetApiBufferFree(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+    pub fn NetApiBufferFree(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[Buffer] = argv else { unreachable!() };
         if Buffer != 0 {
             api::heap_free(emu, Buffer)?;

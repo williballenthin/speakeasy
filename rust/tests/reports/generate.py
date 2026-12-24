@@ -10,6 +10,9 @@ Each case has its program, its configuration and its report. The report has thes
   differently. The order of the events stays.
 - Each payload in `data` is replaced by its size. Its key is the SHA-256 of its content, so the content is compared too.
 
+The Python version takes the whole path of a driver as its name in `\\Driver`, because it splits a Windows path as a
+path of the host. The generator corrects this, because the Rust version uses the name of the file, as Windows does.
+
 Each case runs two times, in processes with a different time zone and hash seed. A value that differs between the two is
 an error.
 """
@@ -21,17 +24,22 @@ import hashlib
 import json
 import logging
 import lzma
+import ntpath
 import os
 import subprocess
 import sys
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT))
 
 from speakeasy import Speakeasy  # noqa: E402
+from speakeasy.windows import objman  # noqa: E402
+
+objman.os = SimpleNamespace(path=ntpath)
 
 # No program reaches this limit.
 INSTRUCTIONS = 20_000_000
@@ -61,6 +69,8 @@ PROGRAM_CONFIGS = {
         "runs": {"children": False},
     },
 }
+# The Python version does not give the results of Windows for these programs. `tests/facade.rs` runs them.
+FACADE_PROGRAMS = {"collided_unwind_x64.exe", "section_cases_x86.exe", "system_thread_x86.sys"}
 CASES = [
     ("small", "al-khaser_x86.exe"),
     ("small", "window_cases_x86.exe"),
@@ -76,6 +86,7 @@ CASES = [
 def get_cases() -> list[dict]:
     names = sorted(path.name for path in (ROOT / "tests" / "bins").iterdir())
     programs = [name.removesuffix(".xz") for name in names if name.endswith(".xz") and len(name.split(".")[0]) != 64]
+    programs = [name for name in programs if name not in FACADE_PROGRAMS]
     cases = [("default", program) for program in [*programs, "sc2.bin"]] + CASES
     return [
         {

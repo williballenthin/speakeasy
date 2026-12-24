@@ -2,7 +2,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    bail,
     emu_struct::{EmuStruct, overwrite},
     errors::Result,
     windows::{guest_callbacks::Coroutine, winemu::WindowsEmulator},
@@ -263,15 +262,13 @@ impl GDI32 {
     ///
     /// The handler does not keep the object structures, so it writes zeros in their place.
     #[apihook("GetObjectA", argc = 3)]
-    fn GetObjectA(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
+    fn GetObjectA(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[h, c, pv] = argv else { unreachable!() };
+        let c = c as u32;
         if !is_gdi_object(emu, h) || get_gdi32(emu).dcs.contains(&h) {
             return Ok(0);
         }
         if pv != 0 && c != 0 {
-            if c > u32::MAX.into() {
-                bail!(Value, "cannot fit 'int' into an index-sized integer");
-            }
             emu.mem_write(pv, &vec![0; c as usize])?;
         }
         Ok(c)

@@ -1,4 +1,4 @@
-use crate::{bail, emu_struct::Ptr, errors::Result, winenv::defs::lookup::get_value};
+use crate::{emu_struct::Ptr, winenv::defs::lookup::get_value};
 
 pub const S_FALSE: u32 = 1;
 pub const E_NOINTERFACE: u32 = 0x80004002;
@@ -171,13 +171,10 @@ pub fn get_iid(define: &str) -> Option<&'static str> {
 }
 
 /// Get the text of the 16 bytes of a GUID, for example `{00000000-0000-0000-C000-000000000046}`.
-pub fn convert_guid_bytes_to_str(guid_bytes: &[u8]) -> Result<String> {
-    let Ok(guid) = <[u8; 16]>::try_from(guid_bytes) else {
-        bail!(Value, "bytes_le is not a 16-char string");
-    };
+pub fn convert_guid_bytes_to_str(guid: [u8; 16]) -> String {
     let data1 = u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]);
     let data2 = u16::from_le_bytes([guid[4], guid[5]]);
     let data3 = u16::from_le_bytes([guid[6], guid[7]]);
     let node: String = guid[10..].iter().map(|byte| format!("{byte:02X}")).collect();
-    Ok(format!("{{{data1:08X}-{data2:04X}-{data3:04X}-{:02X}{:02X}-{node}}}", guid[8], guid[9]))
+    format!("{{{data1:08X}-{data2:04X}-{data3:04X}-{:02X}{:02X}-{node}}}", guid[8], guid[9])
 }

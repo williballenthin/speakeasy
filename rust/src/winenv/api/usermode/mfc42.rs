@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     errors::Result,
     windows::winemu::WindowsEmulator,
     winenv::api::{
         api::{self, ApiContext},
         state::{ModuleState, get_state},
+        usermode::kernel32,
     },
 };
 
@@ -38,9 +38,7 @@ impl Mfc42 {
     // different function.
     #[apihook("?AfxGetModuleState@@YGPAVAFX_MODULE_STATE@@XZ", argc = 0)]
     fn AfxGetModuleState(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
-        let Some(process) = emu.get_current_process() else {
-            bail!(Value, "'NoneType' object has no attribute 'base'");
-        };
+        let process = kernel32::current_process(emu)?;
         let (id, base) = (process.borrow().id, process.borrow().base);
         if let Some(state) = get_state::<Mfc42State>(emu).module_states.get(&id) {
             return Ok(*state);

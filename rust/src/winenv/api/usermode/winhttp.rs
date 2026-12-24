@@ -32,6 +32,19 @@ fn write_ptr_and_zeros(emu: &mut WindowsEmulator, address: u64, value: u32, coun
     api::mem_write(emu, address, &data)
 }
 
+/// Read an array of pointers to wide strings that ends with a NULL pointer.
+fn read_string_array(emu: &mut WindowsEmulator, mut address: u64) -> Result<Vec<String>> {
+    let mut strings = Vec::new();
+    loop {
+        let string = emu.read_ptr(address)?;
+        if string == 0 {
+            return Ok(strings);
+        }
+        strings.push(api::read_wide_string(emu, string)?);
+        address += emu.ptr_size as u64;
+    }
+}
+
 pub struct WinHttp;
 
 #[api_handler("winhttp")]
@@ -53,7 +66,10 @@ impl WinHttp {
     fn WinHttpConnect(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[hSession, pswzServerName, nServerPort, _dwReserved] = argv else { unreachable!() };
 
-        let server = read_string_arg(emu, ctx, "pswzServerName", 2, pswzServerName)?;
+        let Some(server) = read_string_arg(emu, ctx, "pswzServerName", 2, pswzServerName)? else {
+            emu.set_last_error(windefs::ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        };
 
         let Some(wini) = get_wininet::<Shared<WininetInstance>>(emu, hSession)? else { return Ok(0) };
         let params = SessionParams { server, port: nServerPort & 0xFFFF, ..Default::default() };
@@ -62,7 +78,6 @@ impl WinHttp {
         Ok(hdl)
     }
 
-    /// The emulator reads the list of accept types as one string.
     #[apihook("WinHttpOpenRequest", argc = 7, conv = arch::CALL_CONV_STDCALL)]
     fn WinHttpOpenRequest(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[hConnect, pwszVerb, pwszObjectName, pwszVersion, pwszReferrer, ppwszAcceptTypes, dwFlags] =
@@ -75,7 +90,10 @@ impl WinHttp {
         let objname = read_string_arg(emu, ctx, "pwszObjectName", 2, pwszObjectName)?;
         let ver = read_string_arg(emu, ctx, "pwszVersion", 2, pwszVersion)?;
         let referrer = read_string_arg(emu, ctx, "pwszReferrer", 2, pwszReferrer)?;
-        read_string_arg(emu, ctx, "ppwszAcceptTypes", 2, ppwszAcceptTypes)?;
+        if ppwszAcceptTypes != 0 {
+            let accept_types = read_string_array(emu, ppwszAcceptTypes)?;
+            ctx.arg("ppwszAcceptTypes").set_display(accept_types.join(", "));
+        }
 
         ctx.arg("dwFlags").set_display(decode(&WINHTTP_OPEN_REQUEST_FLAGS::TABLE, dwFlags));
 
@@ -145,10 +163,11 @@ impl WinHttp {
         let headers = read_string_arg(emu, ctx, "lpszHeaders", 2, lpszHeaders)?;
 
         let has_body = lpOptional != 0 && dwOptionalLength != 0;
-        let body = if has_body { emu.mem_read(lpOptional, dwOptionalLength as usize)? } else { Vec::new() };
+        let body =
+            if has_body { emu.mem_read(lpOptional, dwOptionalLength as u32 as usize)? } else { Vec::new() };
 
         let Some(req) = get_wininet::<Shared<WininetRequest>>(emu, hRequest)? else { return Ok(false) };
-        NetworkManager::send_request(emu, &req, headers.as_deref(), &body)?;
+        NetworkManager::send_request(emu, &req, headers.as_deref(), &body);
         Ok(true)
     }
 

@@ -80,26 +80,37 @@ pub fn find_function(emu: &mut WindowsEmulator, pc: u64) -> Result<Option<Runtim
 /// At the return address of a guest callback, the walk restores the guest state that the guest callback interrupted. So a
 /// walk from a handler continues into the frames that raised the exception, as a walk through KiUserExceptionDispatcher
 /// does on Windows.
+///
+/// If the guest callback belongs to an unwind, the walk continues at the frame that the unwind was at, after the scopes
+/// that the unwind already left. This is a collided unwind.
 struct Frames {
     /// The context of the caller of the frame that `next` gave last.
     context: CONTEXT64,
+    /// The first scope to examine in the frame that `next` gave last.
+    scope_index: u32,
     handler_type: u32,
     count: usize,
 }
 
 impl Frames {
     fn new(context: CONTEXT64, handler_type: u32) -> Self {
-        Self { context, handler_type, count: 0 }
+        Self { context, scope_index: 0, handler_type, count: 0 }
     }
 
     /// Get the context, function and frame info of the next frame with unwind data.
     fn next(&mut self, emu: &mut WindowsEmulator) -> Result<Option<(CONTEXT64, RuntimeFunction, FrameInfo)>> {
+        self.scope_index = 0;
         while self.count < seh::MAX_FRAMES {
             self.count += 1;
             let context = &mut self.context;
             let pc = context.Rip;
             if pc == winemu::GUEST_CALLBACK_RETURN_ADDR {
-                guest_callbacks::unwind_frame(emu, context)?;
+                if let Some(dispatcher) = guest_callbacks::unwind_frame(emu, context)? {
+                    let mut fields = DISPATCHER_CONTEXT::new(8);
+                    emu.mem_cast(&mut fields, dispatcher)?;
+                    emu.mem_cast(context, fields.ContextRecord)?;
+                    self.scope_index = fields.ScopeIndex;
+                }
                 continue;
             }
             if pc == 0
@@ -131,6 +142,7 @@ fn dispatcher_context(
     info: &FrameInfo,
     context: u64,
     target_ip: u64,
+    scope_index: u32,
 ) -> Vec<u8> {
     let mut fields = DISPATCHER_CONTEXT::new(8);
     fields.ControlPc = frame_context.Rip;
@@ -141,6 +153,7 @@ fn dispatcher_context(
     fields.ContextRecord = context;
     fields.LanguageHandler = info.handler;
     fields.HandlerData = info.handler_data;
+    fields.ScopeIndex = scope_index;
     fields.get_bytes()
 }
 
@@ -182,14 +195,15 @@ pub async fn dispatch_exception(co: &mut Coroutine, record: u64, context: u64) -
         }
         let emu = co.emu();
         emu.mem_write(unwound, &frames.context.get_bytes())?;
-        emu.mem_write(dispatcher, &dispatcher_context(&function, &frame_context, &info, unwound, 0))?;
+        let data = dispatcher_context(&function, &frame_context, &info, unwound, 0, frames.scope_index);
+        emu.mem_write(dispatcher, &data)?;
         exception.offer(emu, info.handler)?;
         let args = [record, info.establisher_frame, context, dispatcher];
         let disposition = co.guest_call(info.handler, &args).await;
         if disposition == ExceptionContinueExecution as u64 {
             return exception.resume(co.emu());
         }
-        // Other dispositions, also ExceptionNestedException and ExceptionCollidedUnwind, continue the search
+        // Other dispositions, also ExceptionNestedException, continue the search
     }
     exception.unhandled(co).await
 }
@@ -216,6 +230,7 @@ async fn unwind_to(
     let record = guest_callbacks::alloca(emu, &fields.get_bytes())?;
     let unwound = guest_callbacks::alloca(emu, &context.get_bytes())?;
     let dispatcher = guest_callbacks::alloca(emu, &DISPATCHER_CONTEXT::new(8).get_bytes())?;
+    guest_callbacks::set_unwind_dispatcher(emu, dispatcher)?;
 
     let mut frames = Frames::new(context, unwind::UNW_FLAG_UHANDLER);
     while let Some((mut frame_context, function, info)) = frames.next(co.emu())? {
@@ -227,7 +242,8 @@ async fn unwind_to(
                 emu.mem_write(record, &fields.get_bytes())?;
             }
             emu.mem_write(unwound, &frame_context.get_bytes())?;
-            let data = dispatcher_context(&function, &frame_context, &info, unwound, target_ip);
+            let data =
+                dispatcher_context(&function, &frame_context, &info, unwound, target_ip, frames.scope_index);
             emu.mem_write(dispatcher, &data)?;
             co.guest_call(info.handler, &[record, info.establisher_frame, unwound, dispatcher]).await;
         }

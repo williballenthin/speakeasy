@@ -23,7 +23,6 @@ pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_BUFFER_OVERFLOW: u32 = 111;
 pub const ERROR_NEGATIVE_SEEK: u32 = 131;
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-pub const ERROR_INVALID_SID: u32 = 1337;
 pub const ERROR_INVALID_LEVEL: u32 = 124;
 pub const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub const ERROR_PROC_NOT_FOUND: u32 = 127;
@@ -36,6 +35,11 @@ pub const ERROR_MR_MID_NOT_FOUND: u32 = 317;
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 pub const ERROR_NOACCESS: u32 = 998;
 pub const ERROR_INVALID_FLAGS: u32 = 1004;
+pub const ERROR_SERVICE_EXISTS: u32 = 1073;
+pub const ERROR_BAD_DEVICE: u32 = 1200;
+pub const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313;
+pub const ERROR_NONE_MAPPED: u32 = 1332;
+pub const ERROR_INVALID_SID: u32 = 1337;
 pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 pub const ERROR_INVALID_GW_COMMAND: u32 = 1418;
 pub const ERROR_INVALID_THREAD_ID: u32 = 1444;
@@ -291,38 +295,26 @@ emu_struct! {
 }
 
 /// Build the SID of a string such as `S-1-5-18`.
+///
+/// # Errors
+/// `Value`: if the text is not a SID.
 pub fn convert_sid_str_to_struct(ptr_size: usize, sid_str: &str) -> Result<SID> {
-    let mut sid_elements: Vec<&str> = sid_str.split('-').collect();
-    let Some(prefix) = sid_elements.iter().position(|element| *element == "S") else {
-        bail!(Value, "list.remove(x): x not in list");
+    let numbers: Option<Vec<u64>> =
+        sid_str.strip_prefix("S-").and_then(|text| text.split('-').map(|part| part.parse().ok()).collect());
+    let Some([revision @ 1, authority @ 0..=0xffff_ffff_ffff, sub_authorities @ ..]) = numbers.as_deref()
+    else {
+        bail!(Value, "{sid_str:?} is not a SID");
     };
-    sid_elements.remove(prefix);
-    let Some(sub_authority_count) = sid_elements.len().checked_sub(2) else {
-        bail!(Value, "Array length must be >= 0");
-    };
-
-    let mut sid_struct = SID::new(ptr_size, sub_authority_count);
-    sid_struct.Revision = parse_sid_number(sid_elements[0])? as u8;
-    sid_struct.SubAuthorityCount = sub_authority_count as u8;
-    let authority = parse_sid_number(sid_elements[1])?;
-    if authority >> 48 != 0 {
-        bail!(Value, "int too big to convert");
-    }
-    sid_struct.IdentifierAuthority = authority.to_be_bytes()[10..].to_vec();
-    for (sub_authority, element) in sid_struct.SubAuthority.iter_mut().zip(&sid_elements[2..]) {
-        *sub_authority = parse_sid_number(element)? as u32;
+    if sub_authorities.len() > 15 || sub_authorities.iter().any(|number| *number > u32::MAX.into()) {
+        bail!(Value, "{sid_str:?} is not a SID");
     }
 
+    let mut sid_struct = SID::new(ptr_size, sub_authorities.len());
+    sid_struct.Revision = *revision as u8;
+    sid_struct.SubAuthorityCount = sub_authorities.len() as u8;
+    sid_struct.IdentifierAuthority = authority.to_be_bytes()[2..].to_vec();
+    for (sub_authority, number) in sid_struct.SubAuthority.iter_mut().zip(sub_authorities) {
+        *sub_authority = *number as u32;
+    }
     Ok(sid_struct)
-}
-
-fn parse_sid_number(text: &str) -> Result<u128> {
-    let digits = text.trim();
-    let digits = digits.strip_prefix('+').unwrap_or(digits);
-    let is_number =
-        digits.split('_').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()));
-    match digits.replace('_', "").parse() {
-        Ok(number) if is_number => Ok(number),
-        _ => bail!(Value, "invalid literal for int() with base 10: '{text}'"),
-    }
 }

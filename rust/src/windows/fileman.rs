@@ -64,6 +64,8 @@ pub struct MapView {
     pub size: u64,
     pub protect: u32,
     pub process: Option<Shared<Process>>,
+    /// The data of the view when it was last the same as the data of the other views.
+    synced: Vec<u8>,
 }
 
 pub fn get_object_name_key(name: &str) -> String {
@@ -92,8 +94,65 @@ impl FileMap {
     }
 
     pub fn add_view(&mut self, base: u64, offset: u64, size: u64, protect: u32) {
-        self.views.insert(base, MapView { base, offset, size, protect, process: None });
+        let view = MapView { base, offset, size, protect, process: None, synced: Vec::new() };
+        self.views.insert(base, view);
     }
+}
+
+/// Get the views of a mapping that show writes through the other views.
+fn get_shared_views(emu: &WindowsEmulator, mapping: &Shared<FileMap>) -> Vec<MapView> {
+    let is_shared = |view: &&MapView| {
+        emu.get_address_map(view.base).is_some_and(|map| {
+            let map = map.borrow();
+            map.shared && map.base == view.base && map.size >= view.size
+        })
+    };
+    mapping.borrow().views.values().filter(is_shared).cloned().collect()
+}
+
+/// Write data at an offset of a section through each shared view that shows the offset.
+fn write_section(
+    emu: &mut WindowsEmulator,
+    mapping: &Shared<FileMap>,
+    offset: u64,
+    data: &[u8],
+) -> Result<()> {
+    let end = offset.saturating_add(data.len() as u64);
+    for view in get_shared_views(emu, mapping) {
+        let (low, high) = (offset.max(view.offset), end.min(view.offset.saturating_add(view.size)));
+        if low < high {
+            let data = &data[(low - offset) as usize..(high - offset) as usize];
+            let position = low - view.offset;
+            emu.mem_write(view.base + position, data)?;
+            let synced = &mut mapping.borrow_mut().views[&view.base].synced;
+            if !synced.is_empty() {
+                synced[position as usize..][..data.len()].copy_from_slice(data);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy the writes of the guest in each shared view of a mapping to the other views.
+///
+/// Each view has its own memory in the emulator, so the guest does not see its write in the other views before this copy.
+fn sync_views(emu: &mut WindowsEmulator, mapping: &Shared<FileMap>) -> Result<()> {
+    let views = get_shared_views(emu, mapping);
+    if views.len() < 2 {
+        return Ok(());
+    }
+    // The offsets in the section and the data of the writes
+    let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+    for view in &views {
+        let data = emu.mem_read(view.base, view.size as usize)?;
+        let is_changed = |index: &usize| view.synced.get(*index).is_some_and(|byte| *byte != data[*index]);
+        let mut position = 0;
+        while let Some(start) = (position..data.len()).find(is_changed) {
+            position = (start..data.len()).find(|index| !is_changed(index)).unwrap_or(data.len());
+            writes.push((view.offset + start as u64, data[start..position].to_vec()));
+        }
+    }
+    writes.iter().try_for_each(|(offset, data)| write_section(emu, mapping, *offset, data))
 }
 
 /// The parameters of a named pipe.
@@ -284,23 +343,30 @@ impl File {
 
     /// Get the initial data of the file from its config entry: a host file, a byte fill, or no data.
     fn handle_file_data(&self) -> Result<Vec<u8>> {
-        let Some(config) = &self.config else { return Ok(Vec::new()) };
-        if let Some(path) = config.path().filter(|path| !path.is_empty()) {
-            return read_config_file(path);
-        }
-        let Some(fill) = config.byte_fill() else { return Ok(Vec::new()) };
-        let digits = fill.byte.trim_start_matches("0x").trim_start_matches("0X");
-        let Ok(byte) = u8::from_str_radix(digits, 16) else {
-            bail!(Value, "the fill byte {:?} is not a hex byte", fill.byte);
-        };
-        let mut data = Vec::new();
-        let size = usize::try_from(fill.size).unwrap_or(usize::MAX);
-        if data.try_reserve_exact(size).is_err() {
-            bail!(Value, "MemoryError");
-        }
-        data.resize(size, byte);
-        Ok(data)
+        self.config.as_ref().map_or_else(|| Ok(Vec::new()), read_entry_data)
     }
+}
+
+/// Read the data of a config entry: a host file, a byte fill, or no data.
+///
+/// # Errors
+/// `Value`: if the host file is not readable, or if there is not enough memory for the byte fill.
+pub fn read_entry_data(entry: &FileEntry) -> Result<Vec<u8>> {
+    if let Some(path) = entry.path().filter(|path| !path.is_empty()) {
+        return read_config_file(path);
+    }
+    let Some(fill) = entry.byte_fill() else { return Ok(Vec::new()) };
+    let digits = fill.byte.trim_start_matches("0x").trim_start_matches("0X");
+    let Ok(byte) = u8::from_str_radix(digits, 16) else {
+        bail!(Value, "the fill byte {:?} is not a hex byte", fill.byte);
+    };
+    let mut data = Vec::new();
+    let size = usize::try_from(fill.size).unwrap_or(usize::MAX);
+    if data.try_reserve_exact(size).is_err() {
+        bail!(Value, "not enough memory for a byte_fill of {size} bytes");
+    }
+    data.resize(size, byte);
+    Ok(data)
 }
 
 /// The emulated files, mappings and directories.
@@ -325,11 +391,9 @@ pub struct FileManager {
 }
 
 impl FileManager {
-    /// # Errors
-    /// `EmuError::Value` if the command line of the config has no closing quotation or no program name.
     pub fn new(config: Rc<SpeakeasyConfig>) -> Result<Self> {
         let cmdline = config.process.command_line.as_deref().unwrap_or_default();
-        let emulated_binname = split_command_line(cmdline).into_iter().next().unwrap_or_default();
+        let emulated_binname = split_command_line(cmdline.trim_start()).swap_remove(0);
 
         let full_path_entries: Vec<&FileEntryFullPath> = config
             .filesystem
@@ -442,6 +506,59 @@ impl FileManager {
         };
         let mapping = emu.fileman.mappings.iter().find(has_name)?.clone();
         Some(emu.new_handle(Object::FileMap(mapping)))
+    }
+
+    /// Add a view of a mapping at mapped memory, with the data of the shared views that show the same bytes.
+    pub fn add_view(
+        emu: &mut WindowsEmulator,
+        mapping: &Shared<FileMap>,
+        base: u64,
+        offset: u64,
+        size: u64,
+        protect: u32,
+    ) -> Result<()> {
+        sync_views(emu, mapping)?;
+        for view in get_shared_views(emu, mapping) {
+            let (low, high) = (
+                offset.max(view.offset),
+                offset.saturating_add(size).min(view.offset.saturating_add(view.size)),
+            );
+            if low < high {
+                let data = emu.mem_read(view.base + (low - view.offset), (high - low) as usize)?;
+                emu.mem_write(base + (low - offset), &data)?;
+            }
+        }
+        mapping.borrow_mut().add_view(base, offset, size, protect);
+        let views = get_shared_views(emu, mapping);
+        if views.len() > 1 {
+            for view in views {
+                let data = emu.mem_read(view.base, view.size as usize)?;
+                mapping.borrow_mut().views[&view.base].synced = data;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the view at the base address from its mapping. The memory stays mapped.
+    pub fn remove_view(emu: &mut WindowsEmulator, base: u64) -> Result<()> {
+        if let Some(mapping) = emu.fileman.get_mapping_from_addr(base) {
+            sync_views(emu, &mapping)?;
+            mapping.borrow_mut().views.shift_remove(&base);
+        }
+        Ok(())
+    }
+
+    /// Write data to a view of a shared file mapping and to each other view that shows the same bytes. Do nothing if no
+    /// shared view starts at `base`.
+    pub fn write_view(emu: &mut WindowsEmulator, base: u64, position: u64, data: &[u8]) -> Result<()> {
+        let Some(mapping) = emu.fileman.get_mapping_from_addr(base) else { return Ok(()) };
+        let offset = mapping.borrow().views[&base].offset;
+        write_section(emu, &mapping, offset.saturating_add(position), data)
+    }
+
+    /// Copy the writes of the guest in each shared view to the other views of the same mapping.
+    pub fn sync_mappings(emu: &mut WindowsEmulator) -> Result<()> {
+        emu.fileman.mappings.clone().iter().try_for_each(|mapping| sync_views(emu, mapping))
     }
 
     /// Get the mapping that has a view with the base address.

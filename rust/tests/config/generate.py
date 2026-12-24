@@ -33,7 +33,7 @@ VALID = [
     {"system": {"os_ver": {"name": "windows", "major": 10, "minor": None}, "hostname": "h", "domain": None}},
     {"system": {"start_time": "2026-10-31T15:15:00+02:00", "random_seed": -5}},
     {"system": {"drives": [{"root_path": "C:\\", "drive_type": "DRIVE_FIXED"}, {}], "symlinks": []}},
-    {"user": {"name": "\u00e9", "admin": False, "sid": "S-1"}},
+    {"user": {"name": "\u00e9", "admin": False, "sid": "S-1-5-21-1-2-3-1001"}},
     {"process": {"command_line": "a.exe b", "current_dir": "c:\\"}},
     {"process": {"env": {"A": "1", "b": "2", "a": "3"}}},
     {"processes": [PROCESS, PROCESS | {"base_addr": "0x7C000000", "pid": 3, "is_main_exe": True, "session": 1}]},
@@ -45,7 +45,7 @@ VALID = [
     {"filesystem": {"files": [{"mode": "default", "path": None, "byte_fill": {"byte": "fF", "size": "0x10"}}]}},
     make_registry(VALUE, VALUE | {"type": "REG_QWORD", "data": "0x10"}, VALUE | {"type": "REG_SZ", "data": "z"}),
     {"registry": {"keys": [{"path": "a"}]}},
-    {"network": {"dns": {"names": {"A.example": "10.0.0.1"}, "txt": [{"path": "a"}]}, "adapters": [ADAPTER]}},
+    {"network": {"dns": {"names": {"a.example": "10.0.0.1"}, "txt": [{"path": "a"}]}, "adapters": [ADAPTER]}},
     {"network": {"http": {"responses": [{"verb": "POST", "files": [EXT]}, {}]}, "winsock": {"responses": []}}},
 ]
 

@@ -1,10 +1,12 @@
 //! Call API handlers with the steps of `scenarios.json.gz`, and compare the results with `results.json.gz`, the results
 //! of the Python version. `generate.py` writes both files.
 //!
-//! `windows_results.json` has the steps for which a handler follows Windows and the Python version does not, for example
-//! the pictures of GetDateFormat. It gives the fields of the results that are different, or all events of a scenario.
-use std::{fs, path::Path};
+//! `overrides.json` has the results that follow Windows where the Python version does not: for a scenario, the results by
+//! step and the events. `UPDATE_OVERRIDES=1 cargo test --test handlers` writes the current differences to the file.
+//! Review each change of the file.
+use std::{collections::BTreeMap, env, fs, path::Path, sync::Mutex};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[path = "../common/fixtures.rs"]
@@ -26,59 +28,77 @@ fn normalize(value: &mut Value) {
     }
 }
 
-/// Change the fields of `target` to the ones of `changes`. A null removes a field.
-fn apply_changes(target: &mut Value, changes: &Value) {
-    let Value::Object(changes) = changes else {
-        *target = changes.clone();
-        return;
-    };
-    if !target.is_object() {
-        *target = json!({});
-    }
-    let fields = target.as_object_mut().unwrap();
-    for (key, change) in changes {
-        if change.is_null() {
-            fields.remove(key);
-        } else {
-            apply_changes(fields.entry(key).or_insert(Value::Null), change);
-        }
-    }
+/// The results of a scenario that are different from those of the Python version.
+#[derive(Default, Deserialize, Serialize)]
+struct Override {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    results: BTreeMap<usize, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    events: Option<Value>,
 }
 
-/// Get the first difference of each step and of the events. `changes` are the entries of `windows_results.json` for the
-/// scenario.
-fn check_scenario(scenario: &Value, expected: &Value, changes: &[&Value]) -> Vec<String> {
+/// Run a scenario, and get the results that are different from those of the Python version, and the descriptions of the
+/// results that are different from both the override and the result of the Python version.
+fn check_scenario(scenario: &Value, expected: &Value, known: &Override) -> (Override, Vec<String>) {
     let sample = scenario["sample"].as_str().unwrap();
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("handlers").join(sample);
     let (results, mut events) = session::run_scenario(scenario, path.to_str().unwrap());
     let expected_results = expected["results"].as_array().unwrap();
     assert_eq!(results.len(), expected_results.len());
+
+    let mut found = Override::default();
     let mut differences = Vec::new();
     for ((index, mut actual), expected) in results.into_iter().zip(expected_results) {
         normalize(&mut actual);
-        let mut expected = expected.clone();
-        if let Some(change) = changes.iter().find(|change| change["step"] == index) {
-            apply_changes(&mut expected, &change["changes"]);
-        }
-        if let Some(text) = fixtures::find_difference(&expected, &actual) {
+        let known_result = known.results.get(&index);
+        if let Some(text) = fixtures::find_difference(known_result.unwrap_or(expected), &actual) {
             differences.push(format!("{sample}, step {index} {}: {text}", scenario["steps"][index]));
+        }
+        if *expected != actual {
+            found.results.insert(index, actual);
+        } else if known_result.is_some() {
+            differences
+                .push(format!("{sample}, step {index}: the override is the result of the Python version"));
         }
     }
     normalize(&mut events);
-    let expected_events =
-        changes.iter().find_map(|change| change.get("events")).unwrap_or(&expected["events"]);
-    if let Some(text) = fixtures::find_difference(expected_events, &events) {
+    if let Some(text) =
+        fixtures::find_difference(known.events.as_ref().unwrap_or(&expected["events"]), &events)
+    {
         differences.push(format!("{sample}, events{text}"));
     }
-    differences
+    if expected["events"] != events {
+        found.events = Some(events);
+    } else if known.events.is_some() {
+        differences.push(format!("{sample}, events: the override has the events of the Python version"));
+    }
+    (found, differences)
+}
+
+/// Write the overrides, with one result on each line.
+fn write_overrides(path: &Path, overrides: &BTreeMap<usize, Override>) {
+    let scenarios = overrides.iter().map(|(scenario, item)| {
+        let mut lines = Vec::new();
+        if !item.results.is_empty() {
+            let results = item.results.iter().map(|(step, value)| format!("   \"{step}\": {value}"));
+            lines.push(format!("  \"results\": {{\n{}\n  }}", results.collect::<Vec<_>>().join(",\n")));
+        }
+        if let Some(events) = &item.events {
+            lines.push(format!("  \"events\": {events}"));
+        }
+        format!(" \"{scenario}\": {{\n{}\n }}", lines.join(",\n"))
+    });
+    fs::write(path, format!("{{\n{}\n}}\n", scenarios.collect::<Vec<_>>().join(",\n"))).unwrap();
 }
 
 #[test]
-fn the_handlers_give_the_results_of_the_python_version() {
+fn the_handlers_give_the_expected_results() {
     let scenarios = fixtures::read_fixture("handlers/scenarios.json.gz");
     let expected = fixtures::read_fixture("handlers/results.json.gz");
     assert_eq!(scenarios.len(), expected.len());
-    let changes: Vec<Value> = serde_json::from_str(include_str!("windows_results.json")).unwrap();
+    let overrides_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/handlers/overrides.json");
+    let overrides: BTreeMap<usize, Override> =
+        serde_json::from_str(&fs::read_to_string(&overrides_path).unwrap()).unwrap();
 
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("handlers");
     fs::create_dir_all(&directory).unwrap();
@@ -89,11 +109,20 @@ fn the_handlers_give_the_results_of_the_python_version() {
         }
     }
 
+    let no_override = Override::default();
+    let found = Mutex::new(BTreeMap::new());
     let differences = fixtures::run_parallel(scenarios.len(), |index| {
-        let changes: Vec<&Value> = changes.iter().filter(|change| change["scenario"] == index).collect();
-        let differences = check_scenario(&scenarios[index], &expected[index], &changes);
+        let known = overrides.get(&index).unwrap_or(&no_override);
+        let (item, differences) = check_scenario(&scenarios[index], &expected[index], known);
+        if !item.results.is_empty() || item.events.is_some() {
+            found.lock().unwrap().insert(index, item);
+        }
         (!differences.is_empty()).then(|| format!("scenario {index}: {}", differences.join("\n")))
     });
+    if env::var_os("UPDATE_OVERRIDES").is_some() {
+        write_overrides(&overrides_path, &found.into_inner().unwrap());
+        return;
+    }
     assert!(differences.is_empty(), "{} scenarios differ\n{}", differences.len(), differences.join("\n"));
 }
 

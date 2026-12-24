@@ -8,11 +8,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
-# implib ARCH DLL EXPORT...: write DLL_ARCH.lib. x86 stdcall exports end in @<argument bytes>.
+# implib ARCH DLL EXPORT...: write DLL_ARCH.lib. The suffix of DLL is .dll if it has none. x86 stdcall
+# exports end in @<argument bytes>.
 implib() {
     arch=$1 dll=$2
     shift 2
-    printf 'LIBRARY %s.dll\nEXPORTS\n' "$dll" > "${dll}_$arch.def"
+    case $dll in *.*) library=$dll ;; *) library=$dll.dll ;; esac
+    printf 'LIBRARY %s\nEXPORTS\n' "$library" > "${dll}_$arch.def"
     printf '%s\n' "$@" >> "${dll}_$arch.def"
     if [ "$arch" = x64 ]; then
         llvm-dlltool -m i386:x86-64 -d "${dll}_$arch.def" -l "${dll}_$arch.lib"
@@ -22,26 +24,29 @@ implib() {
 }
 
 # program SOURCE OUTPUT ARCH LINK_ARGUMENT...: compile SOURCE.c with the options in $cflags, link it,
-# and write OUTPUT_ARCH.exe.xz
+# and write OUTPUT_ARCH.exe.xz. The suffix is $suffix in place of exe if that is set.
 program() {
     source=$1 output=$2 arch=$3
     shift 3
+    file=${output}_$arch.${suffix:-exe}
     if [ "$arch" = x64 ]; then target=x86_64-pc-windows-msvc; else target=i686-pc-windows-msvc; fi
     clang-cl --target=$target /O1 /GS- /Oi- $cflags /c /Fo"${source}_$arch.obj" -- "$here/$source.c"
-    lld-link /brepro /nodefaultlib /entry:main /subsystem:console /out:"${output}_$arch.exe" "${source}_$arch.obj" "$@"
+    lld-link /brepro /nodefaultlib /entry:main /subsystem:console /out:"$file" "${source}_$arch.obj" "$@"
     if command -v xz >/dev/null; then
-        xz -9 -c "${output}_$arch.exe" > "$here/${output}_$arch.exe.xz"
+        xz -9 -c "$file" > "$here/$file.xz"
     else
         python3 -c 'import lzma, sys; sys.stdout.buffer.write(lzma.compress(open(sys.argv[1], "rb").read(), preset=9))' \
-            "${output}_$arch.exe" > "$here/${output}_$arch.exe.xz"
+            "$file" > "$here/$file.xz"
     fi
 }
 
 implib x64 KERNEL32 Sleep IsProcessorFeaturePresent CreateFileA WriteFile CloseHandle GetStdHandle GetLastError \
-    SetLastError
+    SetLastError RaiseException
+implib x64 ntdll __C_specific_handler
+implib x86 ntoskrnl.exe PsCreateSystemThread@28 PsTerminateSystemThread@4 KeGetCurrentIrql@0
 implib x86 KERNEL32 Sleep@4 IsProcessorFeaturePresent@4 CreateThread@24 ExitThread@4 GetExitCodeThread@8 CreateFileA@28 \
     WriteFile@20 CloseHandle@4 LocalAlloc@8 CreateProcessA@40 GetTickCount@0 GetStdHandle@4 GetLastError@0 SetLastError@4 \
-    SpeakeasyNoSuchExport@0
+    CreateFileMappingA@24 MapViewOfFile@20 UnmapViewOfFile@4 SpeakeasyNoSuchExport@0
 implib x64 bcrypt BCryptOpenAlgorithmProvider BCryptSetProperty BCryptGenerateSymmetricKey BCryptGetProperty \
     BCryptEncrypt BCryptDecrypt BCryptDestroyKey
 implib x86 bcrypt BCryptOpenAlgorithmProvider@16 BCryptSetProperty@20 BCryptGenerateSymmetricKey@28 BCryptGetProperty@24 \
@@ -77,3 +82,7 @@ program child child x86
 program child child_at_10000000 x86 /base:0x10000000
 program api_loop api_loop x86 KERNEL32_x86.lib
 program unknown_import unknown_import x86 KERNEL32_x86.lib
+program section_cases section_cases x86 KERNEL32_x86.lib
+program collided_unwind collided_unwind x64 KERNEL32_x64.lib ntdll_x64.lib
+suffix=sys
+program system_thread system_thread x86 ntoskrnl.exe_x86.lib /entry:DriverEntry /subsystem:native /driver

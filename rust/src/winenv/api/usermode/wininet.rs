@@ -24,6 +24,7 @@ use crate::{
 };
 
 const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006;
+
 /// Read a string argument, and show it as the display of the argument `name`. A NULL pointer gives `None`.
 pub(crate) fn read_string_arg(
     emu: &mut WindowsEmulator,
@@ -122,7 +123,7 @@ pub(crate) fn read_response(
     size: u64,
     bytes_read: u64,
 ) -> Result<()> {
-    let data = request.borrow_mut().read_response(size)?;
+    let data = request.borrow_mut().read_response(u64::from(size as u32))?;
 
     if buffer != 0 {
         api::mem_write(emu, buffer, &data)?;
@@ -215,7 +216,10 @@ impl Wininet {
         };
 
         let cw = ctx.get_char_width();
-        let server = read_string_arg(emu, ctx, "lpszServerName", cw, lpszServerName)?;
+        let Some(server) = read_string_arg(emu, ctx, "lpszServerName", cw, lpszServerName)? else {
+            emu.set_last_error(windefs::ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        };
         let user = read_string_arg(emu, ctx, "lpszUserName", cw, lpszUserName)?;
         let password = read_string_arg(emu, ctx, "lpszPassword", cw, lpszPassword)?;
 
@@ -310,11 +314,14 @@ impl Wininet {
 
         let headers = read_string_arg(emu, ctx, "lpszHeaders", ctx.get_char_width(), lpszHeaders)?;
 
-        let body =
-            if lpOptional != 0 { emu.mem_read(lpOptional, dwOptionalLength as usize)? } else { Vec::new() };
+        let body = if lpOptional != 0 {
+            emu.mem_read(lpOptional, dwOptionalLength as u32 as usize)?
+        } else {
+            Vec::new()
+        };
 
         let Some(req) = get_wininet::<Shared<WininetRequest>>(emu, hRequest)? else { return Ok(false) };
-        NetworkManager::send_request(emu, &req, headers.as_deref(), &body)?;
+        NetworkManager::send_request(emu, &req, headers.as_deref(), &body);
         Ok(true)
     }
 
@@ -418,7 +425,7 @@ impl Wininet {
         let (server, port) = (parts.host, port.into());
         let secure = parts.scheme.eq_ignore_ascii_case("https");
         let req =
-            NetworkManager::open_url(emu, &wini, &url, server, port, &headers, dwFlags, dwContext, secure)?;
+            NetworkManager::open_url(emu, &wini, &url, server, port, &headers, dwFlags, dwContext, secure);
         let hdl = req.borrow().get_handle();
         Ok(hdl)
     }

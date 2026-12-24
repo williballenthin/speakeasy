@@ -7,7 +7,6 @@ use speakeasy_macros::api_handler;
 use super::lznt1;
 
 use crate::{
-    bail,
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
@@ -250,11 +249,10 @@ fn show_tag(ctx: &ApiContext, tag: u64, slot: usize) -> Option<String> {
     text
 }
 
-fn get_driver(emu: &WindowsEmulator, address: u64) -> Result<Option<Shared<Driver>>> {
+fn get_driver(emu: &WindowsEmulator, address: u64) -> Option<Shared<Driver>> {
     match emu.get_object_from_addr(address) {
-        None => Ok(None),
-        Some(Object::Driver(driver)) => Ok(Some(driver)),
-        Some(object) => bail!(Value, "the object at 0x{address:x} is not a driver: {}", object.name()),
+        Some(Object::Driver(driver)) => Some(driver),
+        _ => None,
     }
 }
 
@@ -274,7 +272,7 @@ fn create_device(
         ctx.args.at(2).set_display(&name);
     }
 
-    let Some(driver) = get_driver(emu, DriverObject)? else {
+    let Some(driver) = get_driver(emu, DriverObject) else {
         return Ok(ddk::STATUS_INVALID_PARAMETER);
     };
 
@@ -292,39 +290,16 @@ fn create_device(
     Ok(ddk::STATUS_SUCCESS)
 }
 
-fn validate_kernel_mode(emu: &WindowsEmulator, attribute: &str) -> Result<()> {
-    if !emu.is_kernel_mode {
-        bail!(Value, "'Win32Emulator' object has no attribute '{attribute}'");
+/// Get the offset of the field `Process` in a KAPC_STATE. It comes after two LIST_ENTRY structs.
+fn get_apc_state_process_offset(emu: &WindowsEmulator) -> u64 {
+    4 * emu.ptr_size as u64
+}
+
+/// Make the process object at `address` the current process.
+fn attach_process(emu: &mut WindowsEmulator, address: u64) {
+    if let Some(Object::Process(process)) = emu.get_object_from_addr(address) {
+        emu.curr_process = Some(process);
     }
-    Ok(())
-}
-
-/// Get the IRQL.
-///
-/// # Errors
-/// `Value`: if the emulator runs in user mode.
-pub fn get_current_irql(emu: &WindowsEmulator) -> Result<u32> {
-    validate_kernel_mode(emu, "get_current_irql")?;
-    Ok(emu.kernel.irql)
-}
-
-fn set_current_irql(emu: &mut WindowsEmulator, irql: u32) -> Result<()> {
-    validate_kernel_mode(emu, "set_current_irql")?;
-    emu.kernel.irql = irql;
-    Ok(())
-}
-
-fn missing_attribute(attribute: &str) -> EmuError {
-    EmuError::Value(format!("'NoneType' object has no attribute '{attribute}'"))
-}
-
-fn write_handle(emu: &mut WindowsEmulator, address: u64, handle: Option<u64>) -> Result<()> {
-    api::write_ptr(emu, address, handle.ok_or_else(|| missing_attribute("to_bytes"))?)
-}
-
-/// Write the address of a kernel object. A token has no address.
-fn write_object_address(emu: &mut WindowsEmulator, address: u64, object: &Object) -> Result<()> {
-    write_handle(emu, address, Some(object.address()).filter(|address| *address != 0))
 }
 
 fn write_new_handle(emu: &mut WindowsEmulator, address: u64) -> Result<()> {
@@ -333,26 +308,6 @@ fn write_new_handle(emu: &mut WindowsEmulator, address: u64) -> Result<()> {
     }
     let handle = emu.handle_allocator.allocate_handle();
     api::write_ptr(emu, address, handle)
-}
-
-fn get_type_name(object: &Object) -> &'static str {
-    match object {
-        Object::Driver(_) => "Driver",
-        Object::Device(_) => "Device",
-        Object::FileObject(_) => "FileObject",
-        Object::Irp(_) => "Irp",
-        Object::Thread(_) => "Thread",
-        Object::Token(_) => "Token",
-        Object::Process(_) => "Process",
-        Object::Event(_) => "Event",
-        Object::Mutant(_) => "Mutant",
-        Object::Semaphore(_) => "Semaphore",
-        Object::File(_) => "File",
-        Object::FileMap(_) => "FileMap",
-        Object::RegKey(_) => "RegKey",
-        Object::Snapshot(_) => "Snapshot",
-        Object::IoCompletionPort(_) => "IoCompletionPort",
-    }
 }
 
 /// Get the major version, the minor version and the build number of the configured system.
@@ -777,7 +732,6 @@ impl Ntoskrnl {
         let &[SymbolicLinkName, DeviceName] = argv else { unreachable!() };
         let link_name = api::read_unicode_string(emu, SymbolicLinkName)?.replace('\0', "");
         let dev_name = api::read_unicode_string(emu, DeviceName)?.replace('\0', "");
-        validate_kernel_mode(emu, "add_symlink")?;
         emu.om.add_symlink(&link_name, &dev_name);
 
         ctx.args.at(0).set_display(link_name);
@@ -855,12 +809,11 @@ impl Ntoskrnl {
                             let module = module.borrow();
                             sm.Base = module.base;
                             sm.Size = module.image_size as u32;
-                            encode_ansi(&format!("\\??\\{}", module.emu_path))
+                            let mut name = encode_ansi(&format!("\\??\\{}", module.emu_path));
+                            name.truncate(sm.ImageName.len() - 1);
+                            name
                         };
-                        let Some(field) = sm.ImageName.get_mut(..image_name.len()) else {
-                            bail!(Value, "bytes too long ({}, maximum length 256)", image_name.len())
-                        };
-                        field.copy_from_slice(&image_name);
+                        sm.ImageName[..image_name.len()].copy_from_slice(&image_name);
                         sm.LoadCount = 1;
                         sm.Index = index as u16;
                         let separator = image_name.iter().rposition(|byte| *byte == b'\\');
@@ -1119,10 +1072,10 @@ impl Ntoskrnl {
         }
 
         let thread = emu.create_thread(StartRoutine, StartContext, process.as_ref(), None, false)?;
-        api::write_ptr(emu, ThreadHandle, thread.as_ref().map_or(0, |(handle, _)| *handle))?;
+        let Some((handle, thread)) = thread else { return Ok(ddk::STATUS_UNSUCCESSFUL) };
+        api::write_ptr(emu, ThreadHandle, handle)?;
 
         if ClientId != 0 {
-            let Some((_, thread)) = thread else { bail!(Value, "'NoneType' object has no attribute 'tid'") };
             let mut cid = ntos::CLIENT_ID::new(emu.ptr_size);
             cid.UniqueProcess = if ProcessHandle == 0 { 4 } else { 0 };
             cid.UniqueThread = thread.borrow().tid.into();
@@ -1207,7 +1160,6 @@ impl Ntoskrnl {
     #[apihook("IoAllocateIrp", argc = 2)]
     fn IoAllocateIrp(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[StackSize, _ChargeQuota] = argv else { unreachable!() };
-        validate_kernel_mode(emu, "new_irp")?;
         let irp = Irp::new(emu)?;
         ctx.args.at(0).set_display(format!("{:#x}", StackSize & 0xFF));
         Ok(irp.address)
@@ -1309,13 +1261,12 @@ impl Ntoskrnl {
     fn PsLookupProcessByProcessId(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[ProcessId, Process] = argv else { unreachable!() };
         let object = if ProcessId == 4 {
-            validate_kernel_mode(emu, "get_system_process")?;
-            Some(Object::Process(emu.get_system_process().ok_or_else(|| missing_attribute("address"))?))
+            emu.get_system_process().map(Object::Process)
         } else {
             emu.get_object_from_id(ProcessId)
         };
-        let Some(object) = object else { return Ok(ddk::STATUS_INVALID_CID) };
-        write_object_address(emu, Process, &object)?;
+        let Some(object @ Object::Process(_)) = object else { return Ok(ddk::STATUS_INVALID_CID) };
+        api::write_ptr(emu, Process, object.address())?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -1328,8 +1279,10 @@ impl Ntoskrnl {
         let Some(object) = emu.get_object_from_addr(Object) else {
             return Ok(ddk::STATUS_INVALID_PARAMETER);
         };
-        let handle = emu.get_object_handle(&object);
-        write_handle(emu, Handle, handle)?;
+        let Some(handle) = emu.get_object_handle(&object) else {
+            return Ok(ddk::STATUS_INVALID_PARAMETER);
+        };
+        api::write_ptr(emu, Handle, handle)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -1389,31 +1342,35 @@ impl Ntoskrnl {
     }
 
     // PPEB PsGetProcessPeb(PEPROCESS Process);
+    /// The result is NULL if `Process` is not the address of a process object.
     #[apihook("PsGetProcessPeb", argc = 1)]
     fn PsGetProcessPeb(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[Process] = argv else { unreachable!() };
         match emu.get_object_from_addr(Process) {
             Some(Object::Process(process)) if emu.is_kernel_mode => emu.get_process_peb(&process),
             Some(Object::Process(process)) => Ok(process.borrow().peb.address),
-            _ => Err(missing_attribute("peb_ldr_data")),
+            _ => Ok(0),
         }
     }
 
     // VOID KeStackAttachProcess(PRKPROCESS PROCESS, PRKAPC_STATE ApcState);
+    /// The handler writes only the `Process` field of the KAPC_STATE. The current process stays if `PROCESS` is not the
+    /// address of a process object.
     #[apihook("KeStackAttachProcess", argc = 2)]
     fn KeStackAttachProcess(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
-        let &[PROCESS, _ApcState] = argv else { unreachable!() };
-        emu.curr_process = match emu.get_object_from_addr(PROCESS) {
-            Some(Object::Process(process)) => Some(process),
-            _ => None,
-        };
+        let &[PROCESS, ApcState] = argv else { unreachable!() };
+        let previous = emu.get_current_process().map_or(0, |process| process.borrow().address);
+        api::write_ptr(emu, ApcState + get_apc_state_process_offset(emu), previous)?;
+        attach_process(emu, PROCESS);
         Ok(())
     }
 
     // VOID KeUnstackDetachProcess(PRKAPC_STATE ApcState);
-    /// Speakeasy does not save the process that KeStackAttachProcess replaced, so the attached process stays current.
     #[apihook("KeUnstackDetachProcess", argc = 1)]
-    fn KeUnstackDetachProcess(_emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<()> {
+    fn KeUnstackDetachProcess(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
+        let &[ApcState] = argv else { unreachable!() };
+        let process = emu.read_ptr(ApcState + get_apc_state_process_offset(emu))?;
+        attach_process(emu, process);
         Ok(())
     }
 
@@ -1550,11 +1507,11 @@ impl Ntoskrnl {
     fn PsLookupThreadByThreadId(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[ThreadId, Thread] = argv else { unreachable!() };
         match emu.get_object_from_id(ThreadId) {
-            Some(object) => {
-                write_object_address(emu, Thread, &object)?;
+            Some(object @ Object::Thread(_)) => {
+                api::write_ptr(emu, Thread, object.address())?;
                 Ok(ddk::STATUS_SUCCESS)
             }
-            None => {
+            _ => {
                 api::write_ptr(emu, Thread, 0)?;
                 Ok(ddk::STATUS_INVALID_PARAMETER)
             }
@@ -1597,10 +1554,31 @@ impl Ntoskrnl {
     //     PKAPC Apc, PKTHREAD Thread, KAPC_ENVIRONMENT Environment, PKKERNEL_ROUTINE KernelRoutine,
     //     PKRUNDOWN_ROUTINE RundownRoutine, PKNORMAL_ROUTINE NormalRoutine, KPROCESSOR_MODE ProcessorMode,
     //     PVOID NormalContext);
-    /// The handler does not write the KAPC.
     #[apihook("KeInitializeApc", argc = 8)]
-    fn KeInitializeApc(_emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<()> {
-        Ok(())
+    fn KeInitializeApc(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
+        /// The value of KOBJECTS for an APC.
+        const APC_OBJECT: u8 = 0x12;
+        const CURRENT_APC_ENVIRONMENT: u8 = 2;
+        let &[Apc, Thread, Environment, KernelRoutine, RundownRoutine, NormalRoutine, ApcMode, NormalContext] =
+            argv
+        else {
+            unreachable!()
+        };
+        let mut apc = ntos::KAPC::new(emu.ptr_size);
+        apc.Type = APC_OBJECT;
+        apc.Size = apc.sizeof() as u8;
+        apc.Thread = Thread;
+        apc.KernelRoutine = KernelRoutine;
+        apc.RundownRoutine = RundownRoutine;
+        apc.NormalRoutine = NormalRoutine;
+        // The current environment of a thread is the original one, which is 0.
+        apc.ApcStateIndex =
+            Some(Environment as u8).filter(|index| *index != CURRENT_APC_ENVIRONMENT).unwrap_or(0);
+        if NormalRoutine != 0 {
+            apc.ApcMode = ApcMode as u8;
+            apc.NormalContext = NormalContext;
+        }
+        write_struct(emu, Apc, &apc)
     }
 
     // PVOID MmMapLockedPagesSpecifyCache(
@@ -1642,7 +1620,7 @@ impl Ntoskrnl {
         let Some(object) = emu.get_object_from_name(&name) else {
             return Ok(ddk::STATUS_OBJECT_NAME_NOT_FOUND);
         };
-        write_object_address(emu, Object, &object)?;
+        api::write_ptr(emu, Object, object.address())?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -1656,20 +1634,25 @@ impl Ntoskrnl {
 
         let Some(object) = emu.get_object_from_name(&name) else { return Ok(ddk::STATUS_INVALID_PARAMETER) };
         let Object::Device(device) = &object else {
-            bail!(Value, "'{}' object has no attribute 'file_object'", get_type_name(&object))
+            return Ok(ddk::STATUS_OBJECT_TYPE_MISMATCH);
         };
         let file_object = device.borrow().file_object.as_ref().map(|file| file.borrow().address);
         if let Some(address) = file_object {
             api::write_ptr(emu, FileObject, address)?;
         }
-        write_object_address(emu, DeviceObject, &object)?;
+        api::write_ptr(emu, DeviceObject, object.address())?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
     // NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
     #[apihook("PsTerminateSystemThread", argc = 1)]
-    fn PsTerminateSystemThread(_emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        Ok(ddk::STATUS_SUCCESS)
+    fn PsTerminateSystemThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
+        let &[ExitStatus] = argv else { unreachable!() };
+        if let Some(thread) = emu.get_current_thread() {
+            thread.borrow_mut().exit_code = Some(ExitStatus);
+        }
+        emu.end_run(None, false);
+        Ok(())
     }
 
     // VOID IoRegisterBootDriverReinitialization(
@@ -1732,6 +1715,7 @@ impl Ntoskrnl {
     }
 
     // VOID RtlTimeToTimeFields(PLARGE_INTEGER Time, PTIME_FIELDS TimeFields);
+    /// The handler writes nothing for a time with the highest bit set, which is before 1601 as a signed value.
     #[apihook("RtlTimeToTimeFields", argc = 2)]
     pub fn RtlTimeToTimeFields(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[Time, TimeFields] = argv else { unreachable!() };
@@ -1750,6 +1734,7 @@ impl Ntoskrnl {
     }
 
     // VOID ExSystemTimeToLocalTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER LocalTime);
+    /// The time zone of the emulated system is UTC.
     #[apihook("ExSystemTimeToLocalTime", argc = 2)]
     fn ExSystemTimeToLocalTime(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[SystemTime, LocalTime] = argv else { unreachable!() };
@@ -1786,7 +1771,7 @@ impl Ntoskrnl {
     #[apihook("EtwRegister", argc = 4)]
     fn EtwRegister(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
         let &[ProviderId, _EnableCallback, _CallbackContext, _RegHandle] = argv else { unreachable!() };
-        let guid = convert_guid_bytes_to_str(&emu.mem_read(ProviderId, 16)?)?;
+        let guid = convert_guid_bytes_to_str(emu.mem_read_array(ProviderId)?);
         ctx.args.at(0).set_display(guid.trim_matches(['{', '}']).to_lowercase());
         Ok(ddk::STATUS_SUCCESS)
     }
@@ -1862,8 +1847,8 @@ impl Ntoskrnl {
             None => ddk::STATUS_OBJECT_NAME_NOT_FOUND,
             Some(object) => {
                 if EventHandle != 0 {
-                    let handle = emu.get_object_handle(&object);
-                    write_handle(emu, EventHandle, handle)?;
+                    let handle = emu.get_object_handle(&object).unwrap_or(0);
+                    api::write_ptr(emu, EventHandle, handle)?;
                 }
                 ddk::STATUS_SUCCESS
             }
@@ -2318,9 +2303,7 @@ impl Ntoskrnl {
     // PEPROCESS IoGetCurrentProcess();
     #[apihook("IoGetCurrentProcess", argc = 0)]
     fn IoGetCurrentProcess(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
-        let process = emu.get_current_process().ok_or_else(|| missing_attribute("address"))?;
-        let address = process.borrow().address;
-        Ok(address)
+        Ok(emu.get_current_process().map_or(0, |process| process.borrow().address))
     }
 
     // HANDLE PsGetCurrentProcessId();
@@ -2392,7 +2375,7 @@ impl Ntoskrnl {
     // KIRQL KeGetCurrentIrql();
     #[apihook("KeGetCurrentIrql", argc = 0)]
     fn KeGetCurrentIrql(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        get_current_irql(emu)
+        Ok(emu.kernel.irql)
     }
 
     // KIRQL KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock);
@@ -2402,9 +2385,7 @@ impl Ntoskrnl {
         _argv: &[u64],
         _ctx: &ApiContext,
     ) -> Result<u32> {
-        let irql = get_current_irql(emu)?;
-        set_current_irql(emu, ddk::DISPATCH_LEVEL)?;
-        Ok(irql)
+        Ok(std::mem::replace(&mut emu.kernel.irql, ddk::DISPATCH_LEVEL))
     }
 
     // VOID KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
@@ -2421,18 +2402,19 @@ impl Ntoskrnl {
     #[apihook("KeAcquireSpinLock", argc = 2)]
     fn KeAcquireSpinLock(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[_SpinLock, OldIrql] = argv else { unreachable!() };
-        let irql = get_current_irql(emu)?;
         if OldIrql != 0 {
-            api::mem_write(emu, OldIrql, &[irql as u8])?;
+            api::mem_write(emu, OldIrql, &[emu.kernel.irql as u8])?;
         }
-        set_current_irql(emu, ddk::DISPATCH_LEVEL)
+        emu.kernel.irql = ddk::DISPATCH_LEVEL;
+        Ok(())
     }
 
     // VOID KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL NewIrql);
     #[apihook("KeReleaseSpinLock", argc = 2)]
     fn KeReleaseSpinLock(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[_SpinLock, NewIrql] = argv else { unreachable!() };
-        set_current_irql(emu, NewIrql as u32 & 0xFF)
+        emu.kernel.irql = NewIrql as u32 & 0xFF;
+        Ok(())
     }
 
     // VOID MmUnlockPages(PMDL MemoryDescriptorList);
@@ -2555,13 +2537,19 @@ impl Ntoskrnl {
         };
         let value =
             RegistryManager::read_value(emu, &key, &name, 2, KeyHandle, KeyValueInformation, Some(Length))?;
-        let Some(value) = value else { return Ok(ddk::STATUS_INVALID_HANDLE) };
+        let Some(value) = value else { return Ok(ddk::STATUS_OBJECT_NAME_NOT_FOUND) };
         let (name, value_type, data) = {
             let value = value.borrow();
             (encode_utf16(value.get_name()), value.get_type(), value.get_bytes(2))
         };
         let info_class = to_u32(KeyValueInformationClass);
         let output = match info_class {
+            class::KeyValueBasicInformation => {
+                let mut basic = regdefs::KEY_VALUE_BASIC_INFORMATION::new(emu.ptr_size);
+                basic.Type = value_type;
+                basic.NameLength = name.len() as u32;
+                [basic.get_bytes(), name].concat()
+            }
             class::KeyValuePartialInformation => {
                 let mut partial = regdefs::KEY_VALUE_PARTIAL_INFORMATION::new(emu.ptr_size);
                 partial.Type = value_type;
@@ -2585,7 +2573,7 @@ impl Ntoskrnl {
                 }
                 [full.get_bytes(), name, padding, data].concat()
             }
-            _ => bail!(Api, "Unsupported information class: 0x{KeyValueInformationClass:x}"),
+            _ => return Ok(ddk::STATUS_INVALID_PARAMETER),
         };
         api::write_dword(emu, ResultLength, output.len() as u32)?;
         if output.len() as u64 > Length {
@@ -2699,7 +2687,7 @@ impl Ntoskrnl {
         let disposition = vec![disposition];
         if let Some(object) = emu.get_object_from_name(&name) {
             let handle = emu.get_object_handle(&object);
-            write_handle(emu, FileHandle, handle)?;
+            api::write_ptr(emu, FileHandle, handle.unwrap_or(0))?;
             FileManager::record_open(emu, &name, EventType::FileOpen, handle, disposition, access)?;
             return Ok(ddk::STATUS_SUCCESS);
         }
@@ -2711,20 +2699,22 @@ impl Ntoskrnl {
                 nt::FILE_SUPERSEDE | nt::FILE_OVERWRITE | nt::FILE_OVERWRITE_IF => Some(true),
                 nt::FILE_OPEN | nt::FILE_OPEN_IF => Some(false),
                 nt::FILE_CREATE => None,
-                _ => return write_handle(emu, FileHandle, Some(0)).map(|()| ddk::STATUS_SUCCESS),
+                _ => return Ok(ddk::STATUS_INVALID_PARAMETER),
             }
         } else {
             match CreateDisposition {
                 nt::FILE_SUPERSEDE | nt::FILE_CREATE | nt::FILE_OPEN_IF | nt::FILE_OVERWRITE_IF => Some(true),
                 nt::FILE_OPEN | nt::FILE_OVERWRITE => None,
-                _ => return write_handle(emu, FileHandle, Some(0)).map(|()| ddk::STATUS_SUCCESS),
+                _ => return Ok(ddk::STATUS_INVALID_PARAMETER),
             }
         };
         match create {
             Some(create) => {
                 let options = OpenOptions { create, disposition, access, ..Default::default() };
-                let handle = emu.file_open(path, options)?;
-                write_handle(emu, FileHandle, handle)?;
+                let Some(handle) = emu.file_open(path, options)? else {
+                    return Ok(ddk::STATUS_OBJECT_NAME_NOT_FOUND);
+                };
+                api::write_ptr(emu, FileHandle, handle)?;
                 Ok(ddk::STATUS_SUCCESS)
             }
             None => {
@@ -2913,6 +2903,7 @@ impl Ntoskrnl {
     }
 
     // NTSTATUS ZwUnmapViewOfSection(HANDLE ProcessHandle, PVOID BaseAddress);
+    /// The loader lists of the PEB keep the module of an image, as on Windows.
     #[apihook("ZwUnmapViewOfSection", argc = 2)]
     pub fn ZwUnmapViewOfSection(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[ProcessHandle, BaseAddress] = argv else { unreachable!() };
@@ -2924,6 +2915,7 @@ impl Ntoskrnl {
         }
         let base = emu.get_address_map(BaseAddress).map(|map| map.borrow().base);
         let Some(base) = base else { return Ok(ddk::STATUS_NOT_MAPPED_VIEW) };
+        FileManager::remove_view(emu, base)?;
         emu.mem_free(base)?;
         Ok(ddk::STATUS_SUCCESS)
     }
@@ -2949,89 +2941,70 @@ impl Ntoskrnl {
         else {
             unreachable!()
         };
-        let section = FileManager::get_mapping(emu, SectionHandle);
+        let Some(section) = FileManager::get_mapping(emu, SectionHandle) else {
+            return Ok(ddk::STATUS_INVALID_HANDLE);
+        };
         let Some(process) = emu.get_handle_object::<Shared<Process>>(ProcessHandle) else {
             return Ok(ddk::STATUS_INVALID_HANDLE);
         };
+        let PageProtection = PageProtection as u32;
 
         let offset = if SectionOffset != 0 { emu.read_u64(SectionOffset)? } else { 0 };
-        let mut bytes_to_map = if ViewSize != 0 { emu.read_ptr(ViewSize)? } else { 0 };
+        let mut size = if ViewSize != 0 { emu.read_ptr(ViewSize)? } else { 0 };
         let pref_address = emu.read_ptr(BaseAddress)?;
-        let access = api::win_perms_to_emu_perms(PageProtection as u32);
-        let Some(section) = section else { return Ok(ddk::STATUS_INVALID_HANDLE) };
-
-        let mut buf = pref_address;
-        let mut size = 0;
-        if pref_address == 0 {
-            let file = section.borrow().backed_file.clone();
-            let mut contents = None;
-            if let Some(file) = &file {
-                let mut data = file.borrow_mut().get_contents()?;
-                if bytes_to_map != 0 {
-                    let start = offset.min(data.len() as u64) as usize;
-                    let end = offset.saturating_add(bytes_to_map).min(data.len() as u64) as usize;
-                    data = data[start..end].to_vec();
-                }
-                bytes_to_map = data.len() as u64;
-                contents = Some(data);
-            } else if bytes_to_map == 0 {
-                bytes_to_map = section.borrow().size;
-            }
-
-            let base;
-            (base, size) = emu.get_valid_ranges(bytes_to_map, None, Some(ALLOCATION_GRANULARITY))?;
-            buf = emu.mem_map(
-                size,
-                MapOptions {
-                    base: Some(base),
-                    perms: access,
-                    shared: true,
-                    tag: file.as_ref().map(|_| "api"),
-                    process: Some(process.clone()),
-                    ..Default::default()
-                },
-            )?;
-            if file.is_some() {
-                section.borrow_mut().add_view(buf, offset, size, access);
-            }
-            let file_name = file.map(|file| {
-                let file_name = winpath::basename(&file.borrow().path).replace('.', "_");
-                format!("{file_name}.")
-            });
-            if let Some(map) = emu.get_address_map(buf) {
-                let file_name = file_name.unwrap_or_default();
-                map.borrow_mut().tag = Some(format!("api.ZwMapViewOfSection.{file_name}0x{buf:x}"));
-            }
-            if let Some(contents) = &contents {
-                api::mem_write(emu, buf, contents)?;
-            }
-            if ViewSize != 0 {
-                api::write_ptr(emu, ViewSize, size)?;
-            }
-            ctx.arg("BaseAddress").set_display(format!("{buf:#x}"));
-            ctx.arg("ViewSize").set_display(format!("{size:#x}"));
-            if contents.is_none() {
-                section.borrow_mut().add_view(buf, offset, size, access);
-            }
+        if pref_address % ALLOCATION_GRANULARITY != 0 {
+            return Ok(ddk::STATUS_MAPPED_ALIGNMENT);
         }
 
-        let mut rv = ddk::STATUS_INVALID_HANDLE;
-        if BaseAddress != 0 && buf != 0 {
-            rv = ddk::STATUS_SUCCESS;
-            api::write_ptr(emu, BaseAddress, buf)?;
-            if Some(&process) != emu.get_current_process().as_ref() {
-                process.borrow_mut().is_modified = true;
+        let file = section.borrow().backed_file.clone();
+        let mut data = Vec::new();
+        let mut file_name = String::new();
+        if let Some(file) = file {
+            data = file.borrow_mut().get_contents()?;
+            data.drain(..data.len().min(usize::try_from(offset).unwrap_or(usize::MAX)));
+            if size != 0 {
+                data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
             }
+            size = data.len() as u64;
+            file_name = winpath::basename(&file.borrow().path).replace('.', "_") + ".";
+        } else if size == 0 {
+            size = section.borrow().size.saturating_sub(offset);
         }
 
-        let views: Vec<_> = section.borrow().views.values().cloned().collect();
-        for view in views {
-            if view.base != buf && view.size == size && view.offset == offset {
-                let data = emu.mem_read(view.base, size as usize)?;
-                api::mem_write(emu, buf, &data)?;
-            }
+        let (base, size) = match kernel32::get_view_range(emu, size, pref_address) {
+            Err(EmuError::OutOfMemory(_)) => return Ok(ddk::STATUS_NO_MEMORY),
+            range => range?,
+        };
+        if base == 0 {
+            return Ok(ddk::STATUS_CONFLICTING_ADDRESSES);
         }
-        Ok(rv)
+        let is_copy = PageProtection
+            & (PAGE_PROTECTION_FLAGS::PAGE_WRITECOPY | PAGE_PROTECTION_FLAGS::PAGE_EXECUTE_WRITECOPY)
+            != 0;
+        let perms = api::win_perms_to_emu_perms(PageProtection);
+        emu.mem_map(
+            size,
+            MapOptions {
+                base: Some(base),
+                perms,
+                shared: !is_copy,
+                tag: Some(&format!("api.ZwMapViewOfSection.{file_name}0x{base:x}")),
+                process: Some(process.clone()),
+                ..Default::default()
+            },
+        )?;
+        emu.mem_write(base, &data)?;
+        FileManager::add_view(emu, &section, base, offset, size, perms)?;
+        ctx.arg("BaseAddress").set_display(format!("{base:#x}"));
+        ctx.arg("ViewSize").set_display(format!("{size:#x}"));
+        api::write_ptr(emu, BaseAddress, base)?;
+        if ViewSize != 0 {
+            api::write_ptr(emu, ViewSize, size)?;
+        }
+        if Some(&process) != emu.get_current_process().as_ref() {
+            process.borrow_mut().is_modified = true;
+        }
+        Ok(ddk::STATUS_SUCCESS)
     }
 
     // PVOID RtlCreateHeap(
@@ -3197,7 +3170,6 @@ impl Ntoskrnl {
         let InputBufferLength = InputBufferLength as u32;
         let OutputBufferLength = OutputBufferLength as u32;
 
-        validate_kernel_mode(emu, "new_irp")?;
         let mut irp = Irp::new(emu)?;
         let mut location = irp.get_next_stack_loc().clone();
         let major = if InternalDeviceIoControl & 0xFF != 0 {

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     emu_struct::EmuStruct,
     errors::Result,
     shared::Shared,
@@ -146,58 +145,38 @@ fn set_func_table(emu: &mut WindowsEmulator, address: u64) -> Result<Vec<u8>> {
 
 type UsbInterface = (usbdefs::USB_INTERFACE_DESCRIPTOR, Vec<usbdefs::USB_ENDPOINT_DESCRIPTOR>);
 
-/// Remove a USB descriptor from the start of `data`.
-///
-/// # Errors
-/// `Value`: if the data is smaller than the descriptor.
-fn take_descriptor<T: EmuStruct>(mut descriptor: T, get_length: fn(&T) -> u8, data: &mut &[u8]) -> Result<T> {
+/// Remove a USB descriptor from the start of `data`, or return `None` if the data is smaller than the descriptor.
+fn take_descriptor<T: EmuStruct>(mut descriptor: T, get_length: fn(&T) -> u8, data: &mut &[u8]) -> Option<T> {
     if data.len() < descriptor.sizeof() {
-        bail!(
-            Value,
-            "Buffer size too small ({} instead of at least {} bytes)",
-            data.len(),
-            descriptor.sizeof()
-        );
+        return None;
     }
     descriptor.cast(data);
     *data = &data[usize::from(get_length(&descriptor)).min(data.len())..];
-    Ok(descriptor)
+    Some(descriptor)
 }
 
-/// Get the interfaces and their endpoints from a USB configuration descriptor.
-///
-/// # Errors
-/// `Value`: if the descriptor ends before its last interface or endpoint.
-fn parse_usb_config(data: Option<&[u8]>) -> Result<Vec<UsbInterface>> {
+/// Get the interfaces and their endpoints from a USB configuration descriptor, up to the first incomplete descriptor.
+fn parse_usb_config(mut data: &[u8]) -> Vec<UsbInterface> {
     let mut interfaces = Vec::new();
-    let Some(mut data) = data.filter(|data| !data.is_empty()) else { return Ok(interfaces) };
-
-    let config = take_descriptor(usbdefs::USB_CONFIGURATION_DESCRIPTOR::new(0), |d| d.bLength, &mut data)?;
-
-    for _ in 0..config.bNumInterfaces {
-        let interface = take_descriptor(usbdefs::USB_INTERFACE_DESCRIPTOR::new(0), |d| d.bLength, &mut data)?;
-
-        let mut endpoints = Vec::new();
-        for _ in 0..interface.bNumEndpoints {
-            endpoints.push(take_descriptor(
-                usbdefs::USB_ENDPOINT_DESCRIPTOR::new(0),
-                |d| d.bLength,
-                &mut data,
-            )?);
-        }
-
+    let data = &mut data;
+    let config = take_descriptor(usbdefs::USB_CONFIGURATION_DESCRIPTOR::new(0), |d| d.bLength, data);
+    for _ in 0..config.map_or(0, |config| config.bNumInterfaces) {
+        let interface = take_descriptor(usbdefs::USB_INTERFACE_DESCRIPTOR::new(0), |d| d.bLength, data);
+        let Some(interface) = interface else { break };
+        let endpoints = (0..interface.bNumEndpoints)
+            .map_while(|_| take_descriptor(usbdefs::USB_ENDPOINT_DESCRIPTOR::new(0), |d| d.bLength, data))
+            .collect();
         interfaces.push((interface, endpoints));
     }
-
-    Ok(interfaces)
+    interfaces
 }
 
 /// Get the interfaces of the configuration that have the number of a WDF interface, and their endpoints.
-fn get_matching_interfaces(interface: &Shared<WdfUsbInterface>) -> Result<Vec<UsbInterface>> {
+fn get_matching_interfaces(interface: &Shared<WdfUsbInterface>) -> Vec<UsbInterface> {
     let interface = interface.borrow();
-    let mut interfaces = parse_usb_config(interface.config_desc.as_deref())?;
+    let mut interfaces = parse_usb_config(interface.config_desc.as_deref().unwrap_or_default());
     interfaces.retain(|(descriptor, _)| descriptor.bInterfaceNumber == interface.iface_index);
-    Ok(interfaces)
+    interfaces
 }
 
 fn get_pipe_type(endpoint: &usbdefs::USB_ENDPOINT_DESCRIPTOR) -> u32 {
@@ -690,7 +669,7 @@ impl Wdfldr {
         let &[_DriverGlobals, UsbInterface] = argv else { unreachable!() };
 
         let Some(uif) = get_object::<WdfUsbInterface>(emu, UsbInterface) else { return Ok(0) };
-        let interfaces = get_matching_interfaces(&uif)?;
+        let interfaces = get_matching_interfaces(&uif);
         Ok(interfaces.first().map_or(0, |(_, endpoints)| endpoints.len()))
     }
 
@@ -703,7 +682,7 @@ impl Wdfldr {
         let &[_DriverGlobals, UsbInterface] = argv else { unreachable!() };
 
         let Some(uif) = get_object::<WdfUsbInterface>(emu, UsbInterface) else { return Ok(0) };
-        Ok(get_matching_interfaces(&uif)?.len())
+        Ok(get_matching_interfaces(&uif).len())
     }
 
     #[apihook("WdfUsbTargetDeviceRetrieveInformation", argc = 3)]
@@ -736,7 +715,7 @@ impl Wdfldr {
 
         let Some(uif) = get_object::<WdfUsbInterface>(emu, UsbInterface) else { return Ok(0) };
 
-        for (_, endpoints) in get_matching_interfaces(&uif)? {
+        for (_, endpoints) in get_matching_interfaces(&uif) {
             let Some(endpoint) = endpoints.get(usize::from(index)) else { return Ok(0) };
             if PipeInfo != 0 {
                 write_pipe_information(emu, PipeInfo, endpoint)?;
@@ -757,7 +736,7 @@ impl Wdfldr {
 
         let Some(pipe) = get_object::<WdfUsbPipe>(emu, Pipe) else { return Ok(()) };
         let pipe = pipe.borrow();
-        let interfaces = get_matching_interfaces(&pipe.interface)?;
+        let interfaces = get_matching_interfaces(&pipe.interface);
 
         if PipeInformation != 0 {
             for (_, endpoints) in &interfaces {

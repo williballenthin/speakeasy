@@ -4,14 +4,25 @@ use std::{
     rc::Rc,
 };
 
-use common::{decode_hex, get_config};
+use common::{decode_hex, get_config, get_config_value};
+use serde_json::{Value, json};
 use speakeasy::{
     common::HookId,
+    config::SpeakeasyConfig,
+    profiler_events::AnyEvent,
+    report::{Report, RunReport},
     speakeasy::{DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
-    windows::winemu::ExitEvent,
+    windows::{
+        fileman::FileManager,
+        netman::NetworkManager,
+        winemu::{ExitEvent, WindowsEmulator},
+    },
 };
 
 mod common;
+#[allow(dead_code)]
+#[path = "common/fixtures.rs"]
+mod fixtures;
 
 type Calls = Rc<RefCell<Vec<(u64, u64)>>>;
 
@@ -451,4 +462,104 @@ fn a_hook_can_remove_itself() {
     hook.set(Some(id));
     run_code(&mut se, address, &decode_hex("9090c3"));
     assert_eq!(*calls.borrow(), [(address, 1)]);
+}
+
+/// Run a program of `tests/bins`.
+fn run_program(name: &str) -> Report {
+    let mut se = make_speakeasy(&[]);
+    let module = se.load_module(None, Some(fixtures::read_program(name)), Some(name)).unwrap();
+    se.run_module(&module, None).unwrap();
+    se.get_report().unwrap()
+}
+
+fn get_api_names(run: &RunReport) -> Vec<&str> {
+    let events = run.events.iter();
+    events
+        .filter_map(|event| if let AnyEvent::Api(event) = event { Some(&*event.api_name) } else { None })
+        .collect()
+}
+
+#[test]
+fn a_write_through_a_view_reaches_the_other_shared_views_of_the_section() {
+    let report = run_program("section_cases_x86.exe");
+    let values: Vec<_> = report.runs.iter().map(|run| run.return_value).collect();
+    assert_eq!(values, [Some(0x5678), Some(0x1234)]);
+}
+
+#[test]
+fn a_fault_in_a_finally_block_continues_the_unwind_after_its_scope() {
+    let report = run_program("collided_unwind_x64.exe");
+    assert_eq!(report.runs[0].return_value, Some(0x105));
+}
+
+#[test]
+fn a_system_thread_ends_at_its_termination_and_does_not_affect_later_runs() {
+    let report = run_program("system_thread_x86.sys");
+    let get_run = |kind: &str| report.runs.iter().find(|run| run.r#type.as_str() == kind).unwrap();
+    let thread = get_run("thread");
+    assert_eq!(get_api_names(thread), ["ntoskrnl.PsTerminateSystemThread"]);
+    let export = get_run("export");
+    assert_eq!(get_api_names(export), ["ntoskrnl.KeGetCurrentIrql"]);
+    let AnyEvent::Api(event) = &export.events[0] else { panic!("an API event") };
+    assert_eq!(event.pos.tid, 0);
+    let error = export.error.as_ref().unwrap();
+    assert_eq!((error.r#type.as_str(), error.address), ("invalid_read", Some(0x10)));
+}
+
+/// Start an emulator without a program, with `network` replaced in the config of the tests.
+fn with_network(network: Value, check: impl FnOnce(&mut WindowsEmulator)) {
+    let mut config = get_config_value();
+    for (key, value) in network.as_object().unwrap() {
+        config["network"][key] = value.clone();
+    }
+    let config = SpeakeasyConfig::from_json(config).unwrap();
+    let mut se = Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).unwrap();
+    se.load_shellcode(None, "x86", Some(vec![0xC3]), None).unwrap();
+    check(se.emu().unwrap());
+}
+
+#[test]
+fn a_dns_name_of_the_config_matches_in_any_case() {
+    with_network(json!({"dns": {"names": {"C2.Example.COM": "10.9.8.7"}}}), |emu| {
+        for name in ["c2.example.com", "C2.EXAMPLE.com"] {
+            assert_eq!(NetworkManager::name_lookup(emu, name).as_deref(), Some("10.9.8.7"));
+        }
+    });
+}
+
+#[test]
+fn an_http_response_uses_the_byte_fill_of_the_first_default_file_for_the_verb() {
+    let get_file = |byte: &str| json!({"mode": "default", "byte_fill": {"byte": byte, "size": 3}});
+    let responses = json!([
+        {"verb": "POST", "files": [get_file("0x11")]},
+        {"verb": "GET", "files": [get_file("0x22")]},
+        {"verb": "GET", "files": [get_file("0x33")]},
+    ]);
+    with_network(json!({"http": {"responses": responses}}), |emu| {
+        let instance = emu.netman.new_wininet_inst(None, 0, None, None, 0);
+        let request = NetworkManager::open_url(
+            emu,
+            &instance,
+            "http://example.com/a",
+            "example.com",
+            80,
+            "",
+            0,
+            0,
+            false,
+        );
+        assert_eq!(request.borrow_mut().read_response(100).unwrap(), [0x22; 3]);
+    });
+}
+
+#[test]
+fn the_program_name_of_an_unquoted_command_line_keeps_its_backslashes() {
+    let mut config = get_config_value();
+    config["process"]["command_line"] = json!("  C:\\tools\\sample.exe \"-a");
+    let config = SpeakeasyConfig::from_json(config).unwrap();
+    let mut se = Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).unwrap();
+    let name = "child_x86.exe";
+    let module = se.load_module(None, Some(fixtures::read_program(name)), Some(name)).unwrap();
+    se.run_module(&module, None).unwrap();
+    assert!(FileManager::is_image_alias(se.emu().unwrap(), "c:\\tools\\sample.exe"));
 }
