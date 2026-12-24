@@ -531,7 +531,7 @@ impl EmuEngine {
                 value,
             });
         }
-        if self.stops_at_accesses && index >= self.progress.announced {
+        if self.stops_at_accesses && !self.vm.is_quiet() && index >= self.progress.announced {
             self.progress.announced = index + 1;
             return Err(EngineExit::Access { is_write, address, size, value });
         }
@@ -739,17 +739,17 @@ impl EmuEngine {
         };
         match instruction {
             Interrupt(number) => {
-                self.set_pc(next);
+                self.move_pc(next);
                 return Err(EngineExit::Interrupt(number as u32));
             }
             Into => {
                 if self.read_flags() & 0x800 != 0 {
-                    self.set_pc(next);
+                    self.move_pc(next);
                     return Err(EngineExit::Interrupt(OVERFLOW));
                 }
             }
             Halt => {
-                self.set_pc(next);
+                self.move_pc(next);
                 return Err(EngineExit::Halt);
             }
             In(..) | Out(..) if decoded.is_repeated_string() && self.is_counter_zero(decoded) => {}

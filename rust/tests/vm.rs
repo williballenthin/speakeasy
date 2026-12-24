@@ -516,3 +516,24 @@ fn counts_an_instruction_that_the_owner_skips() {
     });
     assert_eq!(executions, BTreeMap::from([(0, 1), (1, 1), (2, 1)]));
 }
+
+#[test]
+fn copies_an_unaligned_buffer_with_a_page_of_zeros() {
+    const SIZE: usize = 0x4100;
+    let mut engine = EmuEngine::new(false).unwrap();
+    engine.mem_map(DATA, 0x6000, PERM_MEM_RW).unwrap();
+    let mut expected = vec![0; 0x6000];
+    for (offset, factor) in [(0xF80, 7), (0xF40, 13)] {
+        let mut data: Vec<u8> = (0..SIZE).map(|i| (i * factor) as u8 | 1).collect();
+        let zeros = 0x3000 - offset;
+        data[zeros..zeros + 0x1000].fill(0);
+        engine.mem_write(DATA + offset as u64, &data).unwrap();
+        expected[offset..offset + SIZE].copy_from_slice(&data);
+        let mut actual = vec![0xAA; SIZE];
+        engine.mem_read_into(DATA + offset as u64, &mut actual).unwrap();
+        assert!(actual == data, "the buffer at offset 0x{offset:x}");
+        let mut actual = vec![0xAA; 0x6000];
+        engine.mem_read_into(DATA, &mut actual).unwrap();
+        assert!(actual == expected, "all memory after the write at offset 0x{offset:x}");
+    }
+}

@@ -599,6 +599,12 @@ impl EmuEngine {
     }
 
     pub fn set_pc(&mut self, pc: u64) {
+        self.vm.end_quiet();
+        self.move_pc(pc);
+    }
+
+    /// Move the PC as the result of an instruction.
+    pub(super) fn move_pc(&mut self, pc: u64) {
         self.progress = Progress::default();
         self.vm.set_pc(if self.is_64bit { pc } else { pc & 0xFFFF_FFFF });
     }
@@ -673,7 +679,6 @@ impl EmuEngine {
         }
     }
 
-    /// Record a memory access of an instruction that `system` runs.
     /// Record an access that the caller causes. Unicorn reports these only between an exit and the next `resume`.
     pub(super) fn record_callback_access(&mut self, address: u64, is_write: bool) {
         if self.is_in_callback {
@@ -681,8 +686,9 @@ impl EmuEngine {
         }
     }
 
+    /// Record a memory access of an instruction that `system` runs.
     pub(super) fn record_access(&mut self, address: u64, is_write: bool) {
-        if self.vm.enable_trace {
+        if self.vm.enable_trace && !self.vm.is_quiet() {
             self.collect_accesses();
             if self.access_counts.is_empty() {
                 self.accesses.push((address, is_write));

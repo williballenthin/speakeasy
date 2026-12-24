@@ -235,6 +235,34 @@ def make_scenarios():
         code = "0f1107 f3a4 81c7fe0f0000 b102 4a 75f0 f4"
         scenario.write(0x73100, bytes.fromhex(code))
         scenario.run(start=0x73100)
+    # Unicorn does not report memory accesses from the second start of an instruction whose write is not aligned, until
+    # the next start of the emulation. All writes store the bytes of `nop` over `nop` instructions.
+    writes = {
+        "aligned": "890d20000100",
+        "byte": "880d21000100",
+        "word": "66890d21000100",
+        "word_in_dword": "66890d22000100",
+        "dword": "890d21000100",
+        "add": "8325 21000100 ff",
+        "mmx": "0f6f0e 0f7f0d24000100",
+        "sse": "0f100e 0f110d20000100",
+        "sse_unaligned": "0f100e 0f110d21000100",
+        "x87": "db2e db3d21000100",
+        "movsd": "a5",
+        "rep_movsd": "f3a5",
+        "push": "87fc 51 87fc",
+    }
+    ends = {"plain": "8b06f4", "undefined": "0f0b", "interrupt": "cc", "fault": "8b2d00000500"}
+    for name, write in writes.items():
+        for end, code in ends.items():
+            # <write>; mov eax, [esi]; push eax; <nops>; pop ebx; <end>
+            code = bytes.fromhex(write + "8b0650").ljust(0x30, b"\x90") + bytes.fromhex("5b" + code)
+            registers = {"EDI": CODE + (0x25 if name == "push" else 0x21), "ECX": 2 if name == "rep_movsd" else 0x90909090}
+            scenario = add(f"quiet_{name}_{end}", code.hex(), ESI=DATA, **registers)
+            scenario.write(DATA, b"\x90" * 0x20)
+            scenario.run()
+            # The second start shows the accesses again.
+            scenario.run(start=CODE + 8)
     # A loop that writes data next to its code.
     add("write_next_to_loop", "880f474975faf4", EDI=CODE + 0x800, ECX=300).run()
     # 1: xor byte [esi], 0x55; inc esi; dec ecx; jnz 1b; jmp decoded

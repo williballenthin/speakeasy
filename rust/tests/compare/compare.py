@@ -139,18 +139,22 @@ def read_baseline(baseline: Path, name: str) -> dict:
         return json.load(f)
 
 
-def compare_sample(command: list[str], sample: Path, baseline: Path, second: Path | None, timeout: float):
+def compare_sample(args: argparse.Namespace, sample: Path) -> tuple[Path, list[tuple[str, str]]]:
+    baseline, second = args.baseline, args.second_baseline
     meta = json.loads((baseline / f"{sample.name}.meta").read_text())
-    actual, error = run_sample(command, sample, timeout)
+    actual, error = run_sample(args.command.split(), sample, args.timeout)
+    if args.out and actual is not None:
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / f"{sample.name}.json").write_text(json.dumps(actual))
     if "report" not in meta:
-        return sample, [] if actual is None else [("baseline has no report", f"baseline exit {meta['exit']}")], actual
+        return sample, [] if actual is None else [("baseline has no report", f"baseline exit {meta['exit']}")]
     if actual is None:
-        return sample, [("no report", error)], None
+        return sample, [("no report", error)]
     expected = read_baseline(baseline, sample.name)
     differences = compare_reports(expected, actual)
     if differences and second and (second / f"{sample.name}.meta").exists():
         differences = compare_reports(*hide_varying(expected, read_baseline(second, sample.name), actual))
-    return sample, differences, actual
+    return sample, differences
 
 
 def main() -> int:
@@ -170,13 +174,9 @@ def main() -> int:
     groups = collections.defaultdict(list)
     equal = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        command, baselines = args.command.split(), (args.baseline, args.second_baseline)
-        jobs = [pool.submit(compare_sample, command, s, *baselines, args.timeout) for s in samples]
+        jobs = [pool.submit(compare_sample, args, sample) for sample in samples]
         for job in concurrent.futures.as_completed(jobs):
-            sample, differences, actual = job.result()
-            if args.out and actual is not None:
-                args.out.mkdir(parents=True, exist_ok=True)
-                (args.out / f"{sample.name}.json").write_text(json.dumps(actual))
+            sample, differences = job.result()
             equal += not differences
             for group, text in differences:
                 print(f"{sample.name[:16]} {text}")

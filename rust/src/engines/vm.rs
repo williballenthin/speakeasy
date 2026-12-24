@@ -227,6 +227,10 @@ pub struct Vm {
     ram_layout: Rc<RefCell<RamLayout>>,
     /// The start and the exclusive end of blocks that write to memory, as Unicorn builds them.
     write_ranges: Rc<RefCell<Vec<(u64, u64)>>>,
+    /// The position in the memory trace after which the owner does not see the accesses, see `start_again`.
+    quiet_from: Option<u64>,
+    /// Whether the instruction that runs is one that started again.
+    has_started_again: bool,
     /// The ranges, with inclusive ends, of code that must not run before the owner looks at it.
     watched_code: Vec<(u64, u64)>,
     watched_writes: Vec<(u64, u64)>,
@@ -360,6 +364,8 @@ impl Vm {
             own_block_hook,
             ram_layout,
             write_ranges,
+            quiet_from: None,
+            has_started_again: false,
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
             executable_pages: BTreeSet::new(),
@@ -382,6 +388,19 @@ impl Vm {
     pub fn set_pc(&mut self, pc: u64) {
         self.suspended = None;
         self.cpu.write_pc(pc);
+    }
+
+    /// Whether the owner does not see the memory accesses.
+    pub fn is_quiet(&self) -> bool {
+        self.quiet_from.is_some()
+    }
+
+    /// Show the memory accesses to the owner again.
+    pub fn end_quiet(&mut self) {
+        if let Some(position) = self.quiet_from.take() {
+            let end = self.cpu.read_var::<u64>(self.registers.position);
+            self.cpu.write_var(self.registers.position, position.min(end));
+        }
     }
 
     /// Forget the rest of an instruction that stopped before its end, so that it runs again from the start.
@@ -453,6 +472,7 @@ impl Vm {
     /// If `stops_at_accesses` is set, stop before each memory access of the instruction. The next step continues with
     /// the access.
     pub fn step(&mut self, stops_at_accesses: bool) -> VmExit {
+        let stops_at_accesses = stops_at_accesses && !self.is_quiet();
         let exit = if let Some(suspended) = self.suspended.take() {
             self.cpu.update_fuel(0);
             self.resume(suspended, stops_at_accesses)
@@ -731,6 +751,9 @@ impl Vm {
     }
 
     /// Count an instruction and its accesses a second time, and end it. `offset` is before the operation that writes.
+    ///
+    /// If the write is not aligned, Unicorn does not call the hooks for memory accesses from the second start of the
+    /// instruction to the next start of the emulation.
     fn start_again(&mut self, block: usize, offset: usize, instruction: u64) -> Option<VmExit> {
         let instructions = &self.code.blocks[block].pcode.instructions;
         let access = self.get_access(&instructions[offset + 1]).expect("the hook is before a write");
@@ -740,7 +763,9 @@ impl Vm {
             self.ram_layout.borrow().is_write_to_code(*address, *size, range.0, range.1)
         });
         self.suspend(block, offset + 1);
+        let mut stops_at_accesses = self.stops_at_accesses;
         if let Some((address, size, _)) = part
+            && !self.has_started_again
             && self.can_access(address, true)
             && self.can_access(address.wrapping_add(size as u64 - 1), true)
         {
@@ -758,12 +783,18 @@ impl Vm {
                 trace[position - 8] &= !(TRACE_TWICE as u8);
             }
             self.cpu.write_var::<u64>(self.registers.position, (position + entries.len()) as u64);
+            if !address.is_multiple_of(size as u64) {
+                self.quiet_from.get_or_insert(position as u64);
+                stops_at_accesses = false;
+            }
             self.cpu.fuel.remaining -= 1;
             self.dropped_executions.push((Box::new([instruction]), 1));
         }
         let suspended = self.suspended.take().expect("the instruction was just suspended");
         let fuel = std::mem::replace(&mut self.cpu.fuel.remaining, 0);
-        let exit = self.resume(suspended, self.stops_at_accesses);
+        let is_nested = std::mem::replace(&mut self.has_started_again, true);
+        let exit = self.resume(suspended, stops_at_accesses);
+        self.has_started_again = is_nested;
         self.cpu.fuel.remaining = fuel;
         exit.filter(|exit| *exit != VmExit::Fuel)
     }
@@ -783,7 +814,9 @@ impl Vm {
             if !access.is_write {
                 return Some(VmExit::Unsupported(code as u32));
             }
-            if self.watched_writes.iter().any(|(begin, end)| *begin <= last && address <= *end) {
+            if !self.is_quiet()
+                && self.watched_writes.iter().any(|(begin, end)| *begin <= last && address <= *end)
+            {
                 return Some(VmExit::WatchedWrite { address, size: access.size });
             }
             // The write changes code. Drop the translation, end the instruction, and look the next code up again.
@@ -1296,8 +1329,9 @@ impl Vm {
 
     /// Hand the address of each memory access since the last call to `consume`, and whether it is a write.
     pub fn drain_accesses(&mut self, mut consume: impl FnMut(u64, bool)) {
-        let size = self.cpu.read_var::<u64>(self.registers.position) as usize;
+        let end = self.cpu.read_var::<u64>(self.registers.position);
         self.cpu.write_var::<u64>(self.registers.position, 0);
+        let size = self.quiet_from.as_mut().map_or(end, |from| std::mem::take(from).min(end)) as usize;
         for entry in self.cpu.trace[self.trace_store].data()[..size].chunks_exact(8) {
             let entry = u64::from_le_bytes(entry.try_into().expect("8 bytes"));
             let (address, is_write) = (((entry as i64) >> 2) as u64, entry & TRACE_WRITE != 0);
