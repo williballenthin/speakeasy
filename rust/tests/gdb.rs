@@ -361,6 +361,19 @@ fn a_target_that_gets_the_signal_of_a_fault_runs_as_without_a_debugger() {
 }
 
 #[test]
+fn a_step_of_an_instruction_whose_fault_ends_the_run_gives_the_fault() {
+    // mov eax, 0x28; jmp eax
+    let mut target = Target::start_code("b828000000ffe0");
+    target.client.insert("QPassSignals:b");
+    let address = target.addresses[0];
+    target.client.resume(&format!("vCont;r{:x},{:x}", address, address + 7), "T05", "");
+    assert_eq!(target.client.read_register(EIP), 0x28);
+    target.client.resume("vCont;s", "T0b", "");
+    assert_eq!(target.client.query("c"), "X0b");
+    assert_eq!(get_error_types(&target.wait()), [Some("invalid_fetch")]);
+}
+
+#[test]
 fn a_fault_that_a_handler_declines_stops_once() {
     for (fault, offset) in [("a100000000", 0x13), ("31c9f7f1", 0x15)] {
         // push handler; push fs:[0]; mov fs:[0], esp; fault; ret

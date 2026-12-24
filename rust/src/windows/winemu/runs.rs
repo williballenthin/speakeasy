@@ -654,8 +654,9 @@ impl WindowsEmulator {
                 return Ok(());
             }
             address = self.get_pc();
-            if self.pending_fault_stop.is_some() || has_pending_stop() || (debugger.is_some() && is_stepping)
-            {
+            // A step ends the run if the exception that it raised ended the run.
+            let is_step_done = debugger.is_some() && is_stepping && self.native_exit.is_none();
+            if self.pending_fault_stop.is_some() || has_pending_stop() || is_step_done {
                 return Ok(());
             }
         }
