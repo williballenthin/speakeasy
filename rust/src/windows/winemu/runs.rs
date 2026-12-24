@@ -629,7 +629,9 @@ impl WindowsEmulator {
                 if let Some(reached) = limits.get_reached_limit() {
                     return self.stop_at_limit(reached, run, limits, debugger);
                 }
-                self.start_engine(address, run, limits, debugger, is_stepping)?;
+                let result = self.start_engine(address, run, limits, debugger, is_stepping);
+                self.emu_eng.finish();
+                result?;
                 if self.native_exit.is_none() && self.pending_fault_stop.is_some() {
                     return Ok(());
                 }

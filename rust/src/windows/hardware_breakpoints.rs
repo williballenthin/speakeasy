@@ -81,6 +81,7 @@ impl WindowsEmulator {
         let Some(index) = index else { return Ok(false) };
         thread.borrow_mut().debug_registers.dr6 |= 1 << index;
         let exception = CpuException::new(ddk::STATUS_SINGLE_STEP, address, address);
+        self.emu_eng.count_skipped_instruction();
         self.raise_cpu_exception(exception, ErrorType::HardwareBreakpoint);
         Ok(true)
     }

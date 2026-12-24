@@ -68,6 +68,9 @@ const RT_STRING: u32 = 6;
 const WS_POPUP: u64 = 0x8000_0000;
 const WS_CHILD: u64 = 0x4000_0000;
 
+/// The deepest nesting of windows that EnumChildWindows walks.
+const MAX_WINDOW_DEPTH: usize = 900;
+
 struct DisplayDevice {
     name: &'static str,
     string: &'static str,
@@ -639,15 +642,24 @@ fn get_child_windows(emu: &WindowsEmulator, parent: &Shared<Window>) -> Vec<Shar
         .collect()
 }
 
-/// Get the descendants of a window, with each window before its children.
-fn get_descendant_windows(emu: &WindowsEmulator, parent: &Shared<Window>) -> Vec<Shared<Window>> {
-    let mut windows = Vec::new();
-    for child in get_child_windows(emu, parent) {
-        let descendants = get_descendant_windows(emu, &child);
-        windows.push(child);
-        windows.extend(descendants);
+/// Add the descendants of a window to `windows`, with each window before its children.
+///
+/// # Errors
+/// `Value`: if the windows are nested too deeply. A window that is its own ancestor has this effect.
+fn add_descendant_windows(
+    emu: &WindowsEmulator,
+    parent: &Shared<Window>,
+    depth: usize,
+    windows: &mut Vec<Shared<Window>>,
+) -> Result<()> {
+    if depth > MAX_WINDOW_DEPTH {
+        bail!(Value, "maximum recursion depth exceeded");
     }
-    windows
+    for child in get_child_windows(emu, parent) {
+        windows.push(child.clone());
+        add_descendant_windows(emu, &child, depth + 1, windows)?;
+    }
+    Ok(())
 }
 
 /// Get the window of a handle. Set ERROR_INVALID_WINDOW_HANDLE if there is none.
@@ -1373,7 +1385,9 @@ impl User32 {
         let emu = co.emu();
         let windows = if hWndParent != 0 {
             let Some(parent) = get_valid_window(emu, hWndParent)? else { return Ok(false) };
-            get_descendant_windows(emu, &parent)
+            let mut windows = Vec::new();
+            add_descendant_windows(emu, &parent, 0, &mut windows)?;
+            windows
         } else {
             get_top_level_windows(emu)
         };
