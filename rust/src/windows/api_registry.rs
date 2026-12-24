@@ -2,11 +2,9 @@
 //!
 //! A trap is a unique address in a reserved range that the emulator never maps. The stub of a synthetic export jumps to
 //! its trap, and the fetch fault at the trap tells the emulator which API the guest called.
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt,
-    rc::Rc,
-};
+use std::{collections::BTreeMap, fmt, rc::Rc};
+
+use rustc_hash::FxHashMap;
 
 use crate::{
     bail,
@@ -152,8 +150,8 @@ pub struct ApiRegistry {
     records: BTreeMap<u64, Record>,
     /// The base of the module of each first trap.
     first_traps: BTreeMap<u64, u64>,
-    entries: HashMap<u64, Shared<ApiEntry>>,
-    dynamic_traps: HashMap<u64, Shared<ApiEntry>>,
+    entries: FxHashMap<u64, Shared<ApiEntry>>,
+    dynamic_traps: FxHashMap<u64, Shared<ApiEntry>>,
 }
 
 impl ApiRegistry {

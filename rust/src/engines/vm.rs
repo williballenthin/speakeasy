@@ -248,6 +248,9 @@ pub struct Vm {
     /// The number of runs of a block in the interpreter before the JIT compiles it. The JIT is off if there is none.
     pub jit_threshold: Option<u32>,
     pub enable_trace: bool,
+    /// The instruction count at which the owner ends the run. An instruction that changes its own block stops before
+    /// its second start if the count is there.
+    pub count_limit: u64,
 }
 
 const SWITCH_TO_INTERPRETER: Exception = Exception::internal_error(InternalError::SwitchToInterpreter);
@@ -366,6 +369,7 @@ impl Vm {
             write_ranges,
             quiet_from: None,
             has_started_again: false,
+            count_limit: u64::MAX,
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
             executable_pages: BTreeSet::new(),
@@ -781,6 +785,12 @@ impl Vm {
             if address == access.address {
                 // The first start of the instruction makes only the first part of the write.
                 trace[position - 8] &= !(TRACE_TWICE as u8);
+            }
+            if self.instruction_count() >= self.count_limit {
+                self.suspended = None;
+                self.restore_shadows(block, instruction);
+                self.cpu.write_pc(instruction);
+                return Some(VmExit::Fuel);
             }
             self.cpu.write_var::<u64>(self.registers.position, (position + entries.len()) as u64);
             if !address.is_multiple_of(size as u64) {
@@ -1398,7 +1408,7 @@ impl Vm {
                 block.exit = BlockExit::Jump { target: Target::External(address) };
             }
         }
-        let ranges = find_block_ranges(&blocks, &mut self.cpu, self.is_64bit, group.end);
+        let ranges = find_block_ranges(&blocks, &mut self.cpu, self.is_64bit);
         let first_range = self.write_ranges.borrow().len();
         self.write_ranges.borrow_mut().extend(&ranges);
         let shadows = Rc::new(collect_shadows(&blocks, &self.registers, self.x87.operand.id));
@@ -1549,30 +1559,30 @@ fn push_access_store(
     output.push((position, Op::IntAdd, position, 8_u64).into());
 }
 
-/// Get the start and the exclusive end of the blocks that Unicorn builds from the instructions of a block group.
-fn find_block_ranges(
-    blocks: &[&mut Block],
-    cpu: &mut Cpu,
-    is_64bit: bool,
-    group_end: u64,
-) -> Vec<(u64, u64)> {
+/// Get the start and the exclusive end of the blocks that Unicorn builds from the instructions of a block group. If the
+/// group ends before the last of these blocks, as a group with one instruction does, the code after it counts too.
+fn find_block_ranges(blocks: &[&mut Block], cpu: &mut Cpu, is_64bit: bool) -> Vec<(u64, u64)> {
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     let mut is_open = false;
-    for op in blocks.iter().flat_map(|block| &block.pcode.instructions) {
-        if op.op != Op::InstructionMarker {
-            continue;
-        }
-        let address = op.inputs.first().as_u64();
-        if !is_open {
-            ranges.push((address, group_end));
-        }
+    let mut next = None;
+    let instructions = blocks.iter().flat_map(|block| &block.pcode.instructions);
+    let mut addresses = instructions
+        .filter(|op| op.op == Op::InstructionMarker)
+        .map(|op| op.inputs.first().as_u64())
+        .collect::<Vec<_>>()
+        .into_iter();
+    for _ in 0..MAX_INSTRUCTIONS_PER_BLOCK {
+        let Some(address) = addresses.next().or(next.filter(|_| is_open)) else { break };
         let mut bytes = [0; 16];
         let _ = cpu.mem.read_bytes(address, &mut bytes, perm::NONE);
         let decoded = decode::decode(&bytes, is_64bit);
-        is_open = !decoded.as_ref().is_ok_and(ends_block);
-        if let (false, Ok(decoded), Some(range)) = (is_open, decoded, ranges.last_mut()) {
-            range.1 = address + decoded.length as u64;
+        let end = address + decoded.as_ref().map_or(1, |decoded| decoded.length as u64);
+        match ranges.last_mut().filter(|_| is_open) {
+            Some(range) => range.1 = end,
+            None => ranges.push((address, end)),
         }
+        is_open = decoded.as_ref().is_ok_and(|decoded| !ends_block(decoded));
+        next = Some(end);
     }
     ranges
 }

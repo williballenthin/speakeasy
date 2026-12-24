@@ -263,6 +263,16 @@ def make_scenarios():
             scenario.run()
             # The second start shows the accesses again.
             scenario.run(start=CODE + 8)
+    # The number of instructions ends before the second start of the instruction that changes its own block.
+    # inc eax; <write>; <nops>
+    for name, write in {"store": "890f", "push": "51", "movsd": "a5", "xchg": "870f", "rep_stosd": "f3ab"}.items():
+        for count in range(1, 7):
+            code = bytes.fromhex("40" + write).ljust(0x30, b"\x90")
+            ecx = 3 if name == "rep_stosd" else 0x41424344
+            scenario = add(f"limit_{name}_{count}", code.hex(), EDI=CODE + 0x20, ESI=DATA, ECX=ecx)
+            if name == "push":
+                scenario.set("ESP", CODE + 0x24)
+            scenario.run(count)
     # A loop that writes data next to its code.
     add("write_next_to_loop", "880f474975faf4", EDI=CODE + 0x800, ECX=300).run()
     # 1: xor byte [esi], 0x55; inc esi; dec ecx; jnz 1b; jmp decoded

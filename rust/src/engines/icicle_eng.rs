@@ -813,6 +813,7 @@ impl EmuEngine {
         }
         self.vm.arm_trap_flag(self.vm.trap_flag());
         let before = self.vm.instruction_count();
+        self.vm.count_limit = before.saturating_add(self.remaining);
         let is_code_stop = is_in(&self.code_stops, pc);
         let mut exit = if self.stops_at_accesses
             || self.traps

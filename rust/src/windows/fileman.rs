@@ -1,4 +1,5 @@
 //! The emulated file system: files, pipes, file mappings and directories.
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -42,6 +43,17 @@ pub fn is_null_device(path: &str) -> bool {
 
 pub fn get_path_key(path: &str) -> String {
     ntpath::normpath(path).trim_end_matches('\\').to_lowercase()
+}
+
+/// Add the keys of `dir` and of its ancestors, if `dir` is a full path.
+fn add_directory_keys(keys: &mut HashSet<String>, dir: &str) {
+    if ntpath::splitdrive(dir).0.is_empty() || dir.contains(['*', '?']) {
+        return;
+    }
+    let mut key = get_path_key(dir);
+    while keys.insert(key.clone()) {
+        key = get_path_key(ntpath::dirname(&key));
+    }
 }
 
 /// A view of a file mapping in guest memory.
@@ -316,6 +328,7 @@ pub struct FileManager {
     pub deleted_paths: HashSet<String>,
     pub created_dirs: HashSet<String>,
     pub removed_dirs: HashSet<String>,
+    initial_dirs: OnceCell<HashSet<String>>,
     /// Pipe names are not case sensitive, so the keys are lowercase.
     pub named_pipes: IndexMap<String, Shared<File>>,
 }
@@ -354,6 +367,7 @@ impl FileManager {
             deleted_paths: HashSet::new(),
             created_dirs: HashSet::new(),
             removed_dirs: HashSet::new(),
+            initial_dirs: OnceCell::new(),
             named_pipes: IndexMap::new(),
         })
     }
@@ -721,36 +735,38 @@ impl FileManager {
         Ok(Some(handle))
     }
 
-    /// Get the keys of the directories that exist.
+    /// Get whether a directory exists.
     ///
-    /// These are the current directory, the directories that the environment names, the parents of the known files, the
-    /// directories that the program created, and their ancestors. A directory that the program removed does not exist.
-    pub fn get_directories(&self) -> HashSet<String> {
-        let process = &self.config.process;
-        let mut dirs = vec![process.current_dir.clone()];
-        dirs.extend(self.created_dirs.iter().cloned());
-        for name in DIRECTORY_ENV_VARS {
-            let value = process.env.get(*name).map_or("", String::as_str);
-            dirs.extend(value.split(';').map(str::to_string));
+    /// These directories exist: the current directory, the directories that the environment names, the parents of the
+    /// known files, the directories that the program created, and their ancestors. A directory that the program removed
+    /// does not exist.
+    pub fn is_directory(&self, path: &str) -> bool {
+        let key = get_path_key(&self.get_full_path(path));
+        if self.removed_dirs.contains(&key) {
+            return false;
         }
-        dirs.extend(self.walk_files().into_iter().map(|path| ntpath::dirname(path).to_string()));
-        dirs.extend(self.files.iter().map(|file| ntpath::dirname(&file.borrow().path).to_string()));
-
-        let mut keys = HashSet::new();
-        for dir in dirs {
-            if ntpath::splitdrive(&dir).0.is_empty() || dir.contains(['*', '?']) {
-                continue;
-            }
-            let mut key = get_path_key(&dir);
-            while keys.insert(key.clone()) {
-                key = get_path_key(ntpath::dirname(&key));
-            }
+        let is_initial = self.initial_dirs.get_or_init(|| self.get_initial_directories()).contains(&key);
+        is_initial || {
+            let mut keys = HashSet::new();
+            self.created_dirs.iter().for_each(|dir| add_directory_keys(&mut keys, dir));
+            self.files
+                .iter()
+                .for_each(|file| add_directory_keys(&mut keys, ntpath::dirname(&file.borrow().path)));
+            keys.contains(&key)
         }
-        &keys - &self.removed_dirs
     }
 
-    pub fn is_directory(&self, path: &str) -> bool {
-        self.get_directories().contains(&get_path_key(&self.get_full_path(path)))
+    /// Get the keys of the directories that the configuration names, with their ancestors.
+    fn get_initial_directories(&self) -> HashSet<String> {
+        let process = &self.config.process;
+        let mut keys = HashSet::new();
+        add_directory_keys(&mut keys, &process.current_dir);
+        for name in DIRECTORY_ENV_VARS {
+            let value = process.env.get(*name).map_or("", String::as_str);
+            value.split(';').for_each(|dir| add_directory_keys(&mut keys, dir));
+        }
+        self.walk_files().into_iter().for_each(|path| add_directory_keys(&mut keys, ntpath::dirname(path)));
+        keys
     }
 
     pub fn does_file_exist(emu: &WindowsEmulator, path: &str) -> bool {

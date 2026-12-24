@@ -122,6 +122,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const SSSE3: &str = "Unicorn does not change to the MMX state for the SSSE3 instructions";
     const HORIZONTAL: &str = "Unicorn computes the horizontal operations from a changed operand if both operands are the same register";
     const MASKED_STORE: &str = "Unicorn continues a masked store after a byte that it cannot write";
+    const OWN_BLOCK: &str = "the engine does not start a masked store again if it changes its own block";
     const MASKS: &str = "Unicorn runs an AVX-512 mask instruction as the instruction that has the opcode without a VEX prefix";
     const UPPER: &str = "Unicorn runs `vzeroupper` and `vzeroall` as `emms`";
     const NO_PREFIX: &str = "Unicorn ignores an operand size prefix before `movhlps`, `movlhps` and `movnti`, and Intel gives #UD";
@@ -203,6 +204,12 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         "extrq" | "insertq" => Some(SSE4A),
         "movbe" if part == "events" && is_swapped(&case.result.events, &problem.actual) => Some(SWAPPED),
         "maskmovq" | "maskmovdqu" if last_event("memory") => Some(MASKED_STORE),
+        "maskmovq" | "maskmovdqu"
+            if matches!(part, "EIP" | "RIP")
+                && case.result.accesses.iter().any(|(a, _)| (CODE..CODE + 0x1000).contains(a)) =>
+        {
+            Some(OWN_BLOCK)
+        }
         _ if matches!(part, "FPSW" | "FPTAG") && matches!(code.map, OpcodeMap::Map38 | OpcodeMap::Map3A) => {
             Some(SSSE3)
         }
