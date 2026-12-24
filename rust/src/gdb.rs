@@ -5,7 +5,7 @@
 //! engine when it gets Ctrl-C.
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap},
+    collections::{HashMap, HashSet},
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     rc::Rc,
@@ -89,7 +89,8 @@ fn unescape(data: &[u8]) -> Vec<u8> {
 }
 
 fn encode_hex(data: &[u8]) -> Vec<u8> {
-    data.iter().flat_map(|byte| format!("{byte:02x}").into_bytes()).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    data.iter().flat_map(|byte| [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 0xF)]]).collect()
 }
 
 /// Decode pairs of hex digits. Whitespace between the pairs is allowed.
@@ -268,8 +269,7 @@ impl Connection {
     /// Request a stop of the target, if it runs and has no other stop.
     fn request_stop(&self, reason: StopReason) {
         // A memory hook runs before the instruction completes. A stop there would run the instruction again after a resume.
-        // So `BreakpointState::on_code` stops a watch at the next instruction, or the run loop stops when the engine
-        // returns by itself, for example after a single step or at a native exit.
+        // So `Target::on_access` lets the engine stop when the instruction ends.
         let stops_engine = !is_watch(&reason);
         {
             let mut stop = lock(&self.stop);
@@ -383,6 +383,24 @@ struct BreakpointState {
     write_watchpoints: IndexSet<Range>,
     read_watchpoints: IndexSet<Range>,
     access_watchpoints: IndexSet<Range>,
+    /// Whether the hooks of the emulator must follow a change.
+    has_changed: bool,
+}
+
+/// Join the ranges that overlap or touch, so that no instruction and no access calls two hooks. The ranges start with an
+/// address and a size, and the result has inclusive ends.
+fn merge_ranges(ranges: impl Iterator<Item = Range>) -> Vec<Range> {
+    let mut ranges: Vec<Range> = ranges.collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<Range> = Vec::new();
+    for (begin, size) in ranges {
+        let end = begin.saturating_add(size - 1);
+        match merged.last_mut() {
+            Some(last) if begin <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((begin, end)),
+        }
+    }
+    merged
 }
 
 impl BreakpointState {
@@ -394,39 +412,36 @@ impl BreakpointState {
                 set.shift_remove(&value);
             }
         }
+        self.has_changed = true;
         match kind {
             WRITE_WATCHPOINT => update(&mut self.write_watchpoints, (address, size), is_set),
             READ_WATCHPOINT => update(&mut self.read_watchpoints, (address, size), is_set),
             ACCESS_WATCHPOINT => update(&mut self.access_watchpoints, (address, size), is_set),
             _ => {
                 update(&mut self.execution, (address, size, kind), is_set);
-                let addresses = self.execution.iter().filter(|(_, size, _)| *size == 1);
-                self.execution_addresses = addresses.map(|(address, _, kind)| (*address, *kind)).collect();
+                let kinds = [SOFTWARE_BREAKPOINT, HARDWARE_BREAKPOINT];
+                match kinds.into_iter().find(|kind| self.execution.contains(&(address, 1, *kind))) {
+                    Some(kind) => self.execution_addresses.insert(address, kind),
+                    None => self.execution_addresses.remove(&address),
+                };
             }
         }
     }
 
-    fn has_watchpoints(&self) -> bool {
-        !(self.write_watchpoints.is_empty()
-            && self.read_watchpoints.is_empty()
-            && self.access_watchpoints.is_empty())
-    }
-
-    /// Get the inclusive address ranges of the execution breakpoints.
-    ///
-    /// The overlapping and adjacent breakpoints are one range, so that no instruction calls two hooks.
-    fn get_execution_ranges(&self) -> BTreeSet<Range> {
-        let mut breakpoints: Vec<_> = self.execution.iter().collect();
-        breakpoints.sort();
-        let mut ranges: Vec<Range> = Vec::new();
-        for (begin, size, _) in breakpoints {
-            let end = begin.saturating_add(size - 1);
-            match ranges.last_mut() {
-                Some(last) if *begin <= last.1.saturating_add(1) => last.1 = last.1.max(end),
-                _ => ranges.push((*begin, end)),
-            }
-        }
-        ranges.into_iter().collect()
+    /// Get the inclusive address ranges of the hooks that the breakpoints and the watchpoints need.
+    fn get_hook_ranges(&self) -> HashSet<(Event, Range)> {
+        let execution = merge_ranges(self.execution.iter().map(|(begin, size, _)| (*begin, *size)));
+        let with_access =
+            |ranges: &IndexSet<Range>| merge_ranges(ranges.iter().chain(&self.access_watchpoints).copied());
+        let events = [
+            (Event::Execution, execution),
+            (Event::Read, with_access(&self.read_watchpoints)),
+            (Event::Write, with_access(&self.write_watchpoints)),
+        ];
+        events
+            .into_iter()
+            .flat_map(|(event, ranges)| ranges.into_iter().map(move |range| (event, range)))
+            .collect()
     }
 
     fn find_execution_breakpoint(&self, address: u64) -> Option<u32> {
@@ -470,13 +485,7 @@ struct Target {
 }
 
 impl Target {
-    fn on_code(&self, connection: &Connection, emu: &mut WindowsEmulator, address: u64) {
-        if connection.get_pending_stop().is_some_and(|reason| is_watch(&reason)) {
-            // The watched instruction completed. Stop before the next instruction, and keep the reason and the address of
-            // the watch stop.
-            emu.stop_engine();
-            return;
-        }
+    fn on_code(&self, connection: &Connection, address: u64) {
         if self.resume_pc.get() == Some(address) {
             self.resume_pc.set(None);
             return;
@@ -488,23 +497,32 @@ impl Target {
         }
     }
 
-    fn on_access(&self, connection: &Connection, address: u64, size: u32, is_write: bool) {
+    fn on_access(
+        &self,
+        connection: &Connection,
+        emu: &mut WindowsEmulator,
+        address: u64,
+        size: u32,
+        is_write: bool,
+    ) {
         let stop = self.breakpoints.borrow().get_watch_stop(address, size, is_write);
         if let Some(reason) = stop {
             connection.request_stop(reason);
+            emu.emu_eng.stop_after_instruction();
         }
     }
 }
 
-/// The hooks that the server added to the emulator.
-struct ServerHooks {
-    /// A hook of each instruction, for the stops of the watchpoints.
-    code: HookId,
-    read: HookId,
-    write: HookId,
-    /// Hooks limited to the breakpoints, by their inclusive address range.
-    breakpoints: HashMap<Range, HookId>,
+/// What a hook of the server reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Event {
+    Execution,
+    Read,
+    Write,
 }
+
+/// The hooks that the server added to the emulator, by their event and their inclusive address range.
+type ServerHooks = HashMap<(Event, Range), HookId>;
 
 /// An all-stop RSP server that reads and changes the state of a `WindowsEmulator`.
 pub struct GdbServer {
@@ -553,7 +571,6 @@ impl GdbServer {
             exit_event: emu.exit_event.clone(),
         });
         let target = Rc::new(Target { breakpoints: RefCell::default(), resume_pc: Cell::default() });
-        let hooks = Self::install_hooks(emu, &connection, &target);
 
         emu.next_hook_id += 1;
         let module_listener = HookId(emu.next_hook_id);
@@ -582,74 +599,53 @@ impl GdbServer {
             commands,
             listener: RefCell::new(Some(listener)),
             registers: make_registers(emu.is_x64()),
-            hooks: RefCell::new(hooks),
+            hooks: RefCell::default(),
             module_listener,
         })
     }
 
-    fn install_hooks(
-        emu: &mut WindowsEmulator,
-        connection: &Arc<Connection>,
-        target: &Rc<Target>,
-    ) -> ServerHooks {
-        let code = Self::add_code_hook(emu, connection, target, (1, 0));
-        let mut add_access_hook = |is_write| {
-            let (connection, target) = (connection.clone(), target.clone());
-            let on_access = move |_: &mut WindowsEmulator, _, address, size, _| {
-                target.on_access(&connection, address, size, is_write);
-                Ok(true)
+    /// Add a hook for an event in an inclusive address range.
+    fn add_hook(&self, emu: &mut WindowsEmulator, event: Event, (begin, end): Range) -> HookId {
+        let (connection, target) = (self.connection.clone(), self.target.clone());
+        if event == Event::Execution {
+            let on_code = move |_: &mut WindowsEmulator, address, _| {
+                target.on_code(&connection, address);
+                Ok(())
             };
-            if is_write {
-                emu.add_mem_write_hook(on_access, 1, 0)
-            } else {
-                emu.add_mem_read_hook(on_access, 1, 0)
-            }
-        };
-        let (read, write) = (add_access_hook(false), add_access_hook(true));
-        for hook in [code, read, write] {
-            emu.enable_hook(hook, false);
+            return emu.add_code_hook(on_code, begin, end);
         }
-        ServerHooks { code, read, write, breakpoints: HashMap::new() }
-    }
-
-    fn add_code_hook(
-        emu: &mut WindowsEmulator,
-        connection: &Arc<Connection>,
-        target: &Rc<Target>,
-        range: Range,
-    ) -> HookId {
-        let (connection, target) = (connection.clone(), target.clone());
-        let on_code = move |emu: &mut WindowsEmulator, address, _| {
-            target.on_code(&connection, emu, address);
-            Ok(())
+        let is_write = event == Event::Write;
+        let on_access = move |emu: &mut WindowsEmulator, _, address, size, _| {
+            target.on_access(&connection, emu, address, size, is_write);
+            Ok(true)
         };
-        emu.add_code_hook(on_code, range.0, range.1)
+        if is_write {
+            emu.add_mem_write_hook(on_access, begin, end)
+        } else {
+            emu.add_mem_read_hook(on_access, begin, end)
+        }
     }
 
-    /// Enable the hooks that the breakpoints and the watchpoints need.
+    /// Give the emulator the hooks for the breakpoints and the watchpoints, if they changed since the last run.
+    ///
+    /// Each hook covers only the addresses of its breakpoints, so the other code and the other accesses keep their speed.
     fn refresh_hooks(&self, emu: &mut WindowsEmulator) {
-        let breakpoints = self.target.breakpoints.borrow();
+        let mut breakpoints = self.target.breakpoints.borrow_mut();
+        if !std::mem::take(&mut breakpoints.has_changed) {
+            return;
+        }
+        let wanted = breakpoints.get_hook_ranges();
         let mut hooks = self.hooks.borrow_mut();
-        // While a watchpoint is set, the code hook runs for each instruction, because it stops a watch at the next
-        // instruction. Otherwise only the breakpoint ranges have code hooks.
-        let is_watching = breakpoints.has_watchpoints();
-        let has_access = !breakpoints.access_watchpoints.is_empty();
-        emu.enable_hook(hooks.code, is_watching);
-        emu.enable_hook(hooks.read, has_access || !breakpoints.read_watchpoints.is_empty());
-        emu.enable_hook(hooks.write, has_access || !breakpoints.write_watchpoints.is_empty());
-
-        let wanted = if is_watching { BTreeSet::new() } else { breakpoints.get_execution_ranges() };
-        hooks.breakpoints.retain(|range, hook| {
-            let is_wanted = wanted.contains(range);
+        hooks.retain(|key, hook| {
+            let is_wanted = wanted.contains(key);
             if !is_wanted {
                 // The hook is only in the emulator and in this map.
                 let _ = emu.remove_hook(*hook);
             }
             is_wanted
         });
-        for range in wanted {
-            let add = || Self::add_code_hook(emu, &self.connection, &self.target, range);
-            hooks.breakpoints.entry(range).or_insert_with(add);
+        for (event, range) in wanted {
+            hooks.entry((event, range)).or_insert_with(|| self.add_hook(emu, event, range));
         }
     }
 
@@ -676,9 +672,7 @@ impl GdbServer {
         let _ = self.connection.client.shutdown(Shutdown::Both);
         self.listener.borrow_mut().take();
         emu.module_change_listeners.retain(|(id, _)| *id != self.module_listener);
-        let mut hooks = self.hooks.borrow_mut();
-        let breakpoints = hooks.breakpoints.drain().map(|(_, hook)| hook).collect::<Vec<_>>();
-        for hook in [hooks.code, hooks.read, hooks.write].into_iter().chain(breakpoints) {
+        for (_, hook) in self.hooks.borrow_mut().drain() {
             let _ = emu.remove_hook(hook);
         }
     }
@@ -800,7 +794,7 @@ impl GdbServer {
                 let write = split_once(rest, b':');
                 return self.reply_result(write.and_then(|(info, data)| self.write_memory(emu, info, data)));
             }
-            [b'Z' | b'z', ..] => return self.reply_result(self.change_breakpoint(emu, payload)),
+            [b'Z' | b'z', ..] => return self.reply_result(self.change_breakpoint(payload)),
             _ if payload.starts_with(b"qXfer:") => match self.handle_xfer(emu, &payload[6..]) {
                 Some(mut response) => {
                     let data = escape(&response[1..]);
@@ -873,7 +867,7 @@ impl GdbServer {
     }
 
     /// Set or remove a breakpoint or a watchpoint. An unknown type gives an empty reply.
-    fn change_breakpoint(&self, emu: &mut WindowsEmulator, payload: &[u8]) -> Option<Vec<u8>> {
+    fn change_breakpoint(&self, payload: &[u8]) -> Option<Vec<u8>> {
         let (kind, rest) = split_once(&payload[1..], b',')?;
         let (address, size) = split_once(rest, b',')?;
         let size = size.split(|byte| *byte == b';').next()?;
@@ -888,7 +882,6 @@ impl GdbServer {
         }
         let Some(kind) = kind else { return Some(Vec::new()) };
         self.target.breakpoints.borrow_mut().change(kind, address, size, payload[0] == b'Z');
-        self.refresh_hooks(emu);
         Some(b"OK".to_vec())
     }
 

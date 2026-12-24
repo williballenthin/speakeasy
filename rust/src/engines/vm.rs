@@ -89,6 +89,11 @@ impl GuestAccess {
         let (address, size, value) = (self.address, self.size.min(8), self.value);
         (0..count).map(move |i| (address.wrapping_add(8 * i), size, (value >> (64 * i)) as u64))
     }
+
+    /// Get the address of the last byte.
+    fn last(&self) -> u64 {
+        self.address.wrapping_add(self.size as u64 - 1)
+    }
 }
 
 /// Why the guest stopped.
@@ -100,7 +105,7 @@ pub enum VmExit {
     WatchedCode,
     /// The guest is about to write to memory that `Vm::watch_writes` watches.
     WatchedWrite { address: u64, size: u8 },
-    /// The guest is about to access memory, see `Vm::step`.
+    /// The guest is about to access memory, see `Vm::step` and `Vm::watch_accesses`.
     BeforeAccess { address: u64, size: u8, is_write: bool, value: u64 },
     /// A memory access failed. The registers have the values from before the instruction.
     Memory { address: u64, size: u8, is_write: bool, is_mapped: bool, value: u64 },
@@ -199,6 +204,21 @@ struct Suspended {
     partial: Vec<(VarNode, u128)>,
     /// The number of accesses of the operation at `offset` that the owner saw already.
     announced: usize,
+    /// Whether the operation at `offset` stopped at a watched access, so that it must run in spite of the watch.
+    is_watched: bool,
+}
+
+/// Memory whose accesses stop the guest. `end` is inclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessWatch {
+    pub begin: u64,
+    pub end: u64,
+    /// icicle's READ and WRITE bits, for the accesses that stop the guest.
+    pub accesses: u8,
+}
+
+fn get_access_bit(is_write: bool) -> u8 {
+    if is_write { perm::WRITE } else { perm::READ }
 }
 
 struct CodeSource<'a> {
@@ -286,6 +306,9 @@ pub struct Vm {
     /// The ranges, with inclusive ends, of code that must not run before the owner looks at it.
     watched_code: Vec<(u64, u64)>,
     watched_writes: Vec<(u64, u64)>,
+    watched_accesses: Vec<AccessWatch>,
+    /// Whether the memory of `watched_accesses` has its usual permissions, while a watched access runs.
+    is_watch_paused: bool,
     /// The pages that the guest can run without execute permission.
     executable_pages: BTreeSet<u64>,
     regions: Vec<Region>,
@@ -300,6 +323,13 @@ pub struct Vm {
     /// The number of runs of a block in the interpreter before the JIT compiles it. The JIT is off if there is none.
     pub jit_threshold: Option<u32>,
     pub enable_trace: bool,
+}
+
+/// Whether a range overlaps one of `ranges`, which are in the order of their addresses and do not overlap. The ends are
+/// inclusive.
+pub fn overlaps_sorted(ranges: &[(u64, u64)], begin: u64, end: u64) -> bool {
+    let first = ranges.partition_point(|range| range.1 < begin);
+    ranges.get(first).is_some_and(|range| range.0 <= end)
 }
 
 const SWITCH_TO_INTERPRETER: Exception = Exception::internal_error(InternalError::SwitchToInterpreter);
@@ -452,6 +482,8 @@ impl Vm {
             alignment_hook,
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
+            watched_accesses: Vec::new(),
+            is_watch_paused: false,
             executable_pages: BTreeSet::new(),
             regions: Vec::new(),
             shared_pages: BTreeMap::new(),
@@ -548,7 +580,60 @@ impl Vm {
         for &(register, value) in &suspended.partial {
             self.write_wide(register, value);
         }
+        if suspended.is_watched {
+            let access = self.get_access_at(suspended.block, suspended.offset);
+            if let Some((part, exit)) = self.find_watched_part(&access, suspended.announced) {
+                let (block, offset) = (suspended.block, suspended.offset);
+                self.suspend_with_shadows(block, offset, self.get_address_at(block, offset));
+                self.mark_watched_part(part);
+                return Some(exit);
+            }
+            self.run_watched_access(suspended.block, suspended.offset, &access);
+            return self.interpret(suspended.block, suspended.offset + 1, 0);
+        }
         self.interpret(suspended.block, suspended.offset, suspended.announced)
+    }
+
+    /// Run the memory access at `offset` of `block`, whose memory is watched.
+    fn run_watched_access(&mut self, block: usize, offset: usize, access: &GuestAccess) {
+        let (begin, end) = (access.address, access.last());
+        self.is_watch_paused = true;
+        if access.is_write {
+            self.release_code_bytes(begin, end);
+        } else {
+            self.update_protection(begin & !0xfff, end | 0xfff);
+        }
+        self.cpu.exception.clear();
+        let op = self.code.blocks[block].pcode.instructions[offset];
+        // Safety: `lift` checks that the p-code of each block is valid.
+        unsafe { self.cpu.interpret_unchecked(&op) };
+        let code = self.cpu.exception.code;
+        assert_eq!(code, ExceptionCode::None as u32, "the access at {begin:#x} has all permissions");
+        self.is_watch_paused = false;
+        self.update_protection(begin & !0xfff, end | 0xfff);
+    }
+
+    /// Find the first part of an access, from the part number `first`, that overlaps watched memory.
+    fn find_watched_part(&self, access: &GuestAccess, first: usize) -> Option<(usize, VmExit)> {
+        let is_write = access.is_write;
+        let mut parts = access.parts().enumerate().skip(first);
+        let (part, (address, size, value)) = parts.find(|(_, (address, size, _))| {
+            self.is_access_watched(*address, address.wrapping_add(*size as u64 - 1), is_write)
+        })?;
+        Some((part, VmExit::BeforeAccess { address, size, is_write, value }))
+    }
+
+    /// Record that the suspended instruction stopped at a part of a watched access.
+    fn mark_watched_part(&mut self, part: usize) {
+        let suspended = self.suspended.as_mut().expect("the instruction was just suspended");
+        (suspended.is_watched, suspended.announced) = (true, part + 1);
+    }
+
+    /// Whether `watch_accesses` watches a part of a range. `end` is inclusive.
+    pub fn is_access_watched(&self, begin: u64, end: u64, is_write: bool) -> bool {
+        let bit = get_access_bit(is_write);
+        let overlaps = |watch: &AccessWatch| watch.begin <= end && begin <= watch.end;
+        self.watched_accesses.iter().any(|watch| watch.accesses & bit != 0 && overlaps(watch))
     }
 
     fn run_blocks(&mut self) -> VmExit {
@@ -769,8 +854,7 @@ impl Vm {
         let exception = self.cpu.exception;
         self.cpu.exception.clear();
         self.note_last_instruction(block, Some(offset));
-        let instruction =
-            self.code.blocks[block].pcode.address_of(offset).unwrap_or(self.code.blocks[block].start);
+        let instruction = self.get_address_at(block, offset);
         if exception.code == TRAP_FLAG_SET {
             self.cpu.write_var::<u8>(self.registers.trap_armed, 1);
             self.suspend(block, offset);
@@ -812,20 +896,24 @@ impl Vm {
         offset: usize,
         instruction: u64,
     ) -> Option<VmExit> {
-        let op = self.code.blocks[block].pcode.instructions[offset];
-        let access = self.get_access(&op).expect("only a memory access raises the exception");
-        let (address, last) = (access.address, access.address.wrapping_add(access.size as u64 - 1));
+        let access = self.get_access_at(block, offset);
+        let (address, last) = (access.address, access.last());
         self.suspend_with_shadows(block, offset, instruction);
         let Some((announced, fault)) = self.find_fault(&access) else {
             if self.activate_pages(address, last) {
                 let suspended = self.suspended.take().expect("the instruction was just suspended");
                 return self.finish_instruction(suspended);
             }
+            let overlaps = |(begin, end): &(u64, u64)| *begin <= last && address <= *end;
+            if access.is_write && self.watched_writes.iter().any(overlaps) {
+                return Some(VmExit::WatchedWrite { address, size: access.size });
+            }
+            if let Some((part, exit)) = self.find_watched_part(&access, 0) {
+                self.mark_watched_part(part);
+                return Some(exit);
+            }
             if !access.is_write {
                 return Some(VmExit::Unsupported(code as u32));
-            }
-            if self.watched_writes.iter().any(|(begin, end)| *begin <= last && address <= *end) {
-                return Some(VmExit::WatchedWrite { address, size: access.size });
             }
             // The write changes code. Drop the translation, end the instruction, and look the next code up again.
             self.release_code_bytes(address, last);
@@ -834,6 +922,18 @@ impl Vm {
         };
         self.suspended.as_mut().expect("the instruction was just suspended").announced = announced;
         Some(fault)
+    }
+
+    /// Get the memory access at `offset` of `block`.
+    fn get_access_at(&self, block: usize, offset: usize) -> GuestAccess {
+        let op = self.code.blocks[block].pcode.instructions[offset];
+        self.get_access(&op).expect("the operation accesses memory")
+    }
+
+    /// Get the address of the instruction at `offset` of `block`.
+    fn get_address_at(&self, block: usize, offset: usize) -> u64 {
+        let block = &self.code.blocks[block];
+        block.pcode.address_of(offset).unwrap_or(block.start)
     }
 
     /// Get the memory access of an operation.
@@ -890,7 +990,8 @@ impl Vm {
     fn suspend(&mut self, block: usize, offset: usize) {
         let pc = self.code.blocks[block].pcode.address_of(offset).unwrap_or(self.pc());
         self.cpu.write_pc(pc);
-        self.suspended = Some(Suspended { block, offset, partial: Vec::new(), announced: MAX_ACCESS_PARTS });
+        let (partial, announced) = (Vec::new(), MAX_ACCESS_PARTS);
+        self.suspended = Some(Suspended { block, offset, partial, announced, is_watched: false });
     }
 
     fn suspend_with_shadows(&mut self, block: usize, offset: usize, instruction: u64) {
@@ -1004,7 +1105,7 @@ impl Vm {
             }
         }
         let last = group.end.wrapping_sub(1);
-        let is_watched = self.watched_code.iter().any(|(begin, end)| *begin <= last && address <= *end);
+        let is_watched = overlaps_sorted(&self.watched_code, address, last);
         self.entries.insert(key, Entry { group, runs: 0, function: None, is_watched });
         for page in address >> PAGE_SHIFT..=last >> PAGE_SHIFT {
             self.entries_by_page.entry(page).or_default().push(key);
@@ -1309,19 +1410,11 @@ impl Vm {
             self.regions[first..].iter().take_while(|r| r.begin <= end).copied().collect();
         for region in regions {
             let (from, to) = (region.begin.max(begin), region.end.min(end));
-            self.update_permissions(from, to, region.perms);
-            for page in self.executable_pages.range(from..=to).copied().collect::<Vec<_>>() {
-                self.update_permissions(page, page | 0xfff, region.perms | perm::EXEC);
-            }
-            for (watch_begin, watch_end) in self.watched_writes.clone() {
-                let (from, to) = (from.max(watch_begin), to.min(watch_end));
-                if from > to {
-                    continue;
-                }
-                self.update_permissions(from, to, region.perms & !perm::WRITE);
+            for (from, to, watched) in self.split_at_watches(from, to) {
+                self.update_permissions(from, to, region.perms & !watched);
                 let pages = self.executable_pages.range(from & !0xfff..=to).copied().collect::<Vec<_>>();
                 for page in pages {
-                    let perms = (region.perms | perm::EXEC) & !perm::WRITE;
+                    let perms = (region.perms | perm::EXEC) & !watched;
                     self.update_permissions(page.max(from), (page | 0xfff).min(to), perms);
                 }
             }
@@ -1333,6 +1426,29 @@ impl Vm {
         for page in self.inactive_views(begin, end) {
             self.update_permissions(page, page | 0xfff, perm::NONE);
         }
+    }
+
+    /// Split a range where the watches of memory change. Get each part with the permissions that the watches take from
+    /// it. The ends are inclusive.
+    fn split_at_watches(&self, begin: u64, end: u64) -> Vec<(u64, u64, u8)> {
+        let writes = self.watched_writes.iter().map(|(begin, end)| (*begin, *end, perm::WRITE));
+        let accesses = self.watched_accesses.iter().filter(|_| !self.is_watch_paused);
+        let watches: Vec<_> = accesses
+            .map(|watch| (watch.begin, watch.end, watch.accesses))
+            .chain(writes)
+            .filter(|(watch_begin, watch_end, _)| *watch_begin <= end && begin <= *watch_end)
+            .collect();
+        let mut starts = vec![begin];
+        starts.extend(watches.iter().map(|watch| watch.0).filter(|start| *start > begin));
+        starts.extend(watches.iter().filter(|watch| watch.1 < end).map(|watch| watch.1 + 1));
+        starts.sort_unstable();
+        starts.dedup();
+        let ends = starts.iter().skip(1).map(|next| next - 1).chain([end]);
+        let get_watched = |from: u64, to: u64| {
+            let overlapping = watches.iter().filter(|(begin, end, _)| *begin <= from && to <= *end);
+            overlapping.fold(0, |watched, (_, _, bits)| watched | bits)
+        };
+        starts.iter().zip(ends).map(|(from, to)| (*from, to, get_watched(*from, to))).collect()
     }
 
     fn update_permissions(&mut self, begin: u64, end: u64, perms: u8) {
@@ -1417,13 +1533,13 @@ impl Vm {
         }
     }
 
-    /// Set the ranges, with inclusive ends, of code that must not run before the owner looks at it.
+    /// Set the ranges of code that must not run before the owner looks at it. They have inclusive ends, are in the order
+    /// of their addresses, and do not overlap.
     pub fn watch_code(&mut self, ranges: Vec<(u64, u64)>) {
-        let changed: HashSet<(u64, u64)> = ranges.iter().chain(&self.watched_code).copied().collect();
-        for range in &changed {
-            if !(ranges.contains(range) && self.watched_code.contains(range)) {
-                self.invalidate_code(range.0, range.1);
-            }
+        let previous: HashSet<(u64, u64)> = self.watched_code.iter().copied().collect();
+        let next: HashSet<(u64, u64)> = ranges.iter().copied().collect();
+        for (begin, end) in previous.symmetric_difference(&next) {
+            self.invalidate_code(*begin, *end);
         }
         self.watched_code = ranges;
     }
@@ -1432,6 +1548,17 @@ impl Vm {
     pub fn watch_writes(&mut self, begin: u64, end: u64) {
         self.watched_writes.push((begin, end));
         self.update_protection(begin & !0xfff, end | 0xfff);
+    }
+
+    /// Stop the guest before it accesses some memory. An access that does not touch this memory has its usual speed.
+    pub fn watch_accesses(&mut self, watches: Vec<AccessWatch>) {
+        let previous = std::mem::replace(&mut self.watched_accesses, watches);
+        let is_same =
+            |watch: &&AccessWatch| self.watched_accesses.contains(watch) && previous.contains(watch);
+        let changed = previous.iter().chain(&self.watched_accesses).filter(|watch| !is_same(watch));
+        for AccessWatch { begin, end, .. } in changed.copied().collect::<Vec<_>>() {
+            self.update_protection(begin & !0xfff, end | 0xfff);
+        }
     }
 
     /// Let the guest run the code of a page, and keep the permissions of its region.
@@ -1489,6 +1616,9 @@ impl Vm {
         }
         self.cpu.mem.mapping_changed = false;
         self.regions.insert(index, Region { begin, end, perms });
+        if !self.watched_accesses.is_empty() {
+            self.update_protection(begin, end);
+        }
         Ok(())
     }
 

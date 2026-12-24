@@ -18,7 +18,7 @@ use pcode::VarNode;
 use super::{
     softfloat::F80,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, GENERAL_PROTECTION, Progress},
-    vm::{Vm, VmExit},
+    vm::{AccessWatch, Vm, VmExit, overlaps_sorted},
     x87::X87,
 };
 use crate::{
@@ -85,7 +85,7 @@ pub enum EngineExit {
     Code {
         address: u64,
     },
-    /// The guest is about to access mapped memory, see `set_access_stops`.
+    /// The guest is about to access mapped memory, see `set_access_stops` and `watch_accesses`.
     Access {
         is_write: bool,
         address: u64,
@@ -143,6 +143,8 @@ pub struct EmuEngine {
     code_stops: Vec<(u64, u64)>,
     block_stops: Vec<(u64, u64)>,
     pub(super) stops_at_accesses: bool,
+    /// Whether the guest stops when the current instruction ends.
+    stops_after_instruction: bool,
     /// Whether the trap flag was set at the start of the current instruction.
     pub(super) traps: bool,
     /// Whether the caller ended an instruction that ran with the trap flag.
@@ -196,8 +198,17 @@ const SEGMENT_REGISTERS: [arch::Register; 6] = [
     arch::X86_REG_GS,
 ];
 
-fn is_in(ranges: &[(u64, u64)], address: u64) -> bool {
-    ranges.iter().any(|(begin, end)| *begin <= address && address <= *end)
+/// Join the ranges that overlap. The result is in the order of the addresses.
+fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (begin, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if begin <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((begin, end)),
+        }
+    }
+    merged
 }
 
 impl EmuEngine {
@@ -312,6 +323,7 @@ impl EmuEngine {
             code_stops: Vec::new(),
             block_stops: Vec::new(),
             stops_at_accesses: false,
+            stops_after_instruction: false,
             traps: false,
             is_trap_pending: false,
             remaining: 0,
@@ -600,6 +612,7 @@ impl EmuEngine {
 
     /// Stop before each instruction in these ranges, with inclusive ends.
     pub fn set_code_stops(&mut self, ranges: Vec<(u64, u64)>) {
+        let ranges = merge_ranges(ranges);
         if ranges != self.code_stops {
             self.code_stops = ranges;
             self.update_watched_code();
@@ -615,12 +628,31 @@ impl EmuEngine {
     }
 
     fn update_watched_code(&mut self) {
-        self.vm.watch_code(self.code_stops.iter().chain(&self.block_stops).copied().collect());
+        let ranges = self.code_stops.iter().chain(&self.block_stops).copied().collect();
+        self.vm.watch_code(merge_ranges(ranges));
     }
 
     /// Stop before each memory access of the guest.
     pub fn set_access_stops(&mut self, is_enabled: bool) {
         self.stops_at_accesses = is_enabled;
+    }
+
+    /// Stop before each memory access of the guest that touches one of these ranges, with inclusive ends. The boolean
+    /// is true for the writes, and false for the reads.
+    ///
+    /// Other accesses keep their speed, because the engine takes the permissions of the memory in the ranges.
+    pub fn watch_accesses(&mut self, ranges: &[(u64, u64, bool)]) {
+        let make_watch = |(begin, end, is_write): &(u64, u64, bool)| AccessWatch {
+            begin: *begin,
+            end: *end,
+            accesses: if *is_write { perm::WRITE } else { perm::READ },
+        };
+        self.vm.watch_accesses(ranges.iter().map(make_watch).collect());
+    }
+
+    /// Stop the guest with `Count` when the current instruction ends, after an `Access` exit.
+    pub fn stop_after_instruction(&mut self) {
+        self.stops_after_instruction = true;
     }
 
     /// Stop before the guest writes to a range. `end` is inclusive.
@@ -685,6 +717,7 @@ impl EmuEngine {
         self.set_pc(address);
         self.reported_code = None;
         self.reported_block = None;
+        self.stops_after_instruction = false;
         self.is_trap_pending = false;
         self.remaining = if count == 0 { u64::MAX } else { count };
         self.deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -719,11 +752,12 @@ impl EmuEngine {
         }
         let pc = self.pc();
         let is_suspended = self.vm.is_suspended();
+        let is_code_stop = overlaps_sorted(&self.code_stops, pc, pc);
         if !is_suspended {
-            if self.remaining == 0 {
+            if self.remaining == 0 || std::mem::take(&mut self.stops_after_instruction) {
                 return Some(EngineExit::Count);
             }
-            if is_in(&self.code_stops, pc) && self.reported_code != Some(pc) {
+            if is_code_stop && self.reported_code != Some(pc) {
                 self.reported_code = Some(pc);
                 return Some(EngineExit::Code { address: pc });
             }
@@ -735,7 +769,6 @@ impl EmuEngine {
         }
         self.vm.arm_trap_flag(self.vm.trap_flag());
         let before = self.vm.instruction_count();
-        let is_code_stop = is_in(&self.code_stops, pc);
         let mut exit = if self.stops_at_accesses
             || self.traps
             || is_code_stop
@@ -749,9 +782,8 @@ impl EmuEngine {
             self.count_instructions(before);
             let before = self.vm.instruction_count();
             let range = self.vm.code_range_at_pc().unwrap_or((self.pc(), self.pc()));
-            let overlaps = |stops: &[(u64, u64)]| stops.iter().any(|(b, e)| *b <= range.1 && range.0 <= *e);
-            if overlaps(&self.code_stops) {
-                if is_in(&self.code_stops, self.pc()) {
+            if overlaps_sorted(&self.code_stops, range.0, range.1) {
+                if overlaps_sorted(&self.code_stops, self.pc(), self.pc()) {
                     return None;
                 }
                 exit = self.vm.step(false);
@@ -776,7 +808,7 @@ impl EmuEngine {
     }
 
     fn has_step_modes(&self) -> bool {
-        self.stops_at_accesses || self.vm.trap_flag()
+        self.stops_at_accesses || self.stops_after_instruction || self.vm.trap_flag()
     }
 
     fn count_instructions(&mut self, before: u64) {

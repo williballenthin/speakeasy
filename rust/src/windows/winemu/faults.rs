@@ -55,13 +55,16 @@ impl WindowsEmulator {
         const ALL: (u64, u64) = (0, u64::MAX);
         let mut code_stops = Vec::new();
         let mut block_stops = self.get_changed_dyn_code_ranges();
+        let mut watches = Vec::new();
         let mut needs_accesses = false;
         for hook in self.hooks.iter().filter(|hook| hook.is_enabled) {
             let range = if hook.begin > hook.end { ALL } else { (hook.begin, hook.end) };
             match &hook.kind {
                 HookKind::Code(_) | HookKind::Block(_) => code_stops.push(range),
                 HookKind::ApiEntry => block_stops.push(range),
-                HookKind::ReadMem(_) | HookKind::WriteMem(_) => needs_accesses = true,
+                HookKind::ReadMem(_) | HookKind::WriteMem(_) if range == ALL => needs_accesses = true,
+                HookKind::ReadMem(_) => watches.push((range.0, range.1, false)),
+                HookKind::WriteMem(_) => watches.push((range.0, range.1, true)),
                 _ => {}
             }
         }
@@ -73,6 +76,7 @@ impl WindowsEmulator {
         self.emu_eng.set_code_stops(code_stops);
         self.emu_eng.set_block_stops(block_stops);
         self.emu_eng.set_access_stops(needs_accesses);
+        self.emu_eng.watch_accesses(if needs_accesses { &[] } else { &watches });
         self.emu_eng.enable_trace(self.is_tracing());
     }
 
