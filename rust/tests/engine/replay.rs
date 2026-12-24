@@ -58,13 +58,6 @@ pub fn unhex(text: &str) -> Vec<u8> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
 }
 
-impl Case {
-    /// Whether the case writes to its own code.
-    fn changes_code(&self) -> bool {
-        self.result.accesses.iter().any(|(address, is_write)| *is_write != 0 && address & !0xFFF == CODE)
-    }
-}
-
 /// A difference of one part of the result.
 struct Problem {
     part: String,
@@ -105,8 +98,6 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const MMX: &str =
         "Unicorn resets the top of the stack before an MMX instruction fails, and Intel changes nothing";
 
-    const OWN_CODE: &str =
-        "Unicorn starts an instruction a second time if it changes the code of its own block";
     const FLAGS: &str =
         "Unicorn does not always report the carry, adjust and overflow flags correctly in a run with a count";
     const LOWEST_BIT: &str = "Unicorn inverts the carry flag of `blsi`";
@@ -131,6 +122,8 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const SSSE3: &str = "Unicorn does not change to the MMX state for the SSSE3 instructions";
     const HORIZONTAL: &str = "Unicorn computes the horizontal operations from a changed operand if both operands are the same register";
     const MASKED_STORE: &str = "Unicorn continues a masked store after a byte that it cannot write";
+    const MASKS: &str = "Unicorn runs an AVX-512 mask instruction as the instruction that has the opcode without a VEX prefix";
+    const UPPER: &str = "Unicorn runs `vzeroupper` and `vzeroall` as `emms`";
     const NO_PREFIX: &str = "Unicorn ignores an operand size prefix before `movhlps`, `movlhps` and `movnti`, and Intel gives #UD";
     const SWAPPED: &str =
         "Unicorn reports the value of a failed store before it changes the order of the bytes";
@@ -142,7 +135,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     let number = |text: &str| u64::from_str_radix(text, 16).unwrap_or(0);
     let difference = number(&problem.expected) ^ number(&problem.actual);
     let last_event = |kind: &str| case.result.events.last().is_some_and(|event| event[0] == kind);
-    match name {
+    match name.strip_prefix('v').filter(|_| code.vex.is_some()).unwrap_or(name) {
         _ if code.has_lock
             && code.map == OpcodeMap::OneByte
             && matches!(code.opcode, 0x70..=0x7F | 0xD8..=0xDF) =>
@@ -160,6 +153,8 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         }
         "rdtsc" | "rdtscp" if matches!(part, "EAX" | "EDX" | "RAX" | "RDX") => Some(TIME),
         "cpuid" if matches!(part, "ECX" | "RCX") && difference == 1 << 31 => Some(HYPERVISOR),
+        _ if code.vex.is_some() && name.starts_with('k') => Some(MASKS),
+        "zeroupper" | "zeroall" => Some(UPPER),
         "xbegin" | "xabort" => Some(TRANSACTION),
         "vmwrite" if code.has_operand_prefix => Some(SSE4A),
         "movhlps" | "movlhps" | "movnti" if code.has_operand_prefix => Some(NO_PREFIX),
@@ -225,7 +220,6 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         _ if part.starts_with("FP") && is_smallest_with_other_sign(&problem.expected, &problem.actual) => {
             Some(DENORMAL)
         }
-        _ if case.changes_code() && (case.count > 1 || matches!(part, "EIP" | "RIP")) => Some(OWN_CODE),
         _ if part == "EFLAGS" && case.count > 1 && difference & !0x811 == 0 => Some(FLAGS),
         _ if part == "memory"
             && case.count > 1

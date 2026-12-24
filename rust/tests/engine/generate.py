@@ -484,9 +484,10 @@ def get_vex_forms():
         choices = itertools.product((1, 2, 3), range(256), range(4), (0, 1), (0, 1) if bits == 64 else (0,))
         for opcode_map, opcode, prefix, is_256bit, is_wide in choices:
             is_shift = opcode_map == 1 and 0x71 <= opcode <= 0x73
+            is_store = opcode_map == 1 and opcode == 0x11
             for modrm in [0xC1 | field << 3 for field in range(8)] if is_shift else (0x0B, 0xCA):
                 # A field of ones tells that there is no first source.
-                for source in (modrm & 7 if is_shift else modrm >> 3 & 7, 0):
+                for source in (modrm & 7 if is_shift or is_store else modrm >> 3 & 7, 0):
                     fields = is_wide << 7 | (~source & 15) << 3 | is_256bit << 2 | prefix
                     code = bytes([0xC4, 0xE0 | opcode_map, fields, opcode, modrm, 5, 0, 0, 0, 0])
                     insn = next(md.disasm(code, 0x1000, 1), None)

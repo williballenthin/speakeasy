@@ -131,9 +131,6 @@ pub struct VectorInstruction {
 
 /// Get the vector operation of an instruction. Return `None` if the instruction is not one of them.
 pub fn decode_vector(decoded: &Decoded) -> Option<VectorInstruction> {
-    if decoded.vex.is_some() {
-        return None;
-    }
     match decoded.map {
         OpcodeMap::OneByte => None,
         OpcodeMap::TwoByte => decode_two_byte(decoded),
@@ -577,17 +574,50 @@ pub struct FloatCompare {
 }
 
 pub fn decode_compare(decoded: &Decoded) -> Option<FloatCompare> {
-    let is_compare = decoded.vex.is_none()
-        && decoded.repeat.is_none()
+    let is_compare = decoded.repeat.is_none()
         && decoded.map == OpcodeMap::TwoByte
         && matches!(decoded.opcode, 0x2E | 0x2F);
     is_compare.then_some(FloatCompare { is_double: decoded.has_operand_prefix })
 }
 
+/// Whether an instruction with a VEX prefix computes its result from the register in the prefix and from the operand of
+/// the ModRM byte. Its SSE form uses the destination in place of the first source.
+pub fn has_first_source(decoded: &Decoded) -> bool {
+    let is_scalar = decoded.repeat.is_some();
+    match (decoded.map, decoded.opcode) {
+        (OpcodeMap::OneByte, _) => false,
+        (OpcodeMap::TwoByte, 0x10 | 0x11) => is_scalar && !decoded.is_memory(),
+        (OpcodeMap::TwoByte, 0x12 | 0x16) => !is_scalar,
+        (OpcodeMap::TwoByte, 0x2A | 0x51..=0x53 | 0x5A) => is_scalar,
+        (
+            OpcodeMap::TwoByte,
+            0x14
+            | 0x15
+            | 0x54..=0x59
+            | 0x5C..=0x6D
+            | 0x74..=0x76
+            | 0x7C
+            | 0x7D
+            | 0xC2
+            | 0xC4
+            | 0xC6
+            | 0xD0..=0xD5
+            | 0xD8..=0xE5
+            | 0xE8..=0xEF
+            | 0xF1..=0xF6
+            | 0xF8..=0xFE,
+        ) => true,
+        (OpcodeMap::TwoByte, _) => false,
+        (OpcodeMap::Map38, opcode) => {
+            matches!(opcode, 0x00..=0x0B | 0x28 | 0x29 | 0x2B | 0x37..=0x40 | 0xDC..=0xDF)
+        }
+        (OpcodeMap::Map3A, opcode) => matches!(opcode, 0x0A..=0x0F | 0x20..=0x22 | 0x40..=0x42 | 0x44),
+    }
+}
+
 /// Whether the instruction is `ptest`.
 pub fn is_test(decoded: &Decoded) -> bool {
-    decoded.vex.is_none()
-        && decoded.repeat.is_none()
+    decoded.repeat.is_none()
         && decoded.has_operand_prefix
         && decoded.map == OpcodeMap::Map38
         && decoded.opcode == 0x17

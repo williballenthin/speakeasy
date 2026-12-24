@@ -112,9 +112,8 @@ class Scenario:
         self.repairs.append((base, size, permissions))
         self.steps.append({"repair": [base, size, permissions]})
 
-    def run(self, count=0, start=CODE, has_artifact=False):
-        """Run, and record the result. ``has_artifact`` is for code that changes its own block: Unicorn starts such an
-        instruction twice, so its counts are not the expected ones."""
+    def run(self, count=0, start=CODE):
+        """Run, and record the result."""
         self.count, self.accesses, self.events, self.has_failed = 0, [], [], False
         try:
             self.emu.emu_start(start, 1 << 63, count=count)
@@ -123,11 +122,10 @@ class Scenario:
         registers = {n: self.emu.reg_read(getattr(u, "UC_X86_REG_" + n)) for n in GENERAL[self.bits] + CONTROL}
         result = {"events": self.events, "registers": registers}
         result["flags"] = self.emu.reg_read(u.UC_X86_REG_EFLAGS) & REPORTED_FLAGS
-        if not has_artifact:
-            # Unicorn also calls the hook for a write to memory that is not mapped.
-            regions = list(self.emu.mem_regions())
-            accesses = [a for a in self.accesses if any(begin <= a[0] <= end for begin, end, _ in regions)]
-            result |= {"count": self.count, "accesses": accesses}
+        # Unicorn also calls the hook for a write to memory that is not mapped.
+        regions = list(self.emu.mem_regions())
+        accesses = [a for a in self.accesses if any(begin <= a[0] <= end for begin, end, _ in regions)]
+        result |= {"count": self.count, "accesses": accesses}
         result["data"] = [[a, bytes(self.emu.mem_read(a, 0x40)).hex()] for a in (DATA, DATA + 0x1000, STACK - 0x20)]
         self.steps.append({"start": [start, count], "result": result})
 
@@ -216,11 +214,27 @@ def make_scenarios():
 
     # mov byte [next + 1], 0x42; next: mov al, 0x11; hlt
     code = "c6050800010042b011f4"
-    add("change_next_instruction", code).run(has_artifact=True)
+    add("change_next_instruction", code).run()
     # The same with a jump between the instructions.
     add("change_next_block", "c6050a00010042eb00b011f4").run()
     # 1: mov al, 0x11; add ebx, eax; inc byte [1b + 1]; dec ecx; jnz 1b; hlt
-    add("change_own_loop", "b01101c3fe0501000100 4975f3f4", ECX=300).run(has_artifact=True)
+    add("change_own_loop", "b01101c3fe0501000100 4975f3f4", ECX=300).run()
+    # A write to another mapping can look like a change of the block that runs, see `ram_layout.rs`. Each page of the
+    # second mapping gets a write to the offset of the code.
+    # 1: movups [edi], xmm0; rep movsb; add edi, 0xfef; mov cl, 2; dec edx; jnz 1b; hlt
+    for name in ("two_mappings", "data_mapping", "removed_mapping", "changed_mapping"):
+        scenario = add(f"write_to_{name}", "f4", EDI=0x80100, ESI=DATA, ECX=2, EDX=24)
+        scenario.map(0x70000, 0x8000, READ | WRITE | EXEC)
+        if name == "removed_mapping":
+            scenario.map(0x40000, 0x3000, READ | WRITE)
+            scenario.unmap(0x41000, 0x1000)
+        scenario.map(0x80000, 0x20000, READ | WRITE | (EXEC if name != "data_mapping" else 0))
+        if name == "changed_mapping":
+            scenario.protect(0x84000, 0x2000, READ | WRITE)
+            scenario.protect(0x84000, 0x2000, READ | WRITE | EXEC)
+        code = "0f1107 f3a4 81c7fe0f0000 b102 4a 75f0 f4"
+        scenario.write(0x73100, bytes.fromhex(code))
+        scenario.run(start=0x73100)
     # A loop that writes data next to its code.
     add("write_next_to_loop", "880f474975faf4", EDI=CODE + 0x800, ECX=300).run()
     # 1: xor byte [esi], 0x55; inc esi; dec ecx; jnz 1b; jmp decoded

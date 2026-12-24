@@ -166,7 +166,8 @@ pub fn is_ignored(decoded: &Decoded) -> bool {
 fn has_vex_form(decoded: &Decoded) -> bool {
     let has_66 = decoded.has_operand_prefix && decoded.repeat.is_none();
     let has_prefix = decoded.has_operand_prefix || decoded.repeat.is_some();
-    if decoded.vex.is_some_and(|vex| vex.is_256bit) {
+    let is_empty = decoded.map == OpcodeMap::TwoByte && decoded.opcode == 0x77;
+    if decoded.vex.is_some_and(|vex| vex.is_256bit) && !is_empty {
         return false;
     }
     match (decoded.map, decoded.opcode) {
@@ -201,7 +202,11 @@ impl SystemInstruction {
             return Some(Self::Undefined);
         }
         match decoded.map {
-            _ if decoded.vex.is_some() => (!has_vex_form(decoded)).then_some(Self::Undefined),
+            _ if decoded.vex.is_some() && !has_vex_form(decoded) => Some(Self::Undefined),
+            OpcodeMap::TwoByte if decoded.vex.is_some() && decoded.opcode == 0xF7 => {
+                Some(if decoded.is_memory() { Self::Undefined } else { Self::MaskedMove })
+            }
+            _ if decoded.vex.is_some() => None,
             OpcodeMap::OneByte => Self::from_one_byte_opcode(decoded),
             OpcodeMap::TwoByte => Self::from_two_byte_opcode(decoded),
             // `invept`, `invvpid`, `invpcid`, `movdir64b` and `movdiri` belong to extensions that the processor does

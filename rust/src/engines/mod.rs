@@ -6,6 +6,7 @@ pub mod icicle_eng;
 pub mod integer;
 pub mod lift;
 mod optimize;
+mod ram_layout;
 pub mod sleigh;
 pub mod sleigh_data;
 pub mod softfloat;

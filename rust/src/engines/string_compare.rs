@@ -22,7 +22,6 @@ pub struct StringCompare {
 pub fn decode_string_compare(decoded: &Decoded) -> Option<StringCompare> {
     let is_known = decoded.map == OpcodeMap::Map3A
         && matches!(decoded.opcode, 0x60..=0x63)
-        && decoded.vex.is_none()
         && decoded.has_operand_prefix
         && decoded.repeat.is_none();
     is_known.then_some(StringCompare {

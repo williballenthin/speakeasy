@@ -51,8 +51,8 @@ struct Outcome {
     events: Vec<Value>,
     registers: BTreeMap<String, u64>,
     flags: u64,
-    count: Option<u64>,
-    accesses: Option<Vec<(u64, u8)>>,
+    count: u64,
+    accesses: Vec<(u64, u8)>,
     data: Vec<(u64, String)>,
 }
 
@@ -104,8 +104,8 @@ fn run_step(
         events,
         registers: expected.registers.keys().map(|n| (n.clone(), replay::read(engine, n) as u64)).collect(),
         flags: engine.reg_read(arch::X86_REG_EFLAGS).unwrap() & 0x7C4,
-        count: expected.count.map(|_| count),
-        accesses: expected.accesses.as_ref().map(|_| accesses),
+        count,
+        accesses,
         data: expected.data.iter().map(|(a, text)| (*a, read(engine, *a, text.len() / 2))).collect(),
     }
 }
@@ -326,20 +326,6 @@ fn stops_before_a_write_to_a_watched_range() {
 }
 
 #[test]
-fn counts_an_instruction_once_if_it_changes_its_own_block() {
-    // mov byte [next + 1], 0x42; next: mov al, 0x11; hlt
-    for tier in TIERS {
-        let mut guest = Guest::new("c6050800010042 b011 f4", tier);
-        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
-        assert_eq!(guest.get(arch::X86_REG_EAX), 0x42);
-        assert_eq!(guest.engine.instruction_count(), 3);
-        let mut accesses = Vec::new();
-        guest.engine.drain_accesses(|address, is_write, count| accesses.push((address, is_write, count)));
-        assert_eq!(accesses, [(CODE + 8, true, 1)]);
-    }
-}
-
-#[test]
 fn runs_the_code_before_a_page_that_is_not_mapped() {
     for tier in TIERS {
         let mut guest = Guest::new("", tier);
@@ -427,4 +413,106 @@ fn stops_at_the_timeout_and_the_exit_event() {
     assert_eq!(guest.engine.start(CODE, Some(Duration::from_millis(20)), 0), EngineExit::Timeout);
     guest.engine.set_exit_event(Some(Arc::new(AtomicBool::new(true))));
     assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::ExitEvent);
+}
+
+#[test]
+fn runs_a_vex_instruction_like_its_sse_form_on_a_copy_of_the_first_source() {
+    // The immediate operand of the instructions that have one.
+    const DAA: u8 = 0x27;
+    const A: u128 = 0x4049_0FDB_3F9D_F3B6_C2F6_E979_0102_83FF;
+    const B: u128 = 0xBFF0_0000_4000_0000_3F80_0000_7F01_0302;
+    let maps: [(u8, &[u8]); 3] = [
+        (
+            1,
+            &[
+                0x14, 0x15, 0x54, 0x55, 0x57, 0x58, 0x5C, 0x60, 0x6D, 0x73, 0xC6, 0xD0, 0xDB, 0xDF, 0xEF,
+                0xF2, 0xFE,
+            ],
+        ),
+        (2, &[0x00, 0x02, 0x0B, 0x28, 0x2B, 0x37, 0x40, 0xDC, 0xDF]),
+        (3, &[0x0B, 0x0E, 0x0F, 0x21, 0x40, 0x44]),
+    ];
+    let scalars = [(3, 0x10), (2, 0x11), (2, 0x51), (3, 0x5A), (2, 0x5E)];
+    let packed =
+        maps.into_iter().flat_map(|(map, opcodes)| opcodes.iter().map(move |opcode| (map, 1, *opcode)));
+    for (map, prefix, opcode) in packed.chain(scalars.map(|(prefix, opcode)| (1, prefix, opcode))) {
+        // The destination is XMM1, the first source is XMM2 and the second is XMM3 or XMM1.
+        for second in [3, 1] {
+            let (field, destination, copied) = match opcode {
+                0x73 if map == 1 => (6, 1, second),
+                _ => (1, 1, 2),
+            };
+            if field == 6 && second == 1 {
+                continue;
+            }
+            let modrm =
+                |reg: u8, rm: u8| if opcode == 0x11 { 0xC0 | rm << 3 | reg } else { 0xC0 | reg << 3 | rm };
+            // In a shift by a constant, the field of the prefix is the destination.
+            let first = if field == 6 { destination } else { copied };
+            let vex =
+                [0xC4, 0xE0 | map, (!first & 15) << 3 | prefix, opcode, modrm(field, second), DAA, 0xF4];
+            let moved = if second == destination { 4 } else { second };
+            let (target, source) = if field == 6 { (6, destination) } else { (destination, moved) };
+            let escape: &[u8] = [&[0x0F][..], &[0x0F, 0x38], &[0x0F, 0x3A]][map as usize - 1];
+            let mandatory = [0x66, 0xF3, 0xF2][prefix as usize - 1];
+            // movaps xmm4, xmm1; movaps xmm1, first; the instruction
+            let mut sse = vec![0x0F, 0x28, 0xE1, 0x0F, 0x28, 0xC8 | copied, mandatory];
+            sse.extend(escape);
+            sse.extend([opcode, modrm(target, source), DAA, 0xF4]);
+            let results = [vex.to_vec(), sse].map(|code| {
+                let text: String = code.iter().map(|byte| format!("{byte:02x}")).collect();
+                let mut guest = Guest::new(&text, None);
+                for (name, value) in [("XMM1", B ^ A >> 3), ("XMM2", A), ("XMM3", B)] {
+                    guest.engine.write_named(name, value).unwrap();
+                }
+                assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt, "{text}");
+                ["XMM1", "XMM2", "XMM3"].map(|name| guest.engine.read_named(name).unwrap())
+            });
+            assert_eq!(results[0], results[1], "map {map}, opcode {opcode:02x}, second source {second}");
+        }
+    }
+}
+
+#[test]
+fn reports_the_descriptor_reads_when_the_owner_loads_a_segment_at_a_stop() {
+    const GDT: u64 = DATA + 0x100;
+    const SELECTOR: u64 = 8;
+    let mut guest = Guest::new("90 90 f4", None);
+    // A data segment, then one that is not present.
+    for (index, descriptor) in [(1, 0x00CF_9300_0000_FFFF_u64), (2, 0x00CF_1300_0000_FFFF)] {
+        guest.engine.mem_write(GDT + 8 * index, &descriptor.to_le_bytes()).unwrap();
+    }
+    guest.engine.set_gdtr(GDT, 0x1F);
+    guest.set(arch::X86_REG_ES, SELECTOR);
+    guest.engine.set_code_stops(vec![(CODE + 1, CODE + 1)]);
+    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Code { address: CODE + 1 });
+    guest.set(arch::X86_REG_DS, SELECTOR);
+    assert!(guest.engine.reg_write(arch::X86_REG_ES, 2 * SELECTOR).is_err());
+    assert_eq!(guest.get(arch::X86_REG_ES), SELECTOR);
+    guest.engine.finish();
+    guest.set(arch::X86_REG_FS, SELECTOR);
+    let mut accesses = Vec::new();
+    guest.engine.drain_accesses(|address, is_write, count| {
+        accesses.extend(std::iter::repeat_n((address - GDT, is_write), count as usize));
+    });
+    assert_eq!(accesses, [(12, false), (8, false), (12, false), (20, false)]);
+}
+
+#[test]
+fn counts_an_instruction_that_the_owner_skips() {
+    let mut guest = Guest::new("40 41 f4", None);
+    guest.engine.set_code_stops(vec![(CODE, CODE)]);
+    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Code { address: CODE });
+    guest.engine.count_skipped_instruction();
+    guest.engine.set_pc(CODE + 1);
+    assert_eq!(guest.engine.resume(), EngineExit::Halt);
+    assert_eq!(guest.get(arch::X86_REG_EAX), 0);
+    assert_eq!(guest.engine.instruction_count(), 3);
+    let mut executions = BTreeMap::new();
+    guest.engine.drain_executions(|addresses, count| {
+        for address in addresses {
+            *executions.entry(address - CODE).or_insert(0) += count;
+        }
+    });
+    assert_eq!(executions, BTreeMap::from([(0, 1), (1, 1), (2, 1)]));
 }

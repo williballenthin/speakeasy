@@ -45,6 +45,8 @@ enum Source {
     FloatCompare(FloatCompare),
     VectorTest,
     StringCompare(StringCompare),
+    /// A move or a bitwise operation with a VEX prefix.
+    VexMove,
 }
 
 impl Source {
@@ -65,6 +67,8 @@ impl Source {
             Self::VectorTest
         } else if let Some(instruction) = decode_string_compare(decoded) {
             Self::StringCompare(instruction)
+        } else if decoded.vex.is_some() && decoded.map == OpcodeMap::TwoByte {
+            Self::VexMove
         } else {
             Self::Specification
         }
@@ -235,6 +239,7 @@ impl Patcher {
             Source::FloatCompare(instruction) => self.emit_float_compare(&mut emitter, instruction),
             Source::VectorTest => emit_vector_test(&mut emitter),
             Source::StringCompare(instruction) => self.emit_string_compare(&mut emitter, instruction),
+            Source::VexMove => self.emit_vex_move(&mut emitter),
         }
         if uses_mmx(&decoded) {
             let tags = if decoded.opcode == 0x77 { 0xFFFF } else { 0 };
@@ -284,12 +289,17 @@ impl Patcher {
             get(instruction.source, source, instruction.source_size)
         };
         let source = emitter.extend(source, 16);
+        let (first, destination) = match decoded.vex {
+            Some(vex) if instruction.is_immediate => (destination, vex.register),
+            Some(vex) if vector::has_first_source(&decoded) => (vex.register, destination),
+            _ => (destination, destination),
+        };
         let old = if is_store || instruction.destination == Place::General {
             Value::Const(0, 16)
         } else {
             let old = get(
                 instruction.destination,
-                destination,
+                first,
                 if instruction.destination == Place::Mmx { 8 } else { 16 },
             );
             emitter.extend(old, 16).into()
@@ -306,8 +316,134 @@ impl Patcher {
         } else if instruction.destination == Place::General {
             emitter.set_register(destination, result);
         } else {
+            if first != destination && instruction.size < 16 {
+                emitter.copy(get(instruction.destination, destination, 16), old);
+            }
             emitter.copy(get(instruction.destination, destination, instruction.size), result);
         }
+    }
+
+    fn emit_vex_move(&self, emitter: &mut Emitter) {
+        let decoded = emitter.decoded;
+        let xmm = |index: u8| self.registers.xmm[index as usize];
+        let (register, is_memory) = (xmm(decoded.reg_index()), decoded.is_memory());
+        let first = xmm(decoded.vex.map_or(0, |vex| vex.register));
+        let scalar_size = match decoded.repeat {
+            Some(0xF3) => 4,
+            Some(_) => 8,
+            None => 16,
+        };
+        let is_movq = decoded.opcode == 0x7E && decoded.repeat.is_some();
+        match decoded.opcode {
+            // `vzeroall`, and `vzeroupper`, which changes only the parts of the registers that the engine does not have
+            0x77 => {
+                if decoded.vex.is_some_and(|vex| vex.is_256bit) {
+                    for register in &self.registers.xmm {
+                        emitter.copy(*register, Value::Const(0, 16));
+                    }
+                }
+            }
+            0x54..=0x57 | 0xDB | 0xDF | 0xEB | 0xEF => {
+                let operation = match decoded.opcode {
+                    0x54 | 0x55 | 0xDB | 0xDF => Op::IntAnd,
+                    0x56 | 0xEB => Op::IntOr,
+                    _ => Op::IntXor,
+                };
+                let source = self.read_vector(emitter, 16);
+                let halves = [0, 8].map(|offset| {
+                    let mut half = first.slice(offset, 8);
+                    if matches!(decoded.opcode, 0x55 | 0xDF) {
+                        half = emitter.convert(8, Op::IntNot, half);
+                    }
+                    emitter.compute(8, operation, half, source.slice(offset, 8))
+                });
+                emitter.copy(register.slice(0, 8), halves[0]);
+                emitter.copy(register.slice(8, 8), halves[1]);
+            }
+            0x10 | 0x11 if !is_memory && scalar_size < 16 => {
+                let (destination, source) = if decoded.opcode == 0x10 {
+                    (register, xmm(decoded.rm()))
+                } else {
+                    (xmm(decoded.rm()), register)
+                };
+                self.merge(emitter, destination, first, source.truncate(scalar_size), 0);
+            }
+            0x12 | 0x16 if scalar_size < 16 => {
+                // `vmovddup`, `vmovsldup` and `vmovshdup`
+                let (size, chosen) = match (scalar_size, decoded.opcode) {
+                    (8, _) => (8, [0, 0, 0, 0]),
+                    (_, 0x12) => (16, [0, 0, 8, 8]),
+                    _ => (16, [4, 4, 12, 12]),
+                };
+                let part = if size == 8 { 8 } else { 4 };
+                let source = self.read_vector(emitter, size);
+                let result = emitter.block.alloc_tmp(16);
+                for (i, offset) in chosen.into_iter().take(16 / part).enumerate() {
+                    emitter
+                        .copy(result.slice((i * part) as u8, part as u8), source.slice(offset, part as u8));
+                }
+                emitter.copy(register, result);
+            }
+            0x12 | 0x16 => {
+                let is_high = decoded.opcode == 0x16;
+                let half = if is_memory {
+                    self.read_vector(emitter, 8)
+                } else {
+                    xmm(decoded.rm()).slice(if is_high { 0 } else { 8 }, 8)
+                };
+                self.merge(emitter, register, first, half, if is_high { 8 } else { 0 });
+            }
+            0x6E => {
+                let operand = emitter.operand();
+                let value = emitter.read(operand, decoded.operand_size);
+                emitter.zero_extend(register, value);
+            }
+            0x7E if !is_movq => {
+                let operand = emitter.operand();
+                emitter.write(operand, register.truncate(decoded.operand_size));
+            }
+            0x10 | 0x28 | 0x6F | 0x7E => {
+                let size = match decoded.opcode {
+                    0x10 => scalar_size,
+                    0x7E => 8,
+                    _ => 16,
+                };
+                let value = self.read_vector(emitter, size);
+                emitter.zero_extend(register, value);
+            }
+            _ => {
+                let value = match decoded.opcode {
+                    0x11 => register.truncate(scalar_size),
+                    0x17 => register.slice(8, 8),
+                    0x13 | 0xD6 => register.truncate(8),
+                    _ => register,
+                };
+                if is_memory {
+                    let address = emitter.operand_address();
+                    emitter.store(address, value);
+                } else {
+                    emitter.zero_extend(xmm(decoded.rm()), value);
+                }
+            }
+        }
+    }
+
+    /// Read the operand of the ModRM byte: a vector register or memory.
+    fn read_vector(&self, emitter: &mut Emitter, size: u8) -> VarNode {
+        if emitter.decoded.is_memory() {
+            let address = emitter.operand_address();
+            emitter.read(Operand::Memory(address), size)
+        } else {
+            self.registers.xmm[emitter.decoded.rm() as usize].truncate(size)
+        }
+    }
+
+    /// Give `destination` the value of `first`, with `part` at an offset.
+    fn merge(&self, emitter: &mut Emitter, destination: VarNode, first: VarNode, part: VarNode, offset: u8) {
+        let result = emitter.block.alloc_tmp(16);
+        emitter.copy(result, first);
+        emitter.copy(result.slice(offset, part.size), part);
+        emitter.copy(destination, result);
     }
 
     fn emit_float_compare(&self, emitter: &mut Emitter, instruction: FloatCompare) {
