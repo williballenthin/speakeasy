@@ -2579,13 +2579,7 @@ impl Msvcrt {
     }
 
     fn get_block_size(emu: &WindowsEmulator, address: u64) -> u64 {
-        let size = emu
-            .get_heap_allocs()
-            .iter()
-            .rev()
-            .find(|(base, _, _)| *base == address)
-            .map(|(_, size, _)| *size);
-        size.unwrap_or_else(|| {
+        emu.get_heap_block_size(address).unwrap_or_else(|| {
             emu.get_address_map(address).map_or(0, |map| {
                 let map = map.borrow();
                 map.base + map.size - address

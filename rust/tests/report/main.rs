@@ -1,6 +1,6 @@
 //! Compare the report models, the profiler and the random numbers with values that the Python version of Speakeasy
 //! gives. `generate.py` writes these values.
-use std::{collections::BTreeSet, fs, io::Read, path::PathBuf, rc::Rc};
+use std::{collections::BTreeSet, fs, io::Read, path::PathBuf, rc::Rc, sync::Arc};
 
 use flate2::read::GzDecoder;
 use indexmap::IndexMap;
@@ -375,8 +375,8 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     profiler.record_exception_event(run, &pos(47), details);
 
     run.count_region_access(AccessKind::Read, 0x402000, 16, true, 1);
-    assert!(run.count_cached_region_access(AccessKind::Read, 0x40200F, 2));
-    assert!(!run.count_cached_region_access(AccessKind::Read, 0x402010, 1));
+    assert_eq!(run.count_cached_region_accesses(AccessKind::Read, &[0x40200F, 0x402010], 2), 1);
+    assert_eq!(run.count_cached_region_accesses(AccessKind::Read, &[0x402010], 1), 0);
     run.count_region_access(AccessKind::Exec, 0x401000, 16, true, 76);
     run.count_region_access(AccessKind::Exec, 0x401000, 16, false, 1);
     run.count_symbol_access(AccessKind::Read, 0x77002000, 0, || Some("kernel32.b".to_string()));
@@ -391,7 +391,7 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     profiler.record_dropped_files_event(run, files.map(|(path, data)| (path.to_string(), data)));
     let data_ref = profiler.artifact_store.put_bytes(b"image");
     profiler.artifact_store.put_bytes(b"not in the report");
-    run.memory_regions = vec![MemoryRegion {
+    run.memory_regions = vec![Arc::new(MemoryRegion {
         base: 0x400000,
         size: 5,
         permissions: "r--".to_string(),
@@ -400,7 +400,7 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
         section: Some("headers".to_string()),
         freed: Some(false),
         data_ref: Some(data_ref),
-    }];
+    })];
     run.loaded_modules = vec![LoadedModule {
         name: "sample.exe".to_string(),
         path: "C:\\sample.exe".to_string(),

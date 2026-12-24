@@ -139,7 +139,7 @@ impl Log for Logger {
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
             // The program continues if the reader of the log closed it.
-            let _ = writeln!(io::stderr(), "{}", record.args());
+            let _ = io::stderr().write_all(format!("{}\n", record.args()).as_bytes());
         }
     }
 

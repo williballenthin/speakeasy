@@ -1,5 +1,5 @@
 //! The part of the emulator that is only for user mode processes.
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -8,7 +8,7 @@ use crate::{
     bail,
     common::InvalidAccess,
     errors::{EmuError, Result},
-    memmgr::{MapOptions, MemMap},
+    memmgr::{MapOptions, MemMap, ReportedRegions},
     pe::Pe,
     profiler::{InputMetadata, Run},
     report::{ErrorInfo, ErrorType, FileType, LoadedModule, MemoryRegion, RunType},
@@ -907,11 +907,68 @@ impl WindowsEmulator {
         hasher.finalize().into()
     }
 
+    /// Get the key of the contents of mapped memory in the data of the report.
+    fn store_memory_content(&mut self, address: u64, size: u64) -> String {
+        let content = self.hash_memory_content(address, size);
+        if let Some(data_ref) = self.profiler.artifact_store.memory_refs.get(&content) {
+            return data_ref.clone();
+        }
+        let data_ref = self.profiler.artifact_store.put_chunks(|| self.emu_eng.mem_chunks(address, size));
+        self.profiler.artifact_store.memory_refs.insert(content, data_ref.clone());
+        data_ref
+    }
+
+    /// Get the regions of the report in a memory map, with their contents if `has_contents` is set.
+    fn get_report_regions(&mut self, shared: &Shared<MemMap>, has_contents: bool) -> Vec<Arc<MemoryRegion>> {
+        let get_data_ref = |emu: &mut Self, address: u64, size: u64| {
+            (has_contents && size <= MAX_CONTENT_SIZE).then(|| emu.store_memory_content(address, size))
+        };
+        let (base, size, prot, is_free, is_image, reported) = {
+            let mut map = shared.borrow_mut();
+            let is_image = self.get_image_module(&map).is_some();
+            (map.base, map.size, map.prot, map.free, is_image, map.reported.take())
+        };
+        let mut data_ref = None;
+        if !is_image {
+            data_ref = get_data_ref(self, base, size);
+            if let Some(reported) = reported
+                && (reported.prot, reported.is_free) == (prot, is_free)
+                && reported.regions.iter().all(|region| region.data_ref == data_ref)
+            {
+                let regions = reported.regions.clone();
+                shared.borrow_mut().reported = Some(reported);
+                return regions;
+            }
+        }
+        let keeps_freed = self.config.memory.freed_regions;
+        let mut regions = Vec::new();
+        for part in self.get_region_parts(shared) {
+            if is_image {
+                let start = (part.base - base).min(size);
+                let end = start.saturating_add(part.size).min(size);
+                data_ref = get_data_ref(self, base + start, end - start);
+            }
+            regions.push(Arc::new(MemoryRegion {
+                base: part.base,
+                size: part.size,
+                permissions: get_prot_string(part.perms.unwrap_or(0)),
+                tag: part.tag,
+                module: part.module,
+                section: part.section,
+                freed: keeps_freed.then_some(is_free),
+                data_ref: data_ref.take(),
+            }));
+        }
+        if !is_image {
+            shared.borrow_mut().reported = Some(ReportedRegions { prot, is_free, regions: regions.clone() });
+        }
+        regions
+    }
+
     /// Record the memory layout and the loaded modules in the report of the run.
     fn capture_memory_layout(&mut self, run: &Shared<Run>) {
-        let config = self.config.clone();
-        let captures_dumps = config.memory.final_contents;
-        let keeps_freed = config.memory.freed_regions;
+        let captures_dumps = self.config.memory.final_contents;
+        let keeps_freed = self.config.memory.freed_regions;
         let mut regions = Vec::new();
         for shared in self.get_mem_maps().to_vec() {
             let (base, size, is_free, is_guest) = {
@@ -921,33 +978,8 @@ impl WindowsEmulator {
             if is_free && !keeps_freed {
                 continue;
             }
-            let is_guest = is_guest && self.emu_eng.written_pages(base, size).is_some();
-            for part in self.get_region_parts(&shared) {
-                let start = (part.base - base).min(size);
-                let end = start.saturating_add(part.size).min(size);
-                let has_content = is_guest && end - start <= MAX_CONTENT_SIZE;
-                let content = has_content.then(|| self.hash_memory_content(base + start, end - start));
-                let data_ref =
-                    content.map(|content| match self.profiler.artifact_store.memory_refs.get(&content) {
-                        Some(data_ref) => data_ref.clone(),
-                        None => {
-                            let get_chunks = || self.emu_eng.mem_chunks(base + start, end - start);
-                            let data_ref = self.profiler.artifact_store.put_chunks(get_chunks);
-                            self.profiler.artifact_store.memory_refs.insert(content, data_ref.clone());
-                            data_ref
-                        }
-                    });
-                regions.push(MemoryRegion {
-                    base: part.base,
-                    size: part.size,
-                    permissions: get_prot_string(part.perms.unwrap_or(0)),
-                    tag: part.tag,
-                    module: part.module,
-                    section: part.section,
-                    freed: keeps_freed.then_some(is_free),
-                    data_ref,
-                });
-            }
+            let has_contents = is_guest && self.emu_eng.written_pages(base, size).is_some();
+            regions.extend(self.get_report_regions(&shared, has_contents));
         }
         let mut run = run.borrow_mut();
         run.memory_regions.extend(regions);

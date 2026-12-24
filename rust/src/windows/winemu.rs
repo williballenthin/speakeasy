@@ -20,6 +20,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::{
     bail,
@@ -205,7 +206,8 @@ pub struct WindowsEmulator {
     // The state of the kernel, and of a user mode emulator before a process exists. Each process has its own copy.
     pub cd: String,
     pub env: IndexMap<String, String>,
-    pub heap_allocs: Vec<(u64, u64, String)>,
+    /// The size of the last heap block at each address.
+    pub heap_sizes: FxHashMap<u64, u64>,
     pub veh_handlers: Vec<u64>,
     pub unhandled_exception_filter: u64,
     pub function_tables: Vec<FunctionTable>,
@@ -332,7 +334,7 @@ impl WindowsEmulator {
                 .iter()
                 .map(|(name, value)| (name.to_lowercase(), value.clone()))
                 .collect(),
-            heap_allocs: Vec::new(),
+            heap_sizes: FxHashMap::default(),
             veh_handlers: Vec::new(),
             unhandled_exception_filter: 0,
             function_tables: Vec::new(),
@@ -587,7 +589,10 @@ impl WindowsEmulator {
             Err(EmuError::OutOfMemory(_)) => return Ok(0),
             result => result?,
         };
-        self.with_heap_allocs(|allocs| allocs.push((address, size, heap.to_owned())));
+        match self.get_state_process().cloned() {
+            Some(process) => process.borrow_mut().heap_sizes.insert(address, size),
+            None => self.heap_sizes.insert(address, size),
+        };
         Ok(address)
     }
 
@@ -675,16 +680,11 @@ impl WindowsEmulator {
         })
     }
 
-    /// Get the address, size and heap name of each block that `heap_alloc` returned in the current process.
-    pub fn get_heap_allocs(&self) -> Vec<(u64, u64, String)> {
-        self.get_state_process().map_or_else(|| self.heap_allocs.clone(), |p| p.borrow().heap_allocs.clone())
-    }
-
-    /// Change the heap blocks of the current process.
-    pub fn with_heap_allocs<T>(&mut self, change: impl FnOnce(&mut Vec<(u64, u64, String)>) -> T) -> T {
-        match self.get_state_process().cloned() {
-            Some(process) => change(&mut process.borrow_mut().heap_allocs),
-            None => change(&mut self.heap_allocs),
+    /// Get the size that the last `heap_alloc` of the current process at `address` got, also after the block is free.
+    pub fn get_heap_block_size(&self, address: u64) -> Option<u64> {
+        match self.get_state_process() {
+            Some(process) => process.borrow().heap_sizes.get(&address).copied(),
+            None => self.heap_sizes.get(&address).copied(),
         }
     }
 

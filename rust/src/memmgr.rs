@@ -1,10 +1,16 @@
 //! The mapped and reserved memory of the emulator.
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use rustc_hash::FxHashMap;
 
 use crate::{
     common::{HookKind, InvalidAccess, PERM_MEM_EXEC, PERM_MEM_READ, PERM_MEM_RWX},
     engines::icicle_eng::Region,
     errors::{EmuError, Result},
+    report::MemoryRegion,
     shared::Shared,
     windows::{objman::Process, winemu::WindowsEmulator},
 };
@@ -70,6 +76,17 @@ pub struct MemMap {
     pub process: Option<Shared<Process>>,
     pub block_base: u64,
     pub block_size: u64,
+    /// The regions of the map in the report of the last run.
+    pub reported: Option<ReportedRegions>,
+}
+
+/// The regions of a map in the report, and the state of the map that they show. The runs share the regions of a map that
+/// did not change.
+#[derive(Clone, Debug)]
+pub struct ReportedRegions {
+    pub prot: Option<u32>,
+    pub is_free: bool,
+    pub regions: Vec<Arc<MemoryRegion>>,
 }
 
 impl MemMap {
@@ -101,6 +118,7 @@ impl MemMap {
             process: None,
             block_base,
             block_size,
+            reported: None,
         }
     }
 
@@ -119,6 +137,105 @@ impl MemMap {
     /// Get the tag, or an empty string if the allocation has no tag.
     pub fn get_tag(&self) -> &str {
         self.tag.as_deref().unwrap_or("")
+    }
+}
+
+/// The position of a map in the order of the allocations.
+pub type MapId = u64;
+
+/// The mapped allocations, in the order of the allocations.
+///
+/// Two allocations can overlap, for example after the emulator unmapped the pages of one and kept its `MemMap`. The
+/// oldest allocation that contains an address then owns the address. The base, the size and the block of a map in the
+/// collection do not change.
+#[derive(Debug, Default)]
+pub struct MemMaps {
+    maps: BTreeMap<MapId, Shared<MemMap>>,
+    next_id: MapId,
+    /// The maps that overlapped no other map when they were added, by base: the size and the map. An overlap of such a
+    /// map is with a newer map, so it owns each address that it contains.
+    disjoint: BTreeMap<u64, (u64, Shared<MemMap>)>,
+    /// The other maps, the oldest first.
+    overlapping: Vec<Shared<MemMap>>,
+    /// The maps of each block, by the base of the block.
+    blocks: FxHashMap<u64, Vec<MapId>>,
+}
+
+impl MemMaps {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Shared<MemMap>> {
+        self.maps.values()
+    }
+
+    pub fn to_vec(&self) -> Vec<Shared<MemMap>> {
+        self.iter().cloned().collect()
+    }
+
+    /// Get the position that the next allocation gets.
+    pub fn get_next_id(&self) -> MapId {
+        self.next_id
+    }
+
+    /// Get the allocations from the position `first` on.
+    pub fn get_since(&self, first: MapId) -> impl Iterator<Item = &Shared<MemMap>> {
+        self.maps.range(first..).map(|(_, map)| map)
+    }
+
+    /// Get the allocation that owns an address.
+    pub fn get(&self, address: u64) -> Option<&Shared<MemMap>> {
+        if let Some((base, (size, map))) = self.disjoint.range(..=address).next_back()
+            && address - base < *size
+        {
+            return Some(map);
+        }
+        self.overlapping.iter().find(|map| map.borrow().contains(address))
+    }
+
+    /// Get the allocations that have an address from `start` to `end`, without `end`, in no specific order.
+    pub fn get_in_range(&self, start: u64, end: u64) -> impl Iterator<Item = &Shared<MemMap>> {
+        let first = self.disjoint.range(..=start).next_back().map_or(start, |(base, _)| *base);
+        let disjoint = self.disjoint.range(first..end.max(first)).map(|(_, (_, map))| map);
+        disjoint.chain(&self.overlapping).filter(move |map| {
+            let map = map.borrow();
+            map.base < end && start < map.base.saturating_add(map.size)
+        })
+    }
+
+    /// Add an allocation as the newest one.
+    pub fn push(&mut self, map: Shared<MemMap>) {
+        let (base, size, block_base) = {
+            let map = map.borrow();
+            (map.base, map.size, map.block_base)
+        };
+        self.blocks.entry(block_base).or_default().push(self.next_id);
+        self.maps.insert(self.next_id, map.clone());
+        self.next_id += 1;
+        if size == 0 || self.get_in_range(base, base.saturating_add(size)).next().is_some() {
+            self.overlapping.push(map);
+        } else {
+            self.disjoint.insert(base, (size, map));
+        }
+    }
+
+    pub fn remove(&mut self, map: &Shared<MemMap>) {
+        let block_base = map.borrow().block_base;
+        let Some(ids) = self.blocks.get_mut(&block_base) else { return };
+        let Some(index) = ids.iter().position(|id| self.maps.get(id) == Some(map)) else { return };
+        let id = ids.remove(index);
+        if ids.is_empty() {
+            self.blocks.remove(&block_base);
+        }
+        self.maps.remove(&id);
+        let base = map.borrow().base;
+        if self.disjoint.get(&base).is_some_and(|(_, other)| other == map) {
+            self.disjoint.remove(&base);
+        } else {
+            self.overlapping.retain(|other| other != map);
+        }
+    }
+
+    /// Get the allocations of the block at `block_base`.
+    pub fn get_block(&self, block_base: u64) -> impl Iterator<Item = &Shared<MemMap>> {
+        self.blocks.get(&block_base).into_iter().flatten().map(|id| &self.maps[id])
     }
 }
 
@@ -158,7 +275,7 @@ impl Default for MapOptions<'_> {
 /// The state of the memory manager.
 #[derive(Debug)]
 pub struct MemoryManager {
-    pub maps: Vec<Shared<MemMap>>,
+    pub maps: MemMaps,
     pub mem_reserves: Vec<Shared<MemMap>>,
     block_base: u64,
     block_size: u64,
@@ -173,7 +290,7 @@ pub struct MemoryManager {
 impl Default for MemoryManager {
     fn default() -> Self {
         Self {
-            maps: Vec::new(),
+            maps: MemMaps::default(),
             mem_reserves: Vec::new(),
             block_base: 0,
             block_size: 0,
@@ -194,7 +311,7 @@ impl MemoryManager {
 
     /// Get the mapped allocation that contains an address.
     pub fn get_address_map(&self, address: u64) -> Option<Shared<MemMap>> {
-        self.maps.iter().find(|map| map.borrow().contains(address)).cloned()
+        self.maps.get(address).cloned()
     }
 
     /// Get the reserved range that contains an address.
@@ -313,11 +430,13 @@ impl WindowsEmulator {
             let map = map.borrow();
             (map.block_base, map.block_size)
         };
-        let in_block = |map: &Shared<MemMap>| map.borrow().block_base == block_base;
-        if self.memory.maps.iter().filter(|map| in_block(map)).all(|map| map.borrow().free) {
+        if self.memory.maps.get_block(block_base).all(|map| map.borrow().free) {
             self.memory.block_base = 0;
             self.mem_unmap(block_base, block_size)?;
-            self.memory.maps.retain(|map| !in_block(map));
+            let maps: Vec<_> = self.memory.maps.get_block(block_base).cloned().collect();
+            for map in &maps {
+                self.memory.maps.remove(map);
+            }
         }
         Ok(())
     }
@@ -399,7 +518,7 @@ impl WindowsEmulator {
 
     /// Get whether an address is in a mapped allocation or a reserved range.
     pub fn is_address_valid(&self, address: u64) -> bool {
-        self.get_address_map(address).is_some() || self.get_reserve_map(address).is_some()
+        self.memory.maps.get(address).is_some() || self.get_reserve_map(address).is_some()
     }
 
     /// Get the tag of the allocation that contains an address.
@@ -432,7 +551,7 @@ impl WindowsEmulator {
     }
 
     /// Get the mapped allocations.
-    pub fn get_mem_maps(&self) -> &[Shared<MemMap>] {
+    pub fn get_mem_maps(&self) -> &MemMaps {
         &self.memory.maps
     }
 

@@ -10,6 +10,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::{
     emu_struct::EmuStruct,
@@ -704,7 +705,8 @@ pub struct Process {
     pub function_tables: Vec<FunctionTable>,
     pub cd: String,
     pub env: IndexMap<String, String>,
-    pub heap_allocs: Vec<(u64, u64, String)>,
+    /// The size of the last heap block at each address.
+    pub heap_sizes: FxHashMap<u64, u64>,
     /// The standard input, output and error handles.
     std_handles: [u64; 3],
     pub peb: PEB,
@@ -772,7 +774,7 @@ impl Process {
             function_tables: Vec::new(),
             cd,
             env,
-            heap_allocs: Vec::new(),
+            heap_sizes: FxHashMap::default(),
             std_handles: [0xF001, 0xF002, 0xF003],
             peb,
             peb_ldr_data,

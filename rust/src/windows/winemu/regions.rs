@@ -391,43 +391,77 @@ impl WindowsEmulator {
 
     // Access counts
 
-    /// Count accesses at `address` for its symbol, and for its section or memory map.
+    /// Get the base and the size of the region of the report that contains `address`, and whether `address` is in its
+    /// range. See `find_region_part`.
+    fn find_region_range(&self, address: u64) -> Option<(u64, u64, bool)> {
+        let map = self.get_address_map(address)?;
+        let map = map.borrow();
+        let Some(module) = self.get_image_module(&map) else {
+            return Some((map.base, map.size, true));
+        };
+        let module = module.borrow();
+        let Some(headers_size) = module.sections.iter().map(|section| section.virtual_address).min() else {
+            return Some((map.base, map.size, true));
+        };
+        let offset = address - map.base;
+        if offset < headers_size {
+            return Some((map.base, headers_size, true));
+        }
+        let section = module.sections.iter().find(|section| {
+            offset >= section.virtual_address && offset - section.virtual_address < section.virtual_size
+        });
+        Some(section.map_or((map.base, map.size, false), |section| {
+            (map.base + section.virtual_address, section.virtual_size, true)
+        }))
+    }
+
+    /// Count `count` accesses at each of `addresses` for its symbol, and for its section or memory map.
     ///
     /// An access in a module image outside the headers and the sections counts for the region at the image base, which is
     /// the headers.
-    fn count_accesses(&mut self, run: &Shared<Run>, kind: AccessKind, address: u64, count: u64) {
-        run.borrow_mut().count_symbol_access(kind, address, count, || self.get_exact_symbol(address));
-        if run.borrow_mut().count_cached_region_access(kind, address, count) {
-            return;
+    fn count_accesses(&mut self, run: &mut Run, kind: AccessKind, addresses: &[u64], count: u64) {
+        for address in addresses {
+            run.count_symbol_access(kind, *address, count, || self.get_exact_symbol(*address));
         }
-        if let Some((part, in_range)) = self.find_region_part(address) {
-            run.borrow_mut().count_region_access(kind, part.base, part.size, in_range, count);
+        let mut rest = addresses;
+        while let Some(address) = rest.first() {
+            let mut counted = run.count_cached_region_accesses(kind, rest, count);
+            if counted == 0 {
+                if let Some((base, size, in_range)) = self.find_region_range(*address) {
+                    run.count_region_access(kind, base, size, in_range, count);
+                }
+                counted = 1;
+            }
+            rest = &rest[counted..];
         }
     }
 
     /// Add the instructions and the memory accesses that the engine counted to the counts of `run`.
     pub(super) fn record_traces(&mut self, run: &Shared<Run>) {
         let has_accesses = self.config.memory.accesses;
-        let has_coverage = self.config.code.coverage;
-        let mut executions: Vec<(Vec<u64>, u64)> = Vec::new();
-        self.emu_eng.drain_executions(|addresses, count| executions.push((addresses.to_vec(), count)));
+        // The addresses of all executions, and the end in `addresses` and the count of each one.
+        let mut addresses: Vec<u64> = Vec::new();
+        let mut executions: Vec<(usize, u64)> = Vec::new();
+        self.emu_eng.drain_executions(|executed, count| {
+            addresses.extend_from_slice(executed);
+            executions.push((addresses.len(), count));
+        });
         let mut accesses = Vec::new();
         self.emu_eng.drain_accesses(|address, reads, writes| accesses.push((address, reads, writes)));
-        for (addresses, count) in executions {
-            if has_coverage {
-                run.borrow_mut().coverage.extend(addresses.iter().copied());
-            }
-            if has_accesses {
-                for address in addresses {
-                    self.count_accesses(run, AccessKind::Exec, address, count);
-                }
-            }
+        let mut run = run.borrow_mut();
+        if self.config.code.coverage {
+            run.coverage.extend(addresses.iter().copied());
         }
         if has_accesses {
+            let mut start = 0;
+            for (end, count) in executions {
+                self.count_accesses(&mut run, AccessKind::Exec, &addresses[start..end], count);
+                start = end;
+            }
             for (address, reads, writes) in accesses {
                 for (kind, count) in [(AccessKind::Read, reads), (AccessKind::Write, writes)] {
                     if count > 0 {
-                        self.count_accesses(run, kind, address, count);
+                        self.count_accesses(&mut run, kind, &[address], count);
                     }
                 }
             }

@@ -617,7 +617,7 @@ fn virtual_protect(
     if dwSize == 0 {
         fail!(emu, ERROR_INVALID_PARAMETER, 0);
     }
-    if lpflOldProtect == 0 || !emu.get_mem_maps().iter().any(|map| map.borrow().contains(lpAddress)) {
+    if lpflOldProtect == 0 || emu.get_address_map(lpAddress).is_none() {
         return Ok(0);
     }
     // Windows changes every page that the range touches.

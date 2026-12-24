@@ -29,6 +29,10 @@ An API handler that calls guest code is a generator in Python. In Rust, the hand
 
 The counts of instructions, blocks and memory accesses need no hook. The engine adds p-code to each translated block that counts the runs of the block, and calls a small function after each memory access that adds one to a counter of the page. The report needs the accesses of each memory region and of each symbol. A page that small allocations share, or that has symbols, therefore has a counter for each address, see `engines/access_counts.rs`.
 
+`MemMaps` in `memmgr.rs` holds the mapped allocations. It keeps their order, and has an index by address and by block, because the emulator looks up a map for each API call and each memory access that it counts. The emulator can unmap pages and keep the `MemMap`, so two maps can contain an address. The index gives the oldest one, as a scan in the order of the allocations does.
+
+The report has all memory regions at the end of each run. A program that starts many processes has thousands of regions, and most of them do not change between two runs. The emulator keeps the regions of a map with the map (`ReportedRegions`), and the runs share them until the map or its contents change. The report also shares the events with the run.
+
 ## PE files
 
 `pe.rs` reads each PE file. The crate `object` supplies the layout of the structures. `Pe::parse` checks the headers and maps the file to its image as the Windows loader does. The tables come from the mapped image and are found by RVA, because this is the memory that Windows and the guest see. A read past the data of a section gives zeros.

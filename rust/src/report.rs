@@ -1,4 +1,6 @@
 //! The models of the JSON report.
+use std::sync::Arc;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
@@ -425,7 +427,7 @@ pub struct LoadedModule {
 pub struct MemoryLayout {
     /// Memory regions, with one region for the headers and one for each section of a module image.
     #[serde(default)]
-    pub layout: Vec<MemoryRegion>,
+    pub layout: Vec<Arc<MemoryRegion>>,
     /// Modules that are loaded at the end of the run.
     #[serde(default)]
     pub modules: Vec<LoadedModule>,
@@ -488,7 +490,7 @@ pub struct RunReport {
     pub error: Option<ErrorInfo>,
     /// Events of the run, in order.
     #[serde(default)]
-    pub events: Vec<AnyEvent>,
+    pub events: Arc<Vec<AnyEvent>>,
     /// Read, write and execute counts of the regions and the symbols.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accesses: Option<MemoryAccesses>,

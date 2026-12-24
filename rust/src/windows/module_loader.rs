@@ -69,7 +69,7 @@ impl WindowsEmulator {
         }
 
         let original_modules = self.modules.clone();
-        let original_maps = self.memory.maps.clone();
+        let first_map = self.memory.maps.get_next_id();
         let original_bindings = self.module_loader.import_bindings.clone();
         let original_shared = self.module_loader.shared_peb_modules.clone();
         let original_peb_modules = self.snapshot_peb_modules();
@@ -89,14 +89,15 @@ impl WindowsEmulator {
             self.module_loader.shared_peb_modules = original_shared;
             let modules = &self.modules;
             self.module_loader.guest_dependencies.retain(|module| modules.contains(module));
-            for map in self.memory.maps.clone() {
+            let added: Vec<_> = self.memory.maps.get_since(first_map).cloned().collect();
+            for map in added {
                 let (map_base, size, is_module) = {
                     let map = map.borrow();
                     (map.base, map.size, map.get_tag().starts_with("emu.module."))
                 };
-                if is_module && !original_maps.contains(&map) {
+                if is_module {
                     self.mem_unmap(map_base, size)?;
-                    self.memory.maps.retain(|other| *other != map);
+                    self.memory.maps.remove(&map);
                 }
             }
         }
@@ -128,7 +129,7 @@ impl WindowsEmulator {
                 (map.base, map.size)
             };
             self.mem_unmap(map_base, size)?;
-            self.memory.maps.retain(|other| *other != map);
+            self.memory.maps.remove(&map);
         }
         self.module_loader.import_bindings.retain(|address, _| !(base..end).contains(address));
         self.notify_module_change();

@@ -416,7 +416,13 @@ impl WindowsEmulator {
             let map = map.borrow();
             (map.base, map.size)
         };
-        self.mem_write(base, &vec![0; size as usize])
+        let has_data = |page: &(u64, &[u8])| page.1.iter().any(|byte| *byte != 0);
+        // The write of a range that is not mapped gives the error.
+        let parts = self.emu_eng.written_pages(base, size).map_or_else(
+            || vec![(base, size as usize)],
+            |pages| pages.filter(has_data).map(|(address, data)| (address, data.len())).collect(),
+        );
+        parts.into_iter().try_for_each(|(address, size)| self.mem_write(address, &vec![0; size]))
     }
 
     /// Add a run for each DllMain and TLS callback of the DLLs that the process loaded at start.
@@ -1383,11 +1389,8 @@ impl WindowsEmulator {
             self.set_guard_pages(address, size, perms)?;
         }
         let end = address.saturating_add(size);
-        for map in self.get_mem_maps() {
-            let mut map = map.borrow_mut();
-            if map.base < end && address < map.base.saturating_add(map.size) {
-                map.prot = Some(perms);
-            }
+        for map in self.get_mem_maps().get_in_range(address, end) {
+            map.borrow_mut().prot = Some(perms);
         }
         Ok(())
     }

@@ -342,9 +342,7 @@ pub fn heap_size(emu: &WindowsEmulator, address: u64) -> Option<u64> {
     if map.free || map.base != address || !map.get_tag().starts_with("api.heap") {
         return None;
     }
-    let size =
-        emu.get_heap_allocs().iter().rev().find(|(base, _, _)| *base == address).map(|(_, size, _)| *size);
-    Some(size.unwrap_or(map.size))
+    Some(emu.get_heap_block_size(address).unwrap_or(map.size))
 }
 
 /// Free a block that `heap_alloc` returned. Return `false`, and free nothing, for any other address.
@@ -425,10 +423,8 @@ pub fn allocate_virtual_memory(
         // All processes share one address space, so memory of the caller can take the range in another process. The
         // allocation then moves, so that a process hollowing sample still writes its payload and resumes the target.
         let end = start.saturating_add(region_size);
-        let is_taken_by_process = emu.get_mem_maps().iter().any(|map| {
-            let map = map.borrow();
-            map.base < end && start < map.base + map.size && map.process.as_ref() == process
-        });
+        let is_taken_by_process =
+            emu.get_mem_maps().get_in_range(start, end).any(|map| map.borrow().process.as_ref() == process);
         if is_current || is_taken_by_process {
             return Ok((ddk::STATUS_CONFLICTING_ADDRESSES, 0, 0));
         }

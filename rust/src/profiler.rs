@@ -2,6 +2,8 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ops::Range,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -76,8 +78,9 @@ pub struct RegionCache {
 
 impl RegionCache {
     #[inline]
-    fn get(&self, address: u64) -> Option<usize> {
-        self.entries.iter().find(|(start, end, _)| (*start..*end).contains(&address)).map(|entry| entry.2)
+    fn get(&self, address: u64) -> Option<(Range<u64>, usize)> {
+        let entry = self.entries.iter().find(|(start, end, _)| (*start..*end).contains(&address));
+        entry.map(|&(start, end, index)| (start..end, index))
     }
 
     fn push_front(&mut self, start: u64, end: u64, index: usize) {
@@ -196,7 +199,8 @@ pub struct Run {
     pub budget_instructions: u64,
     pub guest_initialization: Option<InitRoutine>,
     pub return_value: Option<u64>,
-    pub events: Vec<AnyEvent>,
+    /// The events. A report shares them until the next change.
+    pub events: Arc<Vec<AnyEvent>>,
     /// The number that the next event or dynamic code contents record gets as `pos.seq`.
     pub next_seq: u64,
     /// The index in `events` of the first event after the last dynamic code contents record. A repeat API call does
@@ -227,7 +231,7 @@ pub struct Run {
     pub num_apis: u64,
     pub api_loop: ApiLoopTracker,
     pub coverage: FxHashSet<u64>,
-    pub memory_regions: Vec<MemoryRegion>,
+    pub memory_regions: Vec<Arc<MemoryRegion>>,
     pub loaded_modules: Vec<LoadedModule>,
 }
 
@@ -243,7 +247,7 @@ impl Run {
 
     /// Change the return value of the API event at `index`.
     pub fn set_api_return_value(&mut self, index: usize, value: Option<u64>) {
-        if let Some(AnyEvent::Api(event)) = self.events.get_mut(index) {
+        if let Some(AnyEvent::Api(event)) = Arc::make_mut(&mut self.events).get_mut(index) {
             event.return_value = value;
         }
     }
@@ -259,7 +263,7 @@ impl Run {
     pub fn add_event(&mut self, event: impl Into<AnyEvent>) {
         let mut event = event.into();
         *event.pos_mut() = self.assign_seq(event.pos());
-        self.events.push(event);
+        Arc::make_mut(&mut self.events).push(event);
     }
 
     /// Add a contents record with the next record number of the run to the dynamic code region at `base`.
@@ -310,14 +314,17 @@ impl Run {
         }
     }
 
-    /// Count accesses at `address` if one of the last regions contains it, else return `false`.
+    /// Count `count` accesses at each of the first addresses that are in the same region, if one of the last regions
+    /// contains them. Return the number of these addresses.
     #[inline]
-    pub fn count_cached_region_access(&mut self, kind: AccessKind, address: u64, count: u64) -> bool {
-        let Some(index) = self.region_cache.get(address) else {
-            return false;
+    pub fn count_cached_region_accesses(&mut self, kind: AccessKind, addresses: &[u64], count: u64) -> usize {
+        let Some((range, index)) = addresses.first().and_then(|address| self.region_cache.get(*address))
+        else {
+            return 0;
         };
-        self.region_access[index].count(kind, count);
-        true
+        let number = addresses.iter().take_while(|address| range.contains(address)).count();
+        self.region_access[index].count(kind, number as u64 * count);
+        number
     }
 
     /// Count accesses in the region of the report at `base`. `in_range` tells if the region contains the address of
@@ -573,7 +580,7 @@ impl Profiler {
         if deduplicate {
             let first = run.events.len().saturating_sub(3).max(run.api_merge_start);
             for index in (first..run.events.len()).rev() {
-                if let AnyEvent::Api(event) = &mut run.events[index]
+                if let AnyEvent::Api(event) = &mut Arc::make_mut(&mut run.events)[index]
                     && event.pos.pc == pos.pc
                     && event.return_address == return_address
                     && event.api_name == name
@@ -594,7 +601,7 @@ impl Profiler {
             return_address,
             calls: 1,
         };
-        run.events.push(event.into());
+        Arc::make_mut(&mut run.events).push(event.into());
         run.events.len() - 1
     }
 
@@ -613,7 +620,7 @@ impl Profiler {
         event_type: EventType,
         details: AccessDetails,
     ) -> Result<()> {
-        for event in run.events.iter_mut().rev() {
+        for event in Arc::make_mut(&mut run.events).iter_mut().rev() {
             let (event_path, event_size, event_data_ref) = match event {
                 AnyEvent::FileRead(e) if event_type == EventType::FileRead => {
                     (&e.path, &mut e.size, &mut e.data_ref)
