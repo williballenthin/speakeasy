@@ -21,7 +21,7 @@ from typing import Any
 import unicorn.x86_const as ux
 
 from speakeasy.common import CodeHook, Hook, ReadMemHook, WriteMemHook
-from speakeasy.gdb_code_watch import CodeRange, CodeWatch, evaluate
+from speakeasy.gdb_conditions import evaluate
 from speakeasy.winenv import arch
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,6 @@ class StopReason:
     signal: int = 5
     kind: str = ""
     address: int | None = None
-    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -108,11 +107,12 @@ class GdbServer:
         self._write_hook: WriteMemHook | None = None
         # Whether the target handles its faults as it does without a debugger.
         self.passes_faults: bool = False
-        self._watch: CodeWatch = CodeWatch(emu.emu_eng, self._on_entry)
-        self._stops_at_new_code: bool = False
+        # The begin and the end of the range of a ``vCont;r``, and the regions outside it where a step started. These
+        # regions are modules with APIs.
+        self._step_range: tuple[int, int] | None = None
+        self._open_regions: set[tuple[int, int]] = set()
         self._conditions: dict[tuple[int, int, int], tuple[bytes, ...]] = {}
-        # The names in lower case that the client catches, an empty set for all, or None.
-        self._caught_apis: set[str] | None = None
+        # The numbers of the system calls that the client catches, an empty set for all, or None.
         self._caught_syscalls: set[int] | None = None
         self._reported_call: int | None = None
         self._syscall_pc: int | None = None
@@ -145,7 +145,7 @@ class GdbServer:
         listener.bind((self.host, self.port))
         listener.listen(1)
         self._listener = listener
-        logger.info("Native GDB server listening on %s:%d, waiting for connection...", self.host, self.port)
+        logger.info("Native GDB server listening on %s:%d, waiting for connection...", *listener.getsockname())
         client, address = listener.accept()
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._client = client
@@ -171,6 +171,7 @@ class GdbServer:
 
     def close(self) -> None:
         self._closed.set()
+        self._end_range_step()
         for sock in (self._client, self._listener):
             if sock is not None:
                 try:
@@ -324,8 +325,8 @@ class GdbServer:
                     return ResumeAction(detach=True)
                 continue
             if action is not None:
-                if not payload.startswith(b"vCont;r"):
-                    self._watch.end_step()
+                if action.step or not payload.startswith(b"vCont;r"):
+                    self._end_range_step()
                 if not action.detach and not action.kill:
                     # Set ``_running`` now, so that a Ctrl-C before ``begin_run`` gives a pending
                     # interrupt and not a ``?`` command.
@@ -393,7 +394,7 @@ class GdbServer:
             self._commands.append(b"?")
 
     # ------------------------------------------------------------------
-    # Watches for tools
+    # Range steps, conditions and system calls
 
     def _is_met(self, conditions: tuple[bytes, ...]) -> bool:
         def read_register(index: int) -> int:
@@ -404,33 +405,57 @@ class GdbServer:
 
         for condition in conditions:
             try:
-                if evaluate(condition, read_register, read_memory, lambda index: self._watch.time if index == 1 else 0):
+                if evaluate(condition, read_register, read_memory):
                     return True
             except Exception:
                 return True
         return not conditions
 
-    def _on_new_code(self, address: int) -> None:
-        if self._stops_at_new_code:
-            self._request_stop(StopReason(kind="newcode", address=address))
+    def _step_in_range(self, begin: int, end: int) -> ResumeAction:
+        """
+        Let the target run until the pc leaves the range from ``begin`` to ``end`` (exclusive).
 
-    def check_start(self, address: int) -> bool:
-        """Look for new code where the target starts, and return whether it must stop there."""
-        return self._watch.check_code(address) and self.has_pending_stop()
+        Unicorn stops at a fetch from another page, because the engine removes the execute permission of all code
+        outside the range. A code hook finds the exits to the rest of the first and the last page.
+        """
+        pc = self.emu.get_pc()
+        region = None
+        if not begin <= pc < end:
+            if begin == end or not self.emu.is_emulator_code(pc):
+                return ResumeAction(step=True)
+            region = next(((low, high) for low, high, _ in self.emu.emu_eng.mem_regions() if low <= pc <= high), None)
+        if self._step_range == (begin, end) and (region is None or region in self._open_regions):
+            return ResumeAction()
+        self._step_range = (begin, end)
+        if region is not None:
+            self._open_regions.add(region)
+        pages = (begin & ~(arch.PAGE_SIZE - 1), (end - 1) | (arch.PAGE_SIZE - 1))
+        blocked, at = [], 0
+        for low, high in sorted({pages, *self._open_regions}):
+            if at < low:
+                blocked.append((at, low - 1))
+            at = max(at, high + 1)
+        self.emu.emu_eng.set_blocked_code([*blocked, (at, (1 << 64) - 1)])
+        return ResumeAction()
 
-    def enter_code(self, address: int) -> None:
-        """Handle a fetch from a code range that the target was not in."""
-        if self.check_start(address):
-            return
-        if self._watch.step_range is not None:
-            self._reported_call = address
-            self._request_stop(StopReason(kind="step"))
-            return
-        self._watch.enter(address)
+    def _end_range_step(self) -> None:
+        if self._step_range is not None:
+            self._step_range = None
+            self.emu.emu_eng.set_blocked_code([])
 
-    def _on_entry(self, address: int, entered: CodeRange) -> None:
-        if entered.is_stop and self._is_met(entered.conditions):
-            self._request_stop(StopReason(kind="entered", address=address))
+    def _step_range_edges(self) -> list[tuple[int, int]]:
+        """Get the inclusive address ranges outside the range of the step on its first and last page."""
+        if self._step_range is None:
+            return []
+        begin, end = self._step_range
+        edges = [(begin & ~(arch.PAGE_SIZE - 1), begin - 1), (end, (end - 1) | (arch.PAGE_SIZE - 1))]
+        return [(low, high) for low, high in edges if low <= high]
+
+    def leave_step_range(self, address: int) -> None:
+        """Stop the target at a fetch from code outside the range of the step."""
+        # If the address is an API, this is the stop for its call.
+        self._reported_call = address
+        self._request_stop(StopReason(kind="step"))
 
     def _report_call(self, address: int, is_caught: bool) -> bool:
         reported, self._reported_call = self._reported_call, None
@@ -439,18 +464,11 @@ class GdbServer:
         self._reported_call = address
         return True
 
-    def catch_api(self, entry: Any) -> bool:
-        """Stop at an API call that the client catches, once for each call. Return whether the target stops."""
-        names = self._caught_apis
-        name = f"{entry.dll}.{entry.name}"
-        is_caught = names is not None and (not names or name.lower() in names or str(entry.name).lower() in names)
-        is_stepping = self._watch.step_range is not None
-        if not self._report_call(entry.address, is_caught or is_stepping):
+    def stop_at_api(self, address: int) -> bool:
+        """Stop the target at the call of an API that leaves the range of a step. Return whether it stops."""
+        if not self._report_call(address, self._step_range is not None):
             return False
-        if not is_caught:
-            self._request_stop(StopReason(kind="step"))
-            return True
-        self._request_stop(StopReason(kind="api", address=entry.address, detail=f"{name},{self._watch.tick():x}"))
+        self._request_stop(StopReason(kind="step"))
         return True
 
     def _on_syscall(self, _emu: Any) -> None:
@@ -481,25 +499,8 @@ class GdbServer:
             conditions.append(data)
         return tuple(conditions)
 
-    def _parse_code_ranges(self, text: bytes) -> list[CodeRange]:
-        ranges: list[CodeRange] = []
-        for item in filter(None, text.split(b";")):
-            if item.startswith(b"X"):
-                ranges[-1].conditions += self._parse_conditions([item])
-                continue
-            mode, begin_text, size_text = item.split(b",")
-            begin, size = int(begin_text, 16), int(size_text, 16)
-            if mode[:1] not in (b"r", b"s") or size <= 0:
-                raise ValueError
-            group = int(mode[1:], 16) if mode[1:] else begin
-            ranges.append(CodeRange(begin, begin + size - 1, group, mode[:1] == b"s"))
-        ranges.sort(key=lambda r: r.begin)
-        if any(b.begin <= a.end for a, b in zip(ranges, ranges[1:], strict=False)):
-            raise ValueError
-        return ranges
-
-    def _handle_watch_command(self, payload: bytes) -> bytes | None:
-        """Handle the packets that set and read the watches. Return ``None`` for another packet."""
+    def _handle_event_setting(self, payload: bytes) -> bytes | None:
+        """Handle the packets that select the signals and the system calls to stop at. Return ``None`` for another."""
         name, _, value = payload.partition(b":")
         try:
             if name == b"QPassSignals":
@@ -512,30 +513,9 @@ class GdbServer:
                     for insn in (ux.UC_X86_INS_SYSCALL, ux.UC_X86_INS_SYSENTER):
                         self._syscall_hooks.append(self.emu.add_instruction_hook(self._on_syscall, insn=insn))
                     self._hooks.extend(self._syscall_hooks)
-            elif name == b"QSpeakeasy.CatchApi":
-                names = self._parse_catch(value)
-                self._caught_apis = None if names is None else {item.decode("ascii").lower() for item in names}
-            elif name == b"QSpeakeasy.CodeRanges":
-                self._watch.set_ranges(self._parse_code_ranges(value))
-            elif name == b"qSpeakeasy.CodeRanges":
-                return ";".join(
-                    "/".join(
-                        f"{'' if source is None else format(source, 'x')},{e.count:x},{e.address:x},0,{e.time:x}"
-                        for source, e in r.entries.items()
-                    )
-                    for r in self._watch.ranges
-                ).encode("ascii")
-            elif name == b"QSpeakeasy.NewCode":
-                if value not in (b"off", b"record", b"stop"):
-                    raise ValueError
-                self._stops_at_new_code = value == b"stop"
-                self._watch.track_new_code(None if value == b"off" else self._on_new_code)
-            elif name == b"qSpeakeasy.NewCode":
-                entries, self._watch.new_code = self._watch.new_code, []
-                return b"l" + ";".join(f"{e.address:x},0,{e.time:x}" for e in entries).encode("ascii")
             else:
                 return None
-        except (ValueError, IndexError, UnicodeDecodeError):
+        except ValueError:
             return b"E01"
         return b"OK"
 
@@ -560,13 +540,13 @@ class GdbServer:
 
     def _breakpoint_ranges(self) -> set[tuple[int, int]]:
         """
-        Get the inclusive address ranges of the exec breakpoints.
+        Get the inclusive address ranges of the exec breakpoints and of the edges of a range step.
 
-        This method merges the overlapping and adjacent breakpoints, so that no instruction calls two hooks.
+        This method merges the overlapping and adjacent ranges, so that no instruction calls two hooks.
         """
         ranges: list[tuple[int, int]] = []
-        for begin, size, _ in sorted(self._exec_breakpoints):
-            end = begin + size - 1
+        breakpoints = [(begin, begin + size - 1) for begin, size, _ in self._exec_breakpoints]
+        for begin, end in sorted(breakpoints + self._step_range_edges()):
             if ranges and begin <= ranges[-1][1] + 1:
                 ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
             else:
@@ -614,6 +594,8 @@ class GdbServer:
             bp_type = hit[2]
             kind = "swbreak" if bp_type == 0 else "hwbreak"
             self._request_stop(StopReason(kind=kind, address=address))
+        elif any(begin <= address <= end for begin, end in self._step_range_edges()):
+            self._request_stop(StopReason(kind="step"))
         return True
 
     def _on_read(self, _emu: Any, _access: int, address: int, size: int, _value: int) -> bool:
@@ -651,12 +633,12 @@ class GdbServer:
                 b"PacketSize=10000;qXfer:features:read+;qXfer:libraries:read+;"
                 b"qXfer:exec-file:read+;qXfer:threads:read+;qXfer:memory-map:read+;"
                 b"QStartNoAckMode+;vContSupported+;swbreak+;hwbreak+;binary-upload+;ConditionalBreakpoints+;"
-                b"QCatchSyscalls+;QPassSignals+;QSpeakeasy.CodeRanges+;QSpeakeasy.NewCode+;QSpeakeasy.CatchApi+"
+                b"QCatchSyscalls+;QPassSignals+"
             )
         elif payload == b"QStartNoAckMode":
             self._reply(b"OK")
             self._no_ack = True
-        elif (response := self._handle_watch_command(payload)) is not None:
+        elif (response := self._handle_event_setting(payload)) is not None:
             self._reply(response)
         elif payload == b"?":
             self._reply(self._stop_reply(self._stop_reason))
@@ -733,10 +715,7 @@ class GdbServer:
             begin, end = (int(value, 16) for value in actions[1:].split(b":")[0].split(b","))
             if begin > end:
                 raise ValueError
-            if begin == end:
-                return ResumeAction(step=True)
-            self._watch.step_in_range(begin, end, self.emu.get_pc())
-            return ResumeAction()
+            return self._step_in_range(begin, end)
         action_list = actions.split(b";")
         step = any(item[:1] in (b"s", b"S") for item in action_list if item)
         resume = step or any(item[:1] in (b"c", b"C") for item in action_list if item)
@@ -1091,13 +1070,9 @@ class GdbServer:
         for index, register in enumerate(self._registers):
             if register.name[1:] in ("bp", "sp", "ip"):
                 reply += f"{index:02x}:{self._read_register_value(index).hex()};".encode("ascii")
-        if reason.kind == "api":
-            reply += f"api:{reason.detail};".encode("ascii")
-        elif reason.kind in ("entered", "newcode", "syscall_entry"):
-            reply += f"{reason.kind}:{reason.address:x};".encode("ascii")
         if reason.kind in ("swbreak", "hwbreak"):
             reply += reason.kind.encode("ascii") + b":;"
-        elif reason.kind in ("watch", "rwatch", "awatch") and reason.address is not None:
+        elif reason.kind in ("watch", "rwatch", "awatch", "syscall_entry") and reason.address is not None:
             reply += f"{reason.kind}:{reason.address:x};".encode("ascii")
         # The server keeps a library change as a flag and not as a stop kind. So one stop reply can
         # report it with another stop reason, and one ``library`` stop can cover a module and the

@@ -460,7 +460,7 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         default=1234,
         required=False,
-        help="Port on which the GDB server listens (default: 1234)",
+        help="Port on which the GDB server listens, or 0 for a free port, which the log gives (default: 1234)",
     )
     parser.add_argument(
         "-V",

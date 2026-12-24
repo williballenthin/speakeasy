@@ -56,7 +56,7 @@ These flags control logging and the GDB stub:
 - `--verbose`: log at the DEBUG level.
 - `--gdb`: start the GDB stub and pause before the first instruction.
 - `--gdb-host`: the address where the GDB stub listens.
-- `--gdb-port`: the port of the GDB stub.
+- `--gdb-port`: the port of the GDB stub, or `0` for a free port, which the log gives.
 
 `--gdb` sets `--no-mp`. Connect `gdb` or `gdb-multiarch` to `localhost:<port>`. This command starts the stub and waits for the debugger:
 

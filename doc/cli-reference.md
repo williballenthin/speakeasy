@@ -32,7 +32,7 @@ These flags do not come from the config schema.
 - `-v, --verbose`: DEBUG logging
 - `--gdb`: start a GDB server and stop before the first instruction. See [GDB debugging](gdb.md)
 - `--gdb-host`: address where the GDB server listens (default `127.0.0.1`)
-- `--gdb-port`: port of the GDB server (default `1234`)
+- `--gdb-port`: port of the GDB server (default `1234`), or `0` for a free port, which the log gives
 - `-V, --volume`: `host_path:guest_path` mapping (repeatable). See [Volumes](volumes.md)
 - `--no-auto-mount`: do not mount the files of the directory of the input into the emulated current directory. See [Automatic mount of the target directory](volumes.md#automatic-mount-of-the-target-directory)
 - `--version`: print the speakeasy version and exit

@@ -1,4 +1,5 @@
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -1301,3 +1302,43 @@ def test_gdb_runs_code_in_the_header_and_a_data_section_only_without_dep(config,
             assert run.error is not None and run.error.type == "invalid_protect_fetch"
         else:
             assert (run.error, run.return_value) == (None, 49)
+
+
+# mov ecx, 5; loop: dec ecx; jnz loop; ret
+@pytest.mark.parametrize("gdb_shellcode_emulator", ["b9050000004975fdc3"], indirect=True)
+def test_gdb_range_step_stops_at_an_exit_to_the_same_page(gdb_shellcode_emulator):
+    port, _, address, _ = gdb_shellcode_emulator
+    client = GdbRspClient(port)
+    try:
+        assert client.query(f"vCont;r{address:x},{address + 8:x}:1").startswith("T05")
+        registers = client.read_x86_registers()
+        assert (registers.eip, registers.ecx) == (address + 8, 0)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("gdb_shellcode_emulator", ["909090c3"], indirect=True)  # nop; nop; nop; ret
+def test_gdb_range_step_from_outside_the_range_runs_one_instruction(gdb_shellcode_emulator):
+    port, _, address, _ = gdb_shellcode_emulator
+    client = GdbRspClient(port)
+    try:
+        assert client.query(f"vCont;r{address + 2:x},{address + 3:x}:1").startswith("T05")
+        assert client.read_x86_registers().eip == address + 1
+    finally:
+        client.close()
+
+
+def test_gdb_cli_reports_the_free_port_that_it_uses(tmp_path):
+    target = tmp_path / "code.bin"
+    target.write_bytes(b"\xc3")
+    options = ["--raw", "--arch", "x86", "--gdb", "--gdb-port", "0"]
+    command = [sys.executable, "-m", "speakeasy.cli", "-t", target, *options]
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        assert process.stderr is not None
+        match = next(filter(None, (re.search(r"listening on 127\.0\.0\.1:(\d+)", line) for line in process.stderr)))
+        client = GdbRspClient(int(match[1]))
+        assert client.query_halt_reason().startswith("T05")
+        client.close()
+    finally:
+        _stop_server(process)

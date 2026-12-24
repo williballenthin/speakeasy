@@ -202,8 +202,8 @@ class ExecRecovery:
 
 
 @dataclass(frozen=True)
-class CodeRangeEntry:
-    """The guest fetched code from a range that the debugger watches."""
+class StepRangeExit:
+    """The guest fetched code from outside the range in which the debugger steps."""
 
     address: int
 
@@ -224,7 +224,7 @@ class RaisedCpuException:
 # The reason why Unicorn stopped. A hook records the exit and stops Unicorn, or _get_exit_at_pc gets the exit from
 # the PC after Unicorn stops. Then the run loop handles the exit. If two hooks record an exit, the emulator keeps the
 # first.
-NativeExit = SuspendedApiCall | RunReturn | CallbackReturn | RunEnd | ExecRecovery | RaisedCpuException | CodeRangeEntry
+NativeExit = SuspendedApiCall | RunReturn | CallbackReturn | RunEnd | ExecRecovery | RaisedCpuException | StepRangeExit
 
 
 @dataclass
@@ -1232,8 +1232,6 @@ class WindowsEmulator(BinaryEmulator):
                     if reached is not None:
                         self._stop_at_limit(reached, limits, origin_run, debugger)
                         return
-                    if debugger is not None and debugger.check_start(address):
-                        return
                     if not self._start_unicorn(address, limits, origin_run, debugger, stepping):
                         return
                     if self._native_exit is None:
@@ -1307,7 +1305,7 @@ class WindowsEmulator(BinaryEmulator):
                 return False
             case RaisedCpuException() | RunEnd():
                 return True
-            case ExecRecovery() | CodeRangeEntry() if exc.errno == uc.UC_ERR_FETCH_PROT:
+            case ExecRecovery() | StepRangeExit() if exc.errno == uc.UC_ERR_FETCH_PROT:
                 return True
         return bool(exc.errno == uc.UC_ERR_FETCH_UNMAPPED)
 
@@ -1408,7 +1406,7 @@ class WindowsEmulator(BinaryEmulator):
                     return False
                 if debugger is not None and debugger.has_pending_stop():
                     return False
-                if debugger is not None and debugger.catch_api(native_exit.entry):
+                if debugger is not None and debugger.stop_at_api(native_exit.entry.address):
                     self.set_pc(native_exit.entry.address)
                     return False
                 return self._dispatch_api_entry(native_exit.entry, limits, origin_run, debugger)
@@ -1424,11 +1422,9 @@ class WindowsEmulator(BinaryEmulator):
         match native_exit:
             case ExecRecovery(page=page, perms=perms):
                 self.mem_protect(page, self.page_size, perms)
-            case CodeRangeEntry(address=address):
-                if debugger is not None:
-                    debugger.enter_code(address)
-                else:
-                    self.emu_eng.set_blocked_code([])
+            case StepRangeExit(address=address):
+                assert debugger is not None
+                debugger.leave_step_range(address)
             case CallbackReturn():
                 self._continue_guest_callback()
         return True
@@ -4030,10 +4026,19 @@ class WindowsEmulator(BinaryEmulator):
 
         return self._raise_memory_fault(address, "read")
 
+    def is_emulator_code(self, address: int) -> bool:
+        """Get whether an address is an API entry, a trap or a return address, and not code of the guest."""
+        module = self.get_mod_from_addr(address)
+        return (
+            (module is not None and module._image.source == "synthetic")
+            or self.api_registry.overlaps_traps(address)
+            or winemu.EMU_RESERVED <= address < winemu.EMU_RESERVED_END
+        )
+
     def _handle_prot_fetch(self, emu, address, size, value):
         """Handle a fetch from memory without execute permission."""
         if self.emu_eng.is_blocked_code(address):
-            self._record_exit(CodeRangeEntry(address))
+            self._record_exit(StepRangeExit(address))
             return False
         # Without a debugger, the guest can run code in its own memory without execute permission.
         # A fetch from a synthetic module or the trap range, or any fetch with a debugger, is a fault.
