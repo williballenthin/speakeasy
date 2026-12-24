@@ -669,6 +669,11 @@ impl WindowsEmulator {
         self.prev_pc = 0;
         self.stop_requested = false;
         self.exit_event.clear_engine_stop();
+        // The other thread of the debugger can request a stop before the start of the engine.
+        let has_immediate_stop = || debugger.is_some_and(GdbServer::has_immediate_stop);
+        if has_immediate_stop() {
+            return Ok(());
+        }
         self.update_engine_stops();
         self.counted_instructions = self.emu_eng.instruction_count();
         let count = if is_stepping { 1 } else { limits.get_native_count() };
@@ -691,7 +696,7 @@ impl WindowsEmulator {
             if self.stop_requested
                 || self.native_exit.is_some()
                 || self.pending_fault_stop.is_some()
-                || debugger.is_some_and(GdbServer::has_pending_stop)
+                || has_immediate_stop()
             {
                 return Ok(());
             }
@@ -1024,6 +1029,7 @@ impl WindowsEmulator {
         // An exit that a stop() before the emulation recorded does not end the first run.
         self.native_exit = None;
         self.is_emu_complete = false;
+        self.log_trace_hooks();
         self.unmap_reserved_range()?;
 
         // Prepare the first run before the GDB server starts, so that the first stop shows the registers of the run.

@@ -48,6 +48,16 @@ rustc-hash = "2"
 base64 = "0.22"
 target-lexicon = "0.13"
 
+# the command line
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ctrlc = "3"
+fancy-regex = "0.14"
+terminal_size = "0.4"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
 serde-xml-rs = "0.8"

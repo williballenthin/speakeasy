@@ -150,6 +150,7 @@ pub struct WindowsEmulator {
     pub suspended_runs: Vec<Shared<Run>>,
     pub max_runs: usize,
     pub is_emu_complete: bool,
+    has_trace_hooks: bool,
     /// The result of `curr_run` is recorded, and the next run is not prepared yet.
     run_completed: bool,
     pub(crate) native_exit: Option<NativeExit>,
@@ -288,6 +289,7 @@ impl WindowsEmulator {
             suspended_runs: Vec::new(),
             max_runs: 100,
             is_emu_complete: false,
+            has_trace_hooks: false,
             run_completed: false,
             native_exit: None,
             should_stop_on_faults: false,

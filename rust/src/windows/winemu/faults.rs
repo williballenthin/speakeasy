@@ -69,7 +69,7 @@ impl WindowsEmulator {
         }
         code_stops.extend_from_slice(self.get_dyn_code_entries());
         code_stops.extend(self.hardware_breakpoints.addresses().iter().map(|address| (*address, *address)));
-        if self.debug || self.reserved_access_pc.is_some() {
+        if self.debug || self.logs_execution() || self.reserved_access_pc.is_some() {
             code_stops = vec![ALL];
         }
         self.emu_eng.set_code_stops(code_stops);
@@ -81,6 +81,24 @@ impl WindowsEmulator {
     /// Get whether the engine records the executed instructions and the memory accesses.
     pub(super) fn is_tracing(&self) -> bool {
         self.config.memory.accesses || self.config.code.coverage
+    }
+
+    /// Get whether the log gets the address and the disassembly of each instruction.
+    fn logs_execution(&self) -> bool {
+        self.config.memory.accesses && log::log_enabled!(log::Level::Debug)
+    }
+
+    /// Log the kinds of traces that the engine records, before the first run.
+    pub(super) fn log_trace_hooks(&mut self) {
+        if std::mem::replace(&mut self.has_trace_hooks, true) {
+            return;
+        }
+        if self.config.memory.accesses {
+            log::debug!("installing memory tracing hooks");
+        }
+        if self.config.code.coverage {
+            log::debug!("installing coverage hooks");
+        }
     }
 
     /// Record the call site of each API entry from `begin` to `end`, an inclusive range.
@@ -145,6 +163,11 @@ impl WindowsEmulator {
             return Ok(());
         }
         self.enter_new_dyn_code(address)?;
+        // The engine also stops at the exit address of the run, which has no instruction.
+        if self.logs_execution() && self.get_mem_region(address).is_some() {
+            let text = self.get_disasm(address, DISASM_SIZE).map(|(_, _, text)| text).unwrap_or_default();
+            log::debug!("exec: 0x{address:x} {text}");
+        }
         if self.debug {
             self.log_instruction(address);
         }
