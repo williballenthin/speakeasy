@@ -12,8 +12,12 @@ use pcode::{Block, HookId, Op, PcodeOpId, RAM_SPACE, Value, VarNode};
 
 use super::{
     decode::{self, CS, DecodeError, Decoded, OpcodeMap},
-    emit::{Emitter, Operand, Registers},
+    emit::{Emitter, Operand, RAX, RCX, RDX, Registers},
     integer::{self, IntegerInstruction},
+    string_compare::{
+        HAS_LENGTHS, HAS_WIDE_LENGTHS, SELECTS_FLAGS, SELECTS_MASK, StringCompare, compute_string_compare,
+        decode_string_compare,
+    },
     system::{self, SystemInstruction},
     vector::{self, FloatCompare, Inputs, Place, VectorInstruction},
     x87::{self, MemoryKind, MemoryUse, X87},
@@ -40,6 +44,7 @@ enum Source {
     Vector(VectorInstruction),
     FloatCompare(FloatCompare),
     VectorTest,
+    StringCompare(StringCompare),
 }
 
 impl Source {
@@ -58,6 +63,8 @@ impl Source {
             Self::FloatCompare(instruction)
         } else if vector::is_test(decoded) {
             Self::VectorTest
+        } else if let Some(instruction) = decode_string_compare(decoded) {
+            Self::StringCompare(instruction)
         } else {
             Self::Specification
         }
@@ -85,9 +92,11 @@ impl Instruction {
 
     /// Change the bytes to an instruction of the same length that the SLEIGH specification decodes. The
     /// specification does not know all combinations of prefixes that the processor allows. It has no part in the
-    /// p-code of the other instructions, so that it gets a `nop` for them.
+    /// p-code of the other instructions, so that it gets a `nop` for them. It also does not get the bytes of the next
+    /// instruction, because it decodes some pairs, for example `wait` and `fnstcw`, as one instruction.
     pub fn normalize(&self, bytes: &mut [u8]) {
         let Ok(decoded) = &self.decoded else { return };
+        bytes[decoded.length..].fill(NOP);
         if !matches!(self.source, Source::Specification) {
             bytes[..decoded.length - 1].fill(IGNORED_PREFIX);
             bytes[decoded.length - 1] = NOP;
@@ -136,6 +145,7 @@ pub struct Patcher {
     compare_helper: PcodeOpId,
     decimal_helper: PcodeOpId,
     bit_helper: PcodeOpId,
+    string_helper: PcodeOpId,
     /// The operation that adds the base of a segment to a 16-bit offset.
     segment_operation: Option<PcodeOpId>,
 }
@@ -170,11 +180,13 @@ impl Patcher {
             x87.run(cpu, opcode, modrm);
         });
         let first = cpu.arch.sleigh.user_ops.len() as PcodeOpId;
-        let [vector_helper, compare_helper, decimal_helper, bit_helper] = [0, 1, 2, 3].map(|i| first + i);
+        let [vector_helper, compare_helper, decimal_helper, bit_helper, string_helper] =
+            [0, 1, 2, 3, 4].map(|i| first + i);
         cpu.set_helper(vector_helper, run_vector);
         cpu.set_helper(compare_helper, run_float_compare);
         cpu.set_helper(decimal_helper, integer::adjust_decimal);
         cpu.set_helper(bit_helper, integer::compute_bits);
+        cpu.set_helper(string_helper, compute_string_compare);
         Ok(Self {
             instruction,
             registers,
@@ -184,6 +196,7 @@ impl Patcher {
             compare_helper,
             decimal_helper,
             bit_helper,
+            string_helper,
             segment_operation: cpu.arch.sleigh.get_userop("segment"),
         })
     }
@@ -221,6 +234,7 @@ impl Patcher {
             Source::Vector(instruction) => self.emit_vector(&mut emitter, &instruction),
             Source::FloatCompare(instruction) => self.emit_float_compare(&mut emitter, instruction),
             Source::VectorTest => emit_vector_test(&mut emitter),
+            Source::StringCompare(instruction) => self.emit_string_compare(&mut emitter, instruction),
         }
         if uses_mmx(&decoded) {
             let tags = if decoded.opcode == 0x77 { 0xFFFF } else { 0 };
@@ -316,6 +330,49 @@ impl Patcher {
             emitter.block.push((flag, Op::IntAnd, shifted, 1_u8));
         }
         for flag in [flags.adjust, flags.sign, flags.overflow] {
+            emitter.copy(flag, 0_u8);
+        }
+    }
+
+    fn emit_string_compare(&self, emitter: &mut Emitter, instruction: StringCompare) {
+        let decoded = emitter.decoded;
+        let first = self.registers.xmm[decoded.reg_index() as usize];
+        let second = if decoded.is_memory() {
+            let address = emitter.operand_address();
+            emitter.read(Operand::Memory(address), 16)
+        } else {
+            self.registers.xmm[decoded.rm() as usize]
+        };
+        let mut selection = decoded.immediate as u8 as u16;
+        if instruction.has_lengths {
+            selection |= HAS_LENGTHS;
+            if decoded.operand_size == 8 {
+                selection |= HAS_WIDE_LENGTHS;
+            }
+            emitter.block.push((Op::Arg(1), self.registers.general[RAX as usize]));
+            emitter.block.push((Op::Arg(2), self.registers.general[RDX as usize]));
+        }
+        let run = |emitter: &mut Emitter, selection: u16| {
+            emitter.block.push((Op::Arg(0), Value::Const(selection as u64, 2)));
+            let output = emitter.block.alloc_tmp(16);
+            emitter.block.push((output, Op::PcodeOp(self.string_helper), (first, second)));
+            output
+        };
+        let selected_mask = if instruction.returns_mask { SELECTS_MASK } else { 0 };
+        let result = run(emitter, selection | selected_mask);
+        let flags = run(emitter, selection | SELECTS_FLAGS);
+        if instruction.returns_mask {
+            emitter.copy(self.registers.xmm[0], result);
+        } else {
+            emitter.set_register(RCX, result.truncate(4));
+        }
+        let registers = self.registers.flags;
+        for (at, flag) in
+            [registers.carry, registers.zero, registers.sign, registers.overflow].into_iter().enumerate()
+        {
+            emitter.copy(flag, flags.slice(at as u8, 1));
+        }
+        for flag in [registers.adjust, registers.parity] {
             emitter.copy(flag, 0_u8);
         }
     }

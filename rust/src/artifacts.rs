@@ -1,5 +1,8 @@
 //! The payloads of the report, keyed by the SHA-256 of their data.
-use std::{collections::HashSet, io::Read};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compress, Compression, FlushCompress, Status, read::ZlibDecoder};
@@ -17,6 +20,8 @@ pub const MAX_EMBEDDED_FILE_SIZE: usize = 10 * 1024 * 1024;
 #[derive(Clone, Debug, Default)]
 pub struct ArtifactStore {
     artifacts: IndexMap<String, DataArtifact>,
+    /// The keys of memory contents by a hash that is cheaper than the SHA-256 of all the bytes.
+    pub memory_refs: HashMap<[u8; 32], String>,
 }
 
 impl ArtifactStore {

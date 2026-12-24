@@ -102,6 +102,8 @@ pub enum Operation {
     /// The sign bit of each element, as an integer.
     SignMask(u8),
     Extract(u8),
+    /// Copy the source.
+    Move,
 }
 
 /// Where an operand or a result is.
@@ -273,6 +275,10 @@ fn decode_two_byte(decoded: &Decoded) -> Option<VectorInstruction> {
             };
             return Some(whole(operation, decoded));
         }
+        0xF0 if decoded.repeat == Some(0xF2) => return Some(xmm(Move, 16, 16)),
+        0xD6 if decoded.repeat == Some(0xF2) && !decoded.is_memory() => {
+            return Some(VectorInstruction { destination: Place::Mmx, ..xmm(Move, 8, 16) });
+        }
         _ if decoded.repeat.is_some() => return None,
         0xC4 => {
             return Some(VectorInstruction {
@@ -381,6 +387,7 @@ fn decode_map38(decoded: &Decoded) -> Option<VectorInstruction> {
         }
         0x28 => MultiplyEven(true),
         0x29 => Equal(8),
+        0x2A if decoded.is_memory() => Move,
         0x2B => Pack(4, false),
         0x37 => Greater(8),
         0x38 => IntegerMinimum(1, true),
@@ -990,6 +997,7 @@ impl VectorInstruction {
                     (0..total / size).map(|i| if i == index { get(b, size, 0) } else { get(a, size, i) }),
                 )
             }
+            Move => b,
             Extract(size) => {
                 let size = size as usize;
                 get(b, size, immediate as usize & (self.source_size as usize / size - 1)) as u128

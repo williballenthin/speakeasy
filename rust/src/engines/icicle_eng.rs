@@ -125,6 +125,8 @@ pub struct EmuEngine {
     pub(super) idtr: DescriptorTable,
     msrs: HashMap<u32, u64>,
     tsc_offset: u64,
+    /// The state of the generator for `rdrand` and `rdseed`.
+    random_state: u64,
     exit_event: Option<Arc<AtomicBool>>,
     code_stops: Vec<(u64, u64)>,
     block_stops: Vec<(u64, u64)>,
@@ -144,6 +146,8 @@ pub struct EmuEngine {
     /// The memory accesses since the last call of `drain_accesses`, without those that the VM still has. It is empty
     /// if `access_counts` has them.
     accesses: Vec<(u64, bool)>,
+    /// Whether the caller handles an exit, and can continue after it.
+    is_in_callback: bool,
     /// The number of accesses for each address, if there are more than `ORDERED_ACCESSES`.
     access_counts: AccessCounts,
     pub(super) progress: Progress,
@@ -176,6 +180,16 @@ fn from_native_perms(native: u8) -> u32 {
     }
     perms
 }
+
+/// The segment registers by number.
+const SEGMENT_REGISTERS: [arch::Register; 6] = [
+    arch::X86_REG_ES,
+    arch::X86_REG_CS,
+    arch::X86_REG_SS,
+    arch::X86_REG_DS,
+    arch::X86_REG_FS,
+    arch::X86_REG_GS,
+];
 
 /// Read the time stamp counter of the host.
 fn read_host_tsc() -> u64 {
@@ -215,7 +229,6 @@ impl EmuEngine {
             (arch::X86_REG_XMM2, "XMM2"),
             (arch::X86_REG_XMM3, "XMM3"),
             (arch::X86_REG_XMM4, "XMM4"),
-            (arch::X86_REG_FPCW, "FPUControlWord"),
             (arch::X86_REG_MXCSR, "MXCSR"),
             (arch::X86_REG_ES, "ES"),
             (arch::X86_REG_CS, "CS"),
@@ -301,6 +314,7 @@ impl EmuEngine {
             idtr: DescriptorTable::default(),
             msrs: HashMap::new(),
             tsc_offset: 0,
+            random_state: 0,
             exit_event: None,
             code_stops: Vec::new(),
             block_stops: Vec::new(),
@@ -313,6 +327,7 @@ impl EmuEngine {
             reported_block: None,
             previous_address: 0,
             accesses: Vec::new(),
+            is_in_callback: false,
             access_counts: AccessCounts::default(),
             progress: Progress::default(),
             vm,
@@ -321,16 +336,13 @@ impl EmuEngine {
         Ok(engine)
     }
 
-    /// Give each register the value from after the start of the processor.
+    /// Give each register the value that it has in a new instance of Unicorn.
     pub fn reset_registers(&mut self) {
         for i in 0..self.general.len() {
             self.write_varnode(self.general[i], 0);
         }
-        self.x87.reset(&mut self.vm.cpu);
-        for i in 0..8 {
-            self.x87.write_register(&mut self.vm.cpu, i, F80::ZERO);
-        }
-        self.write_varnode(self.mxcsr, 0x1F80);
+        self.x87.start(&mut self.vm.cpu);
+        self.write_varnode(self.mxcsr, 0);
         self.write_flags(2);
         self.set_pc(0);
     }
@@ -407,6 +419,13 @@ impl EmuEngine {
         Err(anyhow!("cannot read 0x{:x} bytes at 0x{address:x}: not mapped", buffer.len()))
     }
 
+    /// Get the address and the data of each page of a range that is not known to be zero, or None if a part of the
+    /// range is not mapped.
+    pub fn written_pages(&self, address: u64, size: u64) -> Option<impl Iterator<Item = (u64, &[u8])>> {
+        let end = address.checked_add(size.checked_sub(1)?)?;
+        self.vm.is_mapped(address, end).then(|| self.vm.written_pages(address, end))
+    }
+
     // Registers
 
     pub(super) fn read_varnode(&self, register: VarNode) -> u128 {
@@ -444,6 +463,7 @@ impl EmuEngine {
         Ok(match register {
             arch::X86_REG_EIP | arch::AMD64_REG_RIP => self.pc() as u128,
             arch::X86_REG_EFLAGS => self.read_flags() as u128,
+            arch::X86_REG_FPCW => self.read_varnode(self.x87.control),
             arch::X86_REG_FPSW => self.read_varnode(self.x87.status),
             arch::X86_REG_FPTAG => self.x87.compute_tags(&self.vm.cpu) as u128,
             arch::X86_REG_FP0..arch::X86_REG_FPCW => {
@@ -464,10 +484,13 @@ impl EmuEngine {
     pub fn reg_write_wide(&mut self, register: arch::Register, value: u128) -> Result<()> {
         self.vm.drop_suspended();
         self.progress = Progress::default();
-        if let arch::X86_REG_FS | arch::X86_REG_GS = register {
-            let index = if register == arch::X86_REG_FS { 0 } else { 1 };
-            let base = self.get_segment_base(value as u16);
-            self.write_varnode(self.segment_bases[index], base as u128);
+        if let Some(segment) = SEGMENT_REGISTERS.iter().position(|segment| *segment == register) {
+            if !self.set_segment(segment as u8, value as u16) {
+                return Err(anyhow!(
+                    "0x{value:x} is not a valid selector for the segment register {register}"
+                ));
+            }
+            return Ok(());
         }
         if let Some(varnode) = self.registers.get(&register) {
             self.write_varnode(*varnode, value);
@@ -477,6 +500,7 @@ impl EmuEngine {
             arch::X86_REG_EIP | arch::AMD64_REG_RIP => self.set_pc(value as u64),
             arch::X86_REG_EFLAGS => self.write_flags(value as u64),
             arch::X86_REG_FPSW => self.write_varnode(self.x87.status, value),
+            arch::X86_REG_FPCW => self.x87.write_control(&mut self.vm.cpu, value as u16),
             arch::X86_REG_FPTAG => self.x87.write_tags(&mut self.vm.cpu, value as u16),
             arch::X86_REG_FP0..arch::X86_REG_FPCW => {
                 let index = (register - arch::X86_REG_FP0) as usize;
@@ -556,6 +580,14 @@ impl EmuEngine {
     /// Move the time stamp counter that `rdtsc` and `rdtscp` read forward.
     pub fn advance_tsc(&mut self, ticks: u64) {
         self.tsc_offset = self.tsc_offset.wrapping_add(ticks);
+    }
+
+    /// Get the next value for `rdrand` and `rdseed`. The values are the same in each run (SplitMix64).
+    pub(super) fn get_random_value(&mut self) -> u64 {
+        self.random_state = self.random_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let value = (self.random_state ^ self.random_state >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let value = (value ^ value >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^ value >> 31
     }
 
     pub(super) fn read_tsc(&self) -> u64 {
@@ -642,6 +674,13 @@ impl EmuEngine {
     }
 
     /// Record a memory access of an instruction that `system` runs.
+    /// Record an access that the caller causes. Unicorn reports these only between an exit and the next `resume`.
+    pub(super) fn record_callback_access(&mut self, address: u64, is_write: bool) {
+        if self.is_in_callback {
+            self.record_access(address, is_write);
+        }
+    }
+
     pub(super) fn record_access(&mut self, address: u64, is_write: bool) {
         if self.vm.enable_trace {
             self.collect_accesses();
@@ -651,6 +690,12 @@ impl EmuEngine {
                 self.access_counts.add(address, is_write);
             }
         }
+    }
+
+    /// Count the instruction at the PC, which the caller does not run. In Unicorn, an instruction counts when its hook
+    /// starts, also if the hook then moves the PC.
+    pub fn count_skipped_instruction(&mut self) {
+        self.vm.count_skipped_instruction(self.pc());
     }
 
     /// Hand the addresses of instructions, and how often they ran since the last call, to `consume`.
@@ -688,6 +733,19 @@ impl EmuEngine {
 
     /// Continue after the caller handled an exit of `start`. An instruction that `Code` reported runs now.
     pub fn resume(&mut self) -> EngineExit {
+        self.is_in_callback = false;
+        let exit = self.run_to_exit();
+        self.is_in_callback =
+            !matches!(exit, EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent);
+        exit
+    }
+
+    /// Tell the engine that the caller does not continue after the last exit.
+    pub fn finish(&mut self) {
+        self.is_in_callback = false;
+    }
+
+    fn run_to_exit(&mut self) -> EngineExit {
         let mut is_first = true;
         loop {
             if !std::mem::take(&mut is_first) || self.deadline.is_some() {

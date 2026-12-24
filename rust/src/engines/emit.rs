@@ -153,6 +153,12 @@ impl Emitter<'_> {
 
     /// Get the address of the memory operand, with the base of its segment.
     pub fn operand_address(&mut self) -> Value {
+        let offset = self.operand_offset();
+        self.linear_address(offset)
+    }
+
+    /// Get the offset of the memory operand in its segment.
+    pub fn operand_offset(&mut self) -> Value {
         let operand = self.decoded.memory.expect("the instruction has a memory operand");
         let size = self.decoded.address_size;
         let constant = |value: u64| Value::Const(value & u64::MAX >> (64 - 8 * size as u32), size);
@@ -172,14 +178,13 @@ impl Emitter<'_> {
                 None => value,
             });
         }
-        let address = match address {
+        match address {
             Some(sum) if displacement != 0 => {
                 self.compute(size, Op::IntAdd, sum, constant(displacement)).into()
             }
             Some(sum) => sum,
             None => constant(displacement),
-        };
-        self.linear_address(address)
+        }
     }
 
     /// Get the address in memory of an offset in the segment of the instruction.

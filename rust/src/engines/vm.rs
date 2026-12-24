@@ -211,6 +211,8 @@ pub struct Vm {
     corrected_blocks: Vec<usize>,
     /// The instructions of dropped blocks, and how often they ran.
     dropped_executions: Vec<(Box<[u64]>, u64)>,
+    /// The number of instructions that count but did not run.
+    skipped_instructions: u64,
     /// The number of blocks in `code` that no entry uses.
     dead_blocks: usize,
     trace_hook: pcode::HookId,
@@ -301,6 +303,7 @@ impl Vm {
             last_instruction: None,
             corrected_blocks: Vec::new(),
             dropped_executions: Vec::new(),
+            skipped_instructions: 0,
             dead_blocks: 0,
             trace_hook,
             trap_hook,
@@ -356,7 +359,14 @@ impl Vm {
     /// The number of instructions that started. A repeated string instruction counts one for each iteration, and one
     /// for the check that ends it.
     pub fn instruction_count(&self) -> u64 {
-        self.cpu.icount()
+        self.cpu.icount() + self.skipped_instructions
+    }
+
+    /// Count an instruction that does not run.
+    pub fn count_skipped_instruction(&mut self, address: u64) {
+        self.skipped_instructions += 1;
+        self.dropped_executions.push((Box::new([address]), 1));
+        self.last_instruction = Some(address);
     }
 
     /// The address of the instruction that ran last.
@@ -1051,7 +1061,7 @@ impl Vm {
     }
 
     /// Whether a range is mapped. `end` is inclusive.
-    fn is_mapped(&self, begin: u64, end: u64) -> bool {
+    pub fn is_mapped(&self, begin: u64, end: u64) -> bool {
         let mut address = begin;
         while let Some(region) = self.region_at(address) {
             if region.end >= end {
@@ -1128,7 +1138,32 @@ impl Vm {
         if address > LAST_ALIGNED {
             return buf.is_empty();
         }
-        self.cpu.mem.read_bytes_large(address, buf, perm::NONE).is_ok()
+        if buf.len() < 0x1000 {
+            return self.cpu.mem.read_bytes_large(address, buf, perm::NONE).is_ok();
+        }
+        let Some(last) = address.checked_add(buf.len() as u64 - 1) else { return false };
+        if last > LAST_ALIGNED || !self.is_mapped(address, last) {
+            return false;
+        }
+        buf.fill(0);
+        for (start, data) in self.written_pages(address, last) {
+            let offset = (start - address) as usize;
+            buf[offset..offset + data.len()].copy_from_slice(data);
+        }
+        true
+    }
+
+    /// Get the address and the data of each page of a range that is not known to be zero. `end` is inclusive.
+    ///
+    /// The first and the last item hold only the part of the page in the range.
+    pub fn written_pages(&self, begin: u64, end: u64) -> impl Iterator<Item = (u64, &[u8])> {
+        (begin >> 12..=end >> 12).filter_map(move |page| {
+            let index = self.cpu.mem.get_physical_index(page << 12).filter(|index| !index.is_zero_page())?;
+            let from = if page == begin >> 12 { begin & 0xfff } else { 0 };
+            let to = if page == end >> 12 { end & 0xfff } else { 0xfff };
+            let data = &self.cpu.mem.get_physical(index).data().data;
+            Some(((page << 12) + from, &data[from as usize..=to as usize]))
+        })
     }
 
     /// Read memory. The bytes that are not mapped do not change.

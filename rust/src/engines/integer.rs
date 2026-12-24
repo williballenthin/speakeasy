@@ -29,8 +29,11 @@ pub enum IntegerInstruction {
     BitTest,
     BitScan,
     CompareExchange,
+    /// `cmpxchg8b`.
     CompareExchangeWide,
     Exchange,
+    /// `bswap` of a 16-bit register. Its result is undefined, and Unicorn gives zero.
+    SwapWord,
     String,
     TableLookup,
     PushAll,
@@ -89,6 +92,7 @@ impl IntegerInstruction {
                 0xA4 | 0xA5 | 0xAC | 0xAD => DoubleShift,
                 0xB0 | 0xB1 => CompareExchange,
                 0xBC | 0xBD => BitScan,
+                0xC8..=0xCF if decoded.operand_size == 2 => SwapWord,
                 0xC7 if is_memory && decoded.reg() == 1 => CompareExchangeWide,
                 _ => return None,
             },
@@ -168,6 +172,7 @@ impl Emitter<'_> {
             IntegerInstruction::CompareExchange => self.emit_compare_exchange(),
             IntegerInstruction::CompareExchangeWide => self.emit_compare_exchange_wide(),
             IntegerInstruction::Exchange => self.emit_exchange(),
+            IntegerInstruction::SwapWord => self.set_register(self.decoded.opcode_register(), 0_u16),
             IntegerInstruction::String => self.emit_string(),
             IntegerInstruction::TableLookup => self.emit_table_lookup(),
             IntegerInstruction::PushAll => self.emit_push_all(),
@@ -401,19 +406,20 @@ impl Emitter<'_> {
         } else {
             let index = self.register(self.decoded.reg_index(), size);
             let bit = self.compute(1, Op::IntAnd, index.truncate(1), bits - 1);
-            let operand = match self.operand() {
+            let operand = if self.decoded.is_memory() {
                 // The index selects an element before or after the address too.
-                Operand::Memory(address) => {
-                    let shift = size.trailing_zeros() as u8;
-                    let element = self.compute(size, Op::IntSignedRight, index, 3 + shift);
-                    let offset = match address.size() {
-                        wide if wide > size => self.convert(wide, Op::SignExtend, element),
-                        wide => element.truncate(wide),
-                    };
-                    let offset = self.compute(offset.size, Op::IntLeft, offset, shift);
-                    Operand::Memory(self.compute(offset.size, Op::IntAdd, address, offset).into())
-                }
-                operand => operand,
+                let address = self.operand_offset();
+                let shift = size.trailing_zeros() as u8;
+                let element = self.compute(size, Op::IntSignedRight, index, 3 + shift);
+                let offset = match address.size() {
+                    wide if wide > size => self.convert(wide, Op::SignExtend, element),
+                    wide => element.truncate(wide),
+                };
+                let offset = self.compute(offset.size, Op::IntLeft, offset, shift);
+                let address = self.compute(offset.size, Op::IntAdd, address, offset);
+                Operand::Memory(self.linear_address(address.into()))
+            } else {
+                self.operand()
             };
             (bit.into(), operand)
         };
@@ -495,32 +501,33 @@ impl Emitter<'_> {
     }
 
     fn emit_compare_exchange_wide(&mut self) {
-        let half = if self.decoded.operand_size == 8 { 8 } else { 4 };
-        let size = 2 * half;
+        const HALF: u8 = 4;
+        const SIZE: u8 = 2 * HALF;
+
         let operand = self.operand();
         let pair = |emitter: &mut Self, high: u8, low: u8| {
-            let output = emitter.block.alloc_tmp(size);
-            emitter.copy(output.slice(0, half), emitter.register(low, half));
-            emitter.copy(output.slice(half, half), emitter.register(high, half));
+            let output = emitter.block.alloc_tmp(SIZE);
+            emitter.copy(output.slice(0, HALF), emitter.register(low, HALF));
+            emitter.copy(output.slice(HALF, HALF), emitter.register(high, HALF));
             output
         };
         let expected = pair(self, RDX, RAX);
         let new = pair(self, RCX, RBX);
-        let old = self.read(operand, size);
+        let old = self.read(operand, SIZE);
         let halves =
-            [0, half].map(|at| self.compute(half, Op::IntXor, expected.slice(at, half), old.slice(at, half)));
-        let difference = self.compute(half, Op::IntOr, halves[0], halves[1]);
+            [0, HALF].map(|at| self.compute(HALF, Op::IntXor, expected.slice(at, HALF), old.slice(at, HALF)));
+        let difference = self.compute(HALF, Op::IntOr, halves[0], halves[1]);
         let is_equal = self.is_zero(difference);
         self.set_condition(is_equal);
-        let stored = self.block.alloc_tmp(size);
-        for at in [0, half] {
-            let part = self.select(new.slice(at, half), old.slice(at, half));
-            self.copy(stored.slice(at, half), part);
+        let stored = self.block.alloc_tmp(SIZE);
+        for at in [0, HALF] {
+            let part = self.select(new.slice(at, HALF), old.slice(at, HALF));
+            self.copy(stored.slice(at, HALF), part);
         }
         self.write(operand, stored);
-        for (index, at) in [(RAX, 0), (RDX, half)] {
+        for (index, at) in [(RAX, 0), (RDX, HALF)] {
             let register = self.registers.general[index as usize];
-            let value = self.extend(old.slice(at, half), register.size);
+            let value = self.extend(old.slice(at, HALF), register.size);
             let value = self.select(register, value);
             self.copy(register, value);
         }

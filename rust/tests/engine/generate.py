@@ -32,8 +32,7 @@ NEVER = 0x8000000000000000
 # The index of a descriptor for the stack with the flags that Windows gives to it.
 FLAT_STACK = 19
 
-# Unicorn 2.1.4 crashes on these.
-CRASHING = {"pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm"}
+STRING_COMPARISONS = {"pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm"}
 # Unicorn 2.1.4 runs these in functions that get wrong flags from some of the instructions before them.
 READS_FLAGS = {"cmpxchg8b", "cmpxchg16b", "fcomi", "fcompi", "fucomi", "fucompi", "lar", "lsl", "verr", "verw"}
 READS_FLAGS |= {"aaa", "aas", "daa", "das"}
@@ -71,8 +70,13 @@ EXTENSIONS = """
     660f38dfc1 660f38db03 660f3adfc101 660f3adf0310 f20f38f0c1 f20f38f103 f30fb8c1 f30fb803 0f38f003 0f38f103 660f38f003
     660f38f103 0f01ca 0f01cb 0f01d5 0f01d6 f30fc7f8 0faee8 0faef0 0faef8 0f0b 0fb9c1 0fff 0f0ec1 0f0f030d 0fae23 0fae2b
     c4e268f2c1 c4e272f5c1 c4e273f5c1 c4e273f6c1 c4e271f7c1 c4e272f7c1 c4e273f7c1 c4e370f0c105 c4e278f3d1 c4e278f3d9
-    c4e278f3c9 c4e268f203 c4e272f503 c4e268f501 d6 f1 9b 0f05 0f34 0f35 0f07 0fa7c0
+    c4e278f3c9 660f3a60c80c 660f3a610b44 660f3a62c80c 660f3a630b1a 66480f3a61c908 c4e268f203 c4e272f503 c4e268f501 d6 f1 9b 0f05 0f34 0f35 0f07 0fa7c0
 """
+PREFIXES = (b"", b"\x66", b"\xf3", b"\xf2", b"\x64", b"\x67", b"\x64\x67", b"\x66\x64\x67", b"\x65")
+OPCODE_MAPS = (b"", b"\x0f", b"\x0f\x38", b"\x0f\x3a")
+# The opcodes whose operation depends on the register field of the ModRM byte.
+ONE_BYTE_GROUPS = {0x80, 0x81, 0x83, 0x8F, 0xC0, 0xC1, 0xC6, 0xC7, 0xD0, 0xD1, 0xD2, 0xD3, 0xF6, 0xF7, 0xFE, 0xFF}
+GROUPS = {0x00, 0x01, 0x18, 0x1C, 0x1E, 0x71, 0x72, 0x73, 0xAE, 0xBA, 0xC7}
 STRING_NAMES = ("movs", "stos", "lods", "cmps", "scas", "ins", "outs")
 
 
@@ -262,7 +266,9 @@ def is_float_instruction(insn):
 
 
 def is_vex(insn):
-    """Tell whether the instruction has a VEX prefix. Unicorn 2.1.4 runs these as their SSE forms, or not at all."""
+    """Tell whether the instruction has a VEX prefix. `get_vex_forms` gives the ones that Unicorn runs correctly."""
+    if insn.opcode[0] in (0xC4, 0xC5) and insn.mnemonic.startswith("k"):
+        return True
     return insn.mnemonic.startswith("v") and not insn.mnemonic.startswith("ver") and not insn.group(x86.X86_GRP_VM)
 
 
@@ -340,6 +346,18 @@ def find_operands(insn, bits, state):
     return addresses
 
 
+def choose_strings(rng, bits, state):
+    """Give strings, and lengths for the comparisons that need them.
+
+    Unicorn 2.1.4 crashes if a length is the smallest negative number.
+    """
+    for i in range(8 if bits == 32 else 16):
+        letters = bytes(rng.choices(b"aabz\x80", k=16))
+        state[f"XMM{i}"] = int.from_bytes(letters[: rng.randrange(17)], "little")
+    for register in (GENERAL[bits][0], GENERAL[bits][2]):
+        state[register] = rng.randrange(-20, 20) & (1 << bits) - 1
+
+
 def make_state(rng, bits, insn, is_float):
     mask = (1 << bits) - 1
     state = {}
@@ -388,7 +406,10 @@ def make_state(rng, bits, insn, is_float):
         state["SS"] = FLAT_STACK << 3
         memory.append((STACK, make_far_frame(rng, bits, insn)))
     state["EFLAGS"] = 2 | sum(rng.getrandbits(1) << b for b in FLAG_BITS.values()) | (rng.random() < 0.2) << 10
-    return state | make_float_state(rng, bits, insn, is_float), memory
+    state |= make_float_state(rng, bits, insn, is_float)
+    if insn.mnemonic in STRING_COMPARISONS:
+        choose_strings(rng, bits, state)
+    return state, memory
 
 
 def move_operands(insn, offset=0):
@@ -397,7 +418,7 @@ def move_operands(insn, offset=0):
     for operand in insn.operands:
         if operand.type == x86.X86_OP_MEM and not operand.mem.base and insn.disp_size == 4:
             code[insn.disp_offset : insn.disp_offset + 4] = (DATA + 0x1000).to_bytes(4, "little")
-        if operand.type == x86.X86_OP_MEM and insn.reg_name(operand.mem.base or 0) == "rip":
+        if operand.type == x86.X86_OP_MEM and insn.reg_name(operand.mem.base or 0) in ("rip", "eip"):
             displacement = DATA + 0x1000 - CODE - offset - len(code)
             code[insn.disp_offset : insn.disp_offset + 4] = displacement.to_bytes(4, "little", signed=True)
     return bytes(code)
@@ -435,6 +456,45 @@ def get_extension_forms():
             yield from ((bits, insn) for insn in md.disasm(bytes.fromhex(code), 0x1000, 1))
 
 
+def get_opcode_forms():
+    """Yield (bits, instruction) for each opcode, with a register operand and with a memory operand."""
+    for bits, mode in ((32, cs.CS_MODE_32), (64, cs.CS_MODE_64)):
+        md = cs.Cs(cs.CS_ARCH_X86, mode)
+        md.detail = True
+        for prefix, opcode_map, opcode in itertools.product(PREFIXES, OPCODE_MAPS, range(256)):
+            has_group = opcode_map == b"\x0f" and opcode in GROUPS or not opcode_map and 0xD8 <= opcode <= 0xDF
+            absolute = 6 if bits == 32 and 0x67 in prefix else 5
+            operands = [3 | field << 3 for field in range(8)] + list(range(0xC0, 0x100)) if has_group else (0x0B, 0xC9)
+            if not opcode_map and opcode in ONE_BYTE_GROUPS:
+                operands = [rm | field << 3 for field in range(8) for rm in (3, absolute, 0xC1)]
+            for modrm in operands:
+                code = prefix + opcode_map + bytes([opcode, modrm, 5, 0, 0, 0, 0, 0])
+                yield from ((bits, insn) for insn in md.disasm(code, 0x1000, 1))
+
+
+def get_vex_forms():
+    """Yield (bits, instruction) for each opcode with a VEX prefix.
+
+    Unicorn 2.1.4 runs the instructions as their SSE forms, which have one source less. The two are the same if the
+    first source is the destination.
+    """
+    for bits, mode in ((32, cs.CS_MODE_32), (64, cs.CS_MODE_64)):
+        md = cs.Cs(cs.CS_ARCH_X86, mode)
+        md.detail = True
+        choices = itertools.product((1, 2, 3), range(256), range(4), (0, 1), (0, 1) if bits == 64 else (0,))
+        for opcode_map, opcode, prefix, is_256bit, is_wide in choices:
+            is_shift = opcode_map == 1 and 0x71 <= opcode <= 0x73
+            for modrm in [0xC1 | field << 3 for field in range(8)] if is_shift else (0x0B, 0xCA):
+                # A field of ones tells that there is no first source.
+                for source in (modrm & 7 if is_shift else modrm >> 3 & 7, 0):
+                    fields = is_wide << 7 | (~source & 15) << 3 | is_256bit << 2 | prefix
+                    code = bytes([0xC4, 0xE0 | opcode_map, fields, opcode, modrm, 5, 0, 0, 0, 0])
+                    insn = next(md.disasm(code, 0x1000, 1), None)
+                    if insn is not None:
+                        yield bits, insn
+                        break
+
+
 def record_instructions(forms, machines, rng, states, log):
     """Yield a case for each register state of each instruction."""
     for bits, insn in forms:
@@ -453,7 +513,8 @@ def has_known_difference(bits, insn):
     is_memory = any(o.type == x86.X86_OP_MEM for o in insn.operands)
     return (
         name in READS_FLAGS
-        or name in ("fisttp", "fprem", "fprem1", "fbstp", "fscale", "ldmxcsr", "fxrstor", "fxrstor64", "pause", "wait")
+        or name in STRING_COMPARISONS
+        or name in ("fisttp", "fprem", "fprem1", "fbstp", "fscale", "ldmxcsr", "fxrstor", "fxrstor64", "pause")
         or name in ("cvtps2pd", "cvtps2pi", "cvttps2pi") and is_memory
         or insn.mnemonic == "lock neg"
         # In 64-bit code, Unicorn saves the selector of a segment override that has no effect.
@@ -544,7 +605,7 @@ def main():
     parser.add_argument("--states", type=int, default=3, help="register states for each example")
     parser.add_argument("--files", type=int, default=150, help="number of PE files to read")
     parser.add_argument("--programs", type=int, default=0, help="record this many random programs instead")
-    parser.add_argument("--sample", type=int, help="write only this number of cases, chosen at random")
+    parser.add_argument("--sample", type=int, help="write only this number of cases for each mnemonic")
     parser.add_argument("--seed", type=int, default=2)
     args = parser.parse_args()
     paths = sorted(p for p in args.corpus.iterdir() if p.is_file() and p.stat().st_size < 3_000_000)[: args.files]
@@ -553,8 +614,10 @@ def main():
     total = 0
     forms = get_forms(paths, args.examples)
     if not args.programs:
-        forms = itertools.chain(get_extension_forms(), forms)
-    forms = ((b, i) for b, i in forms if i.mnemonic not in CRASHING and not is_vex(i))
+        forms = itertools.chain(get_extension_forms(), get_opcode_forms(), forms)
+    forms = ((b, i) for b, i in forms if not is_vex(i))
+    if not args.programs:
+        forms = itertools.chain(forms, get_vex_forms())
     header = {"memory": machines[32].pristine.hex()}
     header |= {"selectors": {bits: machine.selectors for bits, machine in machines.items()}}
     with open_output(args.output) as out, Path(f"{args.output}.log").open("w") as log:
@@ -564,8 +627,10 @@ def main():
         else:
             cases = record_instructions(forms, machines, rng, args.states, log)
         if args.sample:
-            cases = list(cases)
-            cases = rng.sample(cases, min(args.sample, len(cases)))
+            groups = {}
+            for case in cases:
+                groups.setdefault((case["bits"], case["text"].split()[0]), []).append(case)
+            cases = [case for group in groups.values() for case in rng.sample(group, min(args.sample, len(group)))]
         for case in cases:
             out.write(json.dumps(case) + "\n")
             total += 1

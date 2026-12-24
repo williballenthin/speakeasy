@@ -7,6 +7,7 @@ script adds the result to each run, and writes the scenarios as JSON.
 import argparse
 import gzip
 import json
+import struct
 from pathlib import Path
 
 import unicorn as uc
@@ -25,6 +26,7 @@ GENERAL = {
     32: ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI", "EIP"],
     64: ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "RIP"],
 }
+CONTROL = ["FPCW", "FPSW", "FPTAG", "MXCSR"]
 # Unicorn does not always report the carry, adjust and overflow flags correctly after it stops.
 REPORTED_FLAGS = 0x7C4
 KINDS = {19: "read", 20: "write", 21: "exec", 22: "write_prot", 23: "read_prot", 24: "exec_prot"}
@@ -118,7 +120,7 @@ class Scenario:
             self.emu.emu_start(start, 1 << 63, count=count)
         except uc.UcError:
             assert self.events, self.name
-        registers = {n: self.emu.reg_read(getattr(u, "UC_X86_REG_" + n)) for n in GENERAL[self.bits]}
+        registers = {n: self.emu.reg_read(getattr(u, "UC_X86_REG_" + n)) for n in GENERAL[self.bits] + CONTROL}
         result = {"events": self.events, "registers": registers}
         result["flags"] = self.emu.reg_read(u.UC_X86_REG_EFLAGS) & REPORTED_FLAGS
         if not has_artifact:
@@ -353,6 +355,56 @@ def make_scenarios():
     scenario.run()
     add("high_address_64", "488b03f4", bits=64, RBX=0xFFFF800000001000).run()
     add("rip_relative_64", "488b05f90f0200 f4", bits=64).run()
+
+    # The state of the x87 unit and of MXCSR at the start, and computations with it. The last instruction of a division
+    # stores 1 / 3 with 80 bits.
+    division = "d9e8 df4320 def9 db3b"
+    for bits in (32, 64):
+        for name, code in {
+            "none": "90",
+            "fnstcw": "d93b",
+            "fnstenv": "d933",
+            "fxsave": "0fae03",
+            "stmxcsr": "0fae1b",
+            "divide": division,
+            "divide_by_zero": "d9e8 d9ee def9 db3b 9b d9e8",
+            "fninit": "dbe3" + division,
+            "fldcw": "d96b30" + division,
+            "fnstenv_fldenv": "d97340 d96340" + division,
+            "fnsave": "dd7340" + division,
+            "fnsave_frstor": "dd7340 dd6340" + division,
+            "fxsave_fxrstor": "0fae4340 0fae4b40" + division,
+            "free": "ddc0 d9c0 d93b",
+            "emms": "0f77 0fefc0",
+            "divss": "f30f104310 f30f5e4314 f30f1103",
+            "divss_by_zero": "f30f104310 f30f5e4318 f30f1103",
+            "divss_denormal": "f30f10431c f30f5e4314 f30f1103",
+            "ldmxcsr": "0fae5324 f30f104310 f30f5e4314 f30f1103",
+            "round": "f30f2d4328 f30f104328 660f3a0ac004 f30f1103",
+        }.items():
+            scenario = add(f"initial_{name}_{bits}", code + "f4", bits, **{GENERAL[bits][3]: DATA})
+            scenario.write(DATA + 0x10, struct.pack("<ffff", 1, 3, 0, 1e-40))
+            scenario.write(DATA + 0x20, struct.pack("<IIff", 3, 0x7FC0, 2.5, -2.5))
+            scenario.run()
+        # `wait` is an instruction of its own before the other instructions of the unit.
+        for name, code in {
+            "fnstcw": "9b d93b",
+            "fnstenv": "9b d933",
+            "fnstenv_16": "9b 66 d933",
+            "fnsave": "9b dd33",
+            "fnstsw": "9b dd3b",
+            "fnstsw_ax": "9b dfe0",
+            "fninit": "9b dbe3",
+            "fnclex": "9b dbe2",
+            "fneni": "9b dbe0",
+            "fndisi": "9b dbe1",
+        }.items():
+            add(f"wait_{name}_{bits}", code + "90f4", bits, **{GENERAL[bits][3]: DATA}).run()
+        for value in (0, 0x27F, 0x37F):
+            scenario = add(f"control_word_{value:x}_{bits}", division + "f4", bits, **{GENERAL[bits][3]: DATA})
+            scenario.set("FPCW", value)
+            scenario.write(DATA + 0x20, struct.pack("<I", 3))
+            scenario.run()
     return scenarios
 
 

@@ -59,14 +59,9 @@ pub fn unhex(text: &str) -> Vec<u8> {
 }
 
 impl Case {
-    /// Whether the case is a program that writes to its own code.
+    /// Whether the case writes to its own code.
     fn changes_code(&self) -> bool {
-        self.count > 1
-            && self
-                .result
-                .accesses
-                .iter()
-                .any(|(address, is_write)| *is_write != 0 && address & !0xFFF == CODE)
+        self.result.accesses.iter().any(|(address, is_write)| *is_write != 0 && address & !0xFFF == CODE)
     }
 }
 
@@ -101,7 +96,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         "Unicorn gives the largest integer for a value that is too large, and Intel gives 0x80000000";
     const FPREM: &str =
         "Unicorn gives a positive NaN for an invalid remainder, and Intel gives the default NaN";
-    const HALF: &str = "Unicorn reads 16 bytes for an operand of 8 bytes";
+    const HALF: &str = "Unicorn reads 16 bytes for an operand of 4 or 8 bytes";
     const LOW_HALF: &str = "Unicorn reads 8 bytes for the MMX forms of `punpckl`, and Intel reads 4";
     const SCALE: &str =
         "Unicorn scales a number whose format is not supported, and Intel gives the default NaN";
@@ -113,7 +108,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const OWN_CODE: &str =
         "Unicorn starts an instruction a second time if it changes the code of its own block";
     const FLAGS: &str =
-        "Unicorn does not always report the carry, adjust and overflow flags correctly after it stops";
+        "Unicorn does not always report the carry, adjust and overflow flags correctly in a run with a count";
     const LOWEST_BIT: &str = "Unicorn inverts the carry flag of `blsi`";
     const HIGH_BITS: &str =
         "Unicorn clears the highest bit for `bzhi` if the index is not smaller than the size";
@@ -124,6 +119,23 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const FLOAT_STATE: &str = "Unicorn does not stop the instructions that store an 80-bit value or the x87 state at a failed \
                                access, and changes the registers";
 
+    const LOCK: &str = "Unicorn ignores a LOCK prefix before some instructions, and Intel gives #UD";
+    const SHORT_BRANCH: &str = "Unicorn uses 16 bits of the target of a near branch with an operand size prefix in 64-bit code, and Intel \
+         ignores the prefix";
+    const OVERRIDE: &str = "Unicorn uses the last segment override in 64-bit code, and Intel ignores those for CS, \
+                            DS, ES and SS";
+    const HIGH_BYTE: &str = "Unicorn uses SPL in place of AH for `lahf` and `sahf` with a REX prefix";
+    const ENVIRONMENT: &str = "Unicorn uses an x87 environment of 56 bytes with a REX.W prefix";
+    const ORDERED: &str = "Unicorn does not find a part of a string at the end of a vector";
+    const SSE4A: &str = "Unicorn runs the SSE4a instructions, which Intel processors do not have";
+    const SSSE3: &str = "Unicorn does not change to the MMX state for the SSSE3 instructions";
+    const HORIZONTAL: &str = "Unicorn computes the horizontal operations from a changed operand if both operands are the same register";
+    const MASKED_STORE: &str = "Unicorn continues a masked store after a byte that it cannot write";
+    const NO_PREFIX: &str = "Unicorn ignores an operand size prefix before `movhlps`, `movlhps` and `movnti`, and Intel gives #UD";
+    const SWAPPED: &str =
+        "Unicorn reports the value of a failed store before it changes the order of the bytes";
+    const RANDOM: &str = "the value is random";
+
     let name =
         case.text.split(' ').find(|word| !matches!(*word, "bnd" | "lock" | "repz" | "rep" | "notrack"))?;
     let part = problem.part.as_str();
@@ -131,15 +143,26 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     let difference = number(&problem.expected) ^ number(&problem.actual);
     let last_event = |kind: &str| case.result.events.last().is_some_and(|event| event[0] == kind);
     match name {
-        "retf" | "iretd" if case.bits == 64 && code.operand_size < 8 => Some(FAR),
+        _ if code.has_lock
+            && code.map == OpcodeMap::OneByte
+            && matches!(code.opcode, 0x70..=0x7F | 0xD8..=0xDF) =>
+        {
+            Some(LOCK)
+        }
+        _ if code.is_64bit && code.has_operand_prefix && is_near_branch(code) => Some(SHORT_BRANCH),
+        "retf" | "iret" | "iretd" if case.bits == 64 && code.operand_size < 8 => Some(FAR),
         "retfq" | "iretq" if matches!(part, "DS" | "ES") && problem.expected == "0" => Some(DATA_SEGMENT),
-        "retf" if code.immediate < 0 && matches!(part, "ESP" | "accesses" | "events") => Some(RET),
+        "retf" | "retfq" if code.immediate < 0 && matches!(part, "ESP" | "RSP" | "accesses" | "events") => {
+            Some(RET)
+        }
         "ret" if matches!(part, "ESP" | "RSP") && code.immediate < 0 => {
             (number(&problem.actual).wrapping_sub(number(&problem.expected)) == 0x1_0000).then_some(RET)
         }
         "rdtsc" | "rdtscp" if matches!(part, "EAX" | "EDX" | "RAX" | "RDX") => Some(TIME),
         "cpuid" if matches!(part, "ECX" | "RCX") && difference == 1 << 31 => Some(HYPERVISOR),
         "xbegin" | "xabort" => Some(TRANSACTION),
+        "vmwrite" if code.has_operand_prefix => Some(SSE4A),
+        "movhlps" | "movlhps" | "movnti" if code.has_operand_prefix => Some(NO_PREFIX),
         _ if part == "accesses" && last_event("invalid") && case.count == 1 && problem.actual == "[]" => {
             Some(INVALID)
         }
@@ -158,22 +181,104 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         {
             Some(FPREM)
         }
-        "cvtps2pd" | "cvtps2pi" | "cvttps2pi" if part == "accesses" && code.is_memory() => Some(HALF),
+        "cvtps2pd" | "cvtps2pi" | "cvttps2pi" | "cvtdq2pd" | "roundss" | "roundsd"
+            if code.is_memory() && (part == "accesses" || part == "events" && last_event("memory")) =>
+        {
+            Some(HALF)
+        }
         _ if code.map == OpcodeMap::TwoByte && matches!(code.opcode, 0x60..=0x62) && part == "events" => {
             Some(LOW_HALF)
         }
-        "pi2fd" if part == "FPSW" => Some(MMX),
+        _ if code.map == OpcodeMap::TwoByte && code.opcode == 0x0F && matches!(part, "FPSW" | "FPTAG") => {
+            Some(MMX)
+        }
+        _ if code.is_64bit && has_ignored_override(case, code) => Some(OVERRIDE),
+        "lahf" | "sahf" if code.rex != 0 => Some(HIGH_BYTE),
+        _ if code.map == OpcodeMap::Map38
+            && matches!(code.opcode, 0x01..=0x03 | 0x05..=0x07)
+            && !code.is_memory()
+            && code.reg_index() == code.rm()
+            && (part.starts_with("XMM") || part == format!("FP{}", code.reg())) =>
+        {
+            Some(HORIZONTAL)
+        }
+        "pcmpestri" | "pcmpestrm" | "pcmpistri" | "pcmpistrm" if code.immediate >> 2 & 3 == 3 => {
+            Some(ORDERED)
+        }
+        "extrq" | "insertq" => Some(SSE4A),
+        "movbe" if part == "events" && is_swapped(&case.result.events, &problem.actual) => Some(SWAPPED),
+        "maskmovq" | "maskmovdqu" if last_event("memory") => Some(MASKED_STORE),
+        _ if matches!(part, "FPSW" | "FPTAG") && matches!(code.map, OpcodeMap::Map38 | OpcodeMap::Map3A) => {
+            Some(SSSE3)
+        }
+        "rdrand" | "rdseed" if part.starts_with(['E', 'R']) && part != "EFLAGS" => Some(RANDOM),
+        _ if code.rex & 8 != 0
+            && code.map == OpcodeMap::OneByte
+            && matches!(code.opcode, 0xD9 | 0xDD)
+            && matches!(code.reg(), 4 | 6) =>
+        {
+            Some(ENVIRONMENT)
+        }
         _ if matches!(part, "FPSW" | "FPTAG") && last_event("memory") && code.map != OpcodeMap::OneByte => {
             Some(MMX)
         }
         _ if part.starts_with("FP") && is_smallest_with_other_sign(&problem.expected, &problem.actual) => {
             Some(DENORMAL)
         }
-        _ if case.changes_code() => Some(OWN_CODE),
+        _ if case.changes_code() && (case.count > 1 || matches!(part, "EIP" | "RIP")) => Some(OWN_CODE),
         _ if part == "EFLAGS" && case.count > 1 && difference & !0x811 == 0 => Some(FLAGS),
+        _ if part == "memory"
+            && case.count > 1
+            && case.text.contains("pushf")
+            && has_other_flags(problem) =>
+        {
+            Some(FLAGS)
+        }
         _ if last_event("memory") && is_float_store(code) => Some(FLOAT_STATE),
         _ => None,
     }
+}
+
+/// Whether the only difference is the order of the bytes of the value of a failed store.
+fn is_swapped(expected: &[Value], actual: &str) -> bool {
+    let actual: Vec<Value> = serde_json::from_str(actual).unwrap();
+    let ([expected], [actual]) = (expected, actual.as_slice()) else { return false };
+    let get =
+        |event: &Value| Some((event[1].clone(), event[2].clone(), event[3].as_u64()?, event[4].as_u64()?));
+    let (Some(expected), Some(actual)) = (get(expected), get(actual)) else { return false };
+    let (size, value) = (expected.2, expected.3);
+    (1..=8).contains(&size)
+        && value.swap_bytes() >> (64 - 8 * size) == actual.3
+        && (expected.0, expected.1, size) == (actual.0, actual.1, actual.2)
+}
+
+/// Whether the bytes in memory differ only in the carry, adjust and overflow flags of a stored EFLAGS.
+fn has_other_flags(problem: &Problem) -> bool {
+    let get_bytes = |text: &str| -> Vec<u8> {
+        let values =
+            text.split([',', ' ', '(', ')', '[', ']']).filter(|word| !word.is_empty()).skip(1).step_by(2);
+        values.map(|value| u8::from_str_radix(value, 16).unwrap()).collect()
+    };
+    let bytes = get_bytes(&problem.expected).into_iter().zip(get_bytes(&problem.actual));
+    let mut differences = bytes.map(|(expected, actual)| expected ^ actual);
+    differences.all(|difference| difference == 0x08 || difference & !0x11 == 0)
+}
+
+fn is_near_branch(code: &Decoded) -> bool {
+    match (code.map, code.opcode) {
+        (OpcodeMap::OneByte, 0x70..=0x7F | 0xC2 | 0xC3 | 0xE0..=0xE3 | 0xE8 | 0xE9 | 0xEB) => true,
+        (OpcodeMap::OneByte, 0xFF) => matches!(code.reg(), 2 | 4),
+        (OpcodeMap::TwoByte, 0x80..=0x8F) => true,
+        _ => false,
+    }
+}
+
+/// Whether an override for FS or GS has another segment override after it.
+fn has_ignored_override(case: &Case, code: &Decoded) -> bool {
+    let bytes = unhex(&case.code);
+    let prefixes = &bytes[..code.prefix_count.min(bytes.len())];
+    let is_after = |at: usize| prefixes[at..].iter().any(|byte| matches!(byte, 0x26 | 0x2E | 0x36 | 0x3E));
+    case.count == 1 && prefixes.iter().position(|byte| matches!(byte, 0x64 | 0x65)).is_some_and(is_after)
 }
 
 /// Whether Unicorn runs the instruction in a function that does not stop at a failed store.
@@ -333,6 +438,8 @@ impl<'a> Machine<'a> {
         for (name, value) in self.selectors {
             write(engine, name, *value as u128);
         }
+        // The write of a selector marks its descriptor as accessed.
+        engine.mem_write(GDT, &self.descriptors).unwrap();
         for (name, value) in &case.state {
             write(engine, name, u128::from_str_radix(value, 16).unwrap());
         }
@@ -439,6 +546,8 @@ pub fn replay(text: &str, filter: &str) -> Report {
                         .entry((case.bits, is_jit))
                         .or_insert_with(|| Machine::new(case.bits, is_jit, &header, &memory));
                     let problems = machine.check(&case);
+                    let changes_tables =
+                        ["wrmsr", "lgdt", "lidt"].iter().any(|name| case.text.starts_with(name));
                     // The instruction that failed.
                     let offset = if case.count == 1 { 0 } else { machine.engine.pc().wrapping_sub(CODE) };
                     let bytes = unhex(&case.code);
@@ -455,6 +564,9 @@ pub fn replay(text: &str, filter: &str) -> Report {
                                 unexplained.push(format!("{tier}{part}: expected {expected}, got {actual}"));
                             }
                         }
+                    }
+                    if changes_tables {
+                        machines.remove(&(case.bits, is_jit));
                     }
                 }
                 if !unexplained.is_empty() {

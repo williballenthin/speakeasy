@@ -15,6 +15,8 @@ use super::{
 };
 use crate::common::InvalidAccess;
 
+const CARRY_FLAG: u64 = 1;
+const ARITHMETIC_FLAGS: u64 = 0x8D5;
 const CR0: u64 = 0x11;
 const MXCSR_MASK: u32 = 0xFFFF;
 
@@ -33,6 +35,7 @@ const GENERAL_PROTECTION: u32 = 13;
 const ACCUMULATOR: usize = 0;
 const COUNTER: usize = 1;
 const DATA: usize = 2;
+const BASE: usize = 3;
 const STACK_POINTER: usize = 4;
 const SOURCE_INDEX: usize = 6;
 const DESTINATION_INDEX: usize = 7;
@@ -75,8 +78,10 @@ pub enum SystemInstruction {
     StoreMachineStatus,
     /// `lmsw`, which changes nothing.
     LoadMachineStatus,
-    /// `lldt`, `ltr` and `sysexit`: the guest has no descriptors for them.
-    MissingDescriptor,
+    /// `lldt` and `ltr`, which accept only a null selector: the guest has no descriptors for them.
+    LoadSystemSegment,
+    /// `sysexit`. It fails, as it does without a code segment in the model-specific registers.
+    Sysexit,
     /// `lar`, `lsl`, `verr` and `verw`.
     LoadAccessRights,
     LoadLimit,
@@ -88,6 +93,11 @@ pub enum SystemInstruction {
     InterruptReturn,
     Bound,
     GetExtendedControl,
+    /// `xsetbv`, which changes nothing.
+    SetExtendedControl,
+    /// `rdfsbase` and `rdgsbase`: the segment register number.
+    ReadSegmentBase(u8),
+    WriteSegmentBase(u8),
     ReadControl(u8),
     ReadDebug(u8),
     SaveX87State,
@@ -96,6 +106,12 @@ pub enum SystemInstruction {
     RestoreFloatState,
     SaveExtendedState,
     RestoreExtendedState,
+    /// `rdrand` and `rdseed`.
+    Random,
+    /// `cmpxchg16b`.
+    CompareExchange16,
+    /// `maskmovq` and `maskmovdqu`.
+    MaskedMove,
 }
 
 /// Whether a LOCK prefix is allowed: the instruction must change a memory operand.
@@ -121,6 +137,10 @@ fn can_have_lock(decoded: &Decoded) -> bool {
         }
 }
 
+fn is_control_register(number: u8) -> bool {
+    matches!(number, 0 | 2 | 3 | 4 | 8)
+}
+
 /// Whether an instruction changes only state that the engine does not model.
 pub fn is_ignored(decoded: &Decoded) -> bool {
     let (reg, is_memory) = (decoded.reg(), decoded.is_memory());
@@ -130,7 +150,8 @@ pub fn is_ignored(decoded: &Decoded) -> bool {
             // `swapgs` and `invlpg`
             0x01 => decoded.modrm == Some(0xF8) && decoded.is_64bit || reg == 7 && is_memory,
             // `clts`, `invd` and `wbinvd`, and moves to control registers and debug registers
-            0x06 | 0x08 | 0x09 | 0x22 | 0x23 => true,
+            0x06 | 0x08 | 0x09 | 0x23 => true,
+            0x22 => is_control_register(decoded.reg_index()),
             // hints, and the instructions of the MPX and CET extensions
             0x0D | 0x18 => is_memory,
             0x19..=0x1F => true,
@@ -140,6 +161,39 @@ pub fn is_ignored(decoded: &Decoded) -> bool {
         }
 }
 
+/// Whether an opcode with a VEX prefix is an instruction of the processor. It has the BMI extensions, and the forms of
+/// the SSE instructions with vectors of 128 bits.
+fn has_vex_form(decoded: &Decoded) -> bool {
+    let has_66 = decoded.has_operand_prefix && decoded.repeat.is_none();
+    let has_prefix = decoded.has_operand_prefix || decoded.repeat.is_some();
+    if decoded.vex.is_some_and(|vex| vex.is_256bit) {
+        return false;
+    }
+    match (decoded.map, decoded.opcode) {
+        (OpcodeMap::Map38, 0xF2 | 0xF3 | 0xF5..=0xF7) | (OpcodeMap::Map3A, 0xF0) => true,
+        (OpcodeMap::TwoByte, 0x2A | 0x2C | 0x2D) => decoded.repeat.is_some(),
+        (OpcodeMap::TwoByte, 0x77) => !has_prefix,
+        (OpcodeMap::TwoByte, 0x60..=0x76 | 0x7C..=0x7F | 0xC4 | 0xC5 | 0xD0..=0xFE) => has_prefix,
+        (OpcodeMap::TwoByte, 0x10..=0x17 | 0x28..=0x2F | 0x50..=0x5F | 0xC2 | 0xC6) => true,
+        (
+            OpcodeMap::Map38,
+            0x00..=0x0B
+            | 0x17
+            | 0x1C..=0x1E
+            | 0x20..=0x25
+            | 0x28..=0x2B
+            | 0x30..=0x35
+            | 0x37..=0x41
+            | 0xDB..=0xDF,
+        ) => has_66,
+        (
+            OpcodeMap::Map3A,
+            0x08..=0x0F | 0x14..=0x17 | 0x20..=0x22 | 0x40..=0x42 | 0x44 | 0x60..=0x63 | 0xDF,
+        ) => has_66,
+        _ => false,
+    }
+}
+
 impl SystemInstruction {
     /// Get the kind of an instruction. Return `None` if the engine does not run it.
     pub fn from_decoded(decoded: &Decoded) -> Option<Self> {
@@ -147,9 +201,12 @@ impl SystemInstruction {
             return Some(Self::Undefined);
         }
         match decoded.map {
-            _ if decoded.vex.is_some() => None,
+            _ if decoded.vex.is_some() => (!has_vex_form(decoded)).then_some(Self::Undefined),
             OpcodeMap::OneByte => Self::from_one_byte_opcode(decoded),
             OpcodeMap::TwoByte => Self::from_two_byte_opcode(decoded),
+            // `invept`, `invvpid`, `invpcid`, `movdir64b` and `movdiri` belong to extensions that the processor does
+            // not have.
+            OpcodeMap::Map38 if matches!(decoded.opcode, 0x80..=0x82 | 0xF8 | 0xF9) => Some(Self::Undefined),
             _ => None,
         }
     }
@@ -199,10 +256,11 @@ impl SystemInstruction {
 
     fn from_two_byte_opcode(decoded: &Decoded) -> Option<Self> {
         let (reg, is_memory) = (decoded.reg(), decoded.is_memory());
+        let has_prefix = decoded.has_operand_prefix || decoded.repeat.is_some();
         Some(match decoded.opcode {
             0x05 => Self::Syscall,
             0x34 => Self::Sysenter,
-            0x35 => Self::MissingDescriptor,
+            0x35 => Self::Sysexit,
             0xA2 => Self::Cpuid,
             0x04
             | 0x07
@@ -217,6 +275,7 @@ impl SystemInstruction {
             0x78..=0x7B | 0xA6 | 0xA7 | 0xAA | 0xB9 | 0xFF => Self::Undefined,
             0x02 => Self::LoadAccessRights,
             0x03 => Self::LoadLimit,
+            0x20 | 0x22 if !is_control_register(decoded.reg_index()) => Self::Undefined,
             0x20 => Self::ReadControl(decoded.reg_index()),
             0x21 => Self::ReadDebug(decoded.reg_index()),
             0x30 => Self::WriteMsr,
@@ -230,29 +289,44 @@ impl SystemInstruction {
                 0xB4 => Self::LoadFarPointer(FS),
                 _ => Self::LoadFarPointer(GS),
             },
+            0x77 if has_prefix => Self::Undefined,
+            0xC2 if !(0..8).contains(&decoded.immediate) => Self::Undefined,
             0xBA if reg < 4 => Self::Undefined,
+            0xC7 if is_memory && reg == 1 && decoded.operand_size == 8 => Self::CompareExchange16,
             0xC7 if is_memory && reg != 1 => Self::Undefined,
-            0xAE if is_memory && decoded.repeat.is_none() && !decoded.has_operand_prefix => match reg {
-                0 => Self::SaveFloatState,
-                1 => Self::RestoreFloatState,
-                4 => Self::SaveExtendedState,
+            // `sfence`
+            0xAE if decoded.modrm == Some(0xF8) && decoded.has_operand_prefix => Self::Undefined,
+            0xAE if is_memory && reg == 0 => Self::SaveFloatState,
+            0xAE if is_memory && reg == 1 => Self::RestoreFloatState,
+            0xAE if !is_memory && reg < 4 => match (decoded.repeat, reg) {
+                (Some(0xF3), 0 | 1) if decoded.is_64bit => Self::ReadSegmentBase(FS + reg),
+                (Some(0xF3), _) if decoded.is_64bit => Self::WriteSegmentBase(FS + reg - 2),
+                _ => Self::Undefined,
+            },
+            0xAE if is_memory && !has_prefix => match reg {
+                4 | 6 => Self::SaveExtendedState,
                 5 => Self::RestoreExtendedState,
                 _ => return None,
             },
-            // `clwb`, `clflushopt` and `rdpid` belong to extensions that the processor does not have.
-            0xAE if is_memory && reg >= 6 && !is_ignored(decoded) => Self::Undefined,
-            0xC7 if reg == 7 && decoded.repeat == Some(0xF3) => Self::Undefined,
+            // `clwb`, `clflushopt`, `ptwrite` and `rdpid` belong to extensions that the processor does not have.
+            0xAE if (!is_memory || reg >= 4) && !is_ignored(decoded) => Self::Undefined,
+            0xC7 if reg >= 6 && decoded.repeat.is_none() => Self::Random,
+            0xC7 if !is_memory => Self::Undefined,
+            0xF7 if !is_memory && decoded.repeat.is_none() => Self::MaskedMove,
+            0xF7 => Self::Undefined,
             0x00 => match reg {
                 0 => Self::StoreLdt,
                 1 => Self::StoreTask,
-                2 | 3 => Self::MissingDescriptor,
+                2 | 3 => Self::LoadSystemSegment,
                 4 => Self::VerifyRead,
                 5 => Self::VerifyWrite,
                 _ => Self::Undefined,
             },
             0x01 => match (reg, is_memory) {
                 _ if decoded.modrm == Some(0xF9) => Self::Rdtscp,
+                _ if matches!(decoded.modrm, Some(0xD0 | 0xD1)) && has_prefix => Self::Undefined,
                 _ if decoded.modrm == Some(0xD0) => Self::GetExtendedControl,
+                _ if decoded.modrm == Some(0xD1) => Self::SetExtendedControl,
                 _ if is_ignored(decoded) => return None,
                 (0, true) => Self::StoreGdt,
                 (1, true) => Self::StoreIdt,
@@ -545,11 +619,6 @@ impl EmuEngine {
         Ok(descriptor)
     }
 
-    /// Get the base of the segment that a selector selects, or 0.
-    pub(super) fn get_segment_base(&mut self, selector: u16) -> u64 {
-        self.read_descriptor(selector).map_or(0, Descriptor::base)
-    }
-
     /// Load a segment register, with the checks of the processor for a load at privilege level 0.
     fn load_segment(&mut self, segment: u8, selector: u16) -> Result<(), EngineExit> {
         let mut base = 0;
@@ -559,21 +628,7 @@ impl EmuEngine {
             }
         } else {
             let descriptor = self.guest_read_descriptor(selector)?.ok_or(FAULT)?;
-            let is_code = descriptor.has(CODE);
-            let is_allowed = descriptor.has(READABLE_OR_WRITABLE);
-            if !descriptor.has(NOT_SYSTEM) || is_code && !is_allowed {
-                return Err(FAULT);
-            }
-            if segment == SS && (is_code || !is_allowed || selector & 3 != 0 || descriptor.level() != 0) {
-                return Err(FAULT);
-            }
-            let is_conforming = is_code && descriptor.has(CONFORMING);
-            if segment != SS && !is_conforming && descriptor.level() < selector & 3 {
-                return Err(FAULT);
-            }
-            if !descriptor.has(PRESENT) {
-                return Err(EngineExit::Interrupt(SEGMENT_NOT_PRESENT));
-            }
+            check_segment(segment, selector, descriptor)?;
             if !descriptor.has(ACCESSED) {
                 let address = self.gdtr.base + (selector & !7) as u64 + 4;
                 self.guest_write_integer(address, 4, (descriptor.0 | ACCESSED) >> 32)?;
@@ -585,6 +640,42 @@ impl EmuEngine {
             self.write_varnode(self.segment_bases[(segment - FS) as usize], base as u128);
         }
         Ok(())
+    }
+
+    /// Load a segment register for the owner of the engine. Return false if the processor does not accept the selector.
+    ///
+    /// Unicorn reads the descriptor as the processor does, and reports the reads during a callback. In 64-bit code, it
+    /// loads only FS and GS, and the others get the selector alone.
+    pub(super) fn set_segment(&mut self, segment: u8, selector: u16) -> bool {
+        let has_descriptor = !self.is_64bit || segment >= FS;
+        let mut base = 0;
+        if has_descriptor && is_null(selector) {
+            if segment == SS {
+                return false;
+            }
+        } else if has_descriptor {
+            let descriptor = self.read_descriptor(selector);
+            let address = self.gdtr.base + (selector & !7) as u64;
+            if descriptor.is_some() {
+                self.record_callback_access(address + 4, false);
+            }
+            // The owner can load CS with a data segment.
+            let checked = if segment == CS { DS } else { segment };
+            let is_valid = |descriptor: &Descriptor| check_segment(checked, selector, *descriptor).is_ok();
+            let Some(descriptor) = descriptor.filter(is_valid) else { return false };
+            self.record_callback_access(address, false);
+            self.record_callback_access(address + 4, false);
+            if !descriptor.has(ACCESSED) {
+                self.record_callback_access(address + 4, true);
+                self.vm.write(address, &(descriptor.0 | ACCESSED).to_le_bytes());
+            }
+            base = descriptor.base();
+        }
+        self.write_varnode(self.segments[segment as usize], selector as u128);
+        if segment >= FS {
+            self.write_varnode(self.segment_bases[(segment - FS) as usize], base as u128);
+        }
+        true
     }
 
     /// Check the code segment of a far transfer to privilege level 0.
@@ -678,18 +769,20 @@ impl EmuEngine {
             Syscall => return Err(EngineExit::Syscall),
             Sysenter => return Err(EngineExit::Sysenter),
             Undefined => return Err(EngineExit::InvalidInstruction),
-            MissingDescriptor => {
-                if decoded.is_memory() {
-                    self.read_operand(decoded, 2)?;
+            Sysexit => return Err(FAULT),
+            LoadSystemSegment => {
+                let selector = self.read_operand(decoded, 2)? as u16;
+                if !is_null(selector) {
+                    self.guest_read_descriptor(selector)?;
+                    return Err(FAULT);
                 }
-                return Err(FAULT);
             }
             LoadMachineStatus => {
                 self.read_operand(decoded, 2)?;
             }
             Cpuid => {
                 let [eax, ebx, ecx, edx] = get_cpuid(low(self, ACCUMULATOR), low(self, COUNTER));
-                for (index, value) in [(ACCUMULATOR, eax), (3, ebx), (COUNTER, ecx), (DATA, edx)] {
+                for (index, value) in [(ACCUMULATOR, eax), (BASE, ebx), (COUNTER, ecx), (DATA, edx)] {
                     self.write_general(index, 4, value as u64);
                 }
             }
@@ -710,12 +803,31 @@ impl EmuEngine {
                 }
                 self.write_data_and_accumulator(super::x86::XCR0);
             }
+            SetExtendedControl => {
+                const X87_STATE: u32 = 1;
+                const VECTOR_STATE: u32 = 6;
+
+                let value = low(self, ACCUMULATOR);
+                let is_valid = value & !(X87_STATE | VECTOR_STATE) == 0
+                    && value & X87_STATE != 0
+                    && value & VECTOR_STATE != 4;
+                if low(self, COUNTER) != 0 || low(self, DATA) != 0 || !is_valid {
+                    return Err(FAULT);
+                }
+            }
+            ReadSegmentBase(segment) => {
+                let base = self.read_varnode(self.segment_bases[(segment - FS) as usize]) as u64;
+                self.write_general(decoded.rm() as usize, decoded.operand_size.max(4), base);
+            }
+            WriteSegmentBase(segment) => {
+                let base = self.read_general(decoded.rm() as usize, decoded.operand_size.max(4));
+                self.write_varnode(self.segment_bases[(segment - FS) as usize], base as u128);
+            }
             ReadControl(number) => {
                 let value = match number {
                     0 => CR0,
                     4 => 0x5_0200,
-                    2 | 3 | 8 => 0,
-                    _ => return Err(EngineExit::InvalidInstruction),
+                    _ => 0,
                 };
                 self.write_general(decoded.rm() as usize, if self.is_64bit { 8 } else { 4 }, value);
             }
@@ -806,7 +918,10 @@ impl EmuEngine {
                     let address = self.get_operand_address(decoded);
                     self.guest_write_integer(address, 2, value)?;
                 } else {
-                    self.write_general(decoded.rm() as usize, decoded.operand_size, value);
+                    // In 32-bit code, `smsw` keeps the upper half of the register.
+                    let keeps_half = instruction == StoreMachineStatus && !self.is_64bit;
+                    let size = if keeps_half { 2 } else { decoded.operand_size };
+                    self.write_general(decoded.rm() as usize, size, value);
                 }
             }
             SaveX87State => {
@@ -831,6 +946,13 @@ impl EmuEngine {
             }
             SaveFloatState => self.save_float_state(decoded)?,
             RestoreFloatState => self.restore_float_state(decoded)?,
+            Random => {
+                let value = self.get_random_value();
+                self.write_general(decoded.rm() as usize, decoded.operand_size, value);
+                self.write_flags(self.read_flags() & !ARITHMETIC_FLAGS | CARRY_FLAG);
+            }
+            CompareExchange16 => self.compare_and_exchange(decoded)?,
+            MaskedMove => self.move_masked(decoded)?,
             SaveExtendedState => self.save_extended_state(decoded)?,
             RestoreExtendedState => self.restore_extended_state(decoded)?,
         }
@@ -976,7 +1098,7 @@ impl EmuEngine {
 
     fn write_x87_state(&mut self, control: u16, status: u16, tags: u16, registers: Option<[F80; 8]>) {
         let x87 = self.x87;
-        self.write_varnode(x87.control, control as u128);
+        x87.write_control(&mut self.vm.cpu, control);
         // The busy flag is a copy of the error summary.
         let status = status & 0x7FFF | (status & 0x80) << 8;
         self.write_varnode(x87.status, status as u128);
@@ -1037,7 +1159,7 @@ impl EmuEngine {
     }
 
     fn write_sse_state(&mut self, mxcsr: u64, vectors: Vec<u128>) {
-        self.write_varnode(self.mxcsr, (mxcsr & MXCSR_MASK as u64) as u128);
+        self.write_varnode(self.mxcsr, mxcsr as u128);
         for (i, value) in vectors.into_iter().enumerate() {
             self.write_varnode(self.xmm[i], value);
         }
@@ -1058,14 +1180,56 @@ impl EmuEngine {
     fn restore_float_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
         let address = self.get_aligned_address(decoded, 16)?;
         let words = self.load_x87_words(address)?;
-        for offset in [8, 16] {
-            self.guest_read_integer(address.wrapping_add(offset), 8)?;
-        }
         let registers = self.load_x87_registers(address.wrapping_add(32), 16)?;
         let mxcsr = self.guest_read_integer(address.wrapping_add(24), 4)?;
         let vectors = self.load_sse_registers(address)?;
         self.write_x87_area(words, registers);
         self.write_sse_state(mxcsr, vectors);
+        Ok(())
+    }
+
+    fn compare_and_exchange(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
+        let address = self.get_aligned_address(decoded, 16)?;
+        let mut old = [0; 2];
+        for (i, half) in old.iter_mut().enumerate() {
+            *half = self.guest_read_integer(address.wrapping_add(8 * i as u64), 8)?;
+        }
+        let get = |engine: &Self, indexes: [usize; 2]| indexes.map(|index| engine.read_general(index, 8));
+        let is_equal = get(self, [ACCUMULATOR, DATA]) == old;
+        let stored = if is_equal { get(self, [BASE, COUNTER]) } else { old };
+        for (i, half) in stored.into_iter().enumerate() {
+            self.guest_write_integer(address.wrapping_add(8 * i as u64), 8, half)?;
+        }
+        if !is_equal {
+            self.write_general(ACCUMULATOR, 8, old[0]);
+            self.write_general(DATA, 8, old[1]);
+        }
+        self.write_zero_flag(is_equal);
+        Ok(())
+    }
+
+    /// Store the bytes of a vector whose mask byte has its highest bit set.
+    fn move_masked(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
+        let is_mmx = !decoded.has_operand_prefix;
+        let get = |engine: &Self, index: u8| {
+            let register = if is_mmx {
+                engine.x87.registers[index as usize & 7].truncate(8)
+            } else {
+                engine.xmm[index as usize]
+            };
+            engine.read_varnode(register).to_le_bytes()
+        };
+        let (values, mask) = (get(self, decoded.reg_index()), get(self, decoded.rm()));
+        let offset = self.read_general(DESTINATION_INDEX, decoded.address_size);
+        let address = self.get_linear_address(offset, decoded);
+        for i in (0..if is_mmx { 8 } else { 16 }).filter(|i| mask[*i] & 0x80 != 0) {
+            self.guest_write(address.wrapping_add(i as u64), &values[i..=i])?;
+        }
+        if is_mmx {
+            let status = self.read_varnode(self.x87.status) & !x87::TOP_MASK as u128;
+            self.write_varnode(self.x87.status, status);
+            self.write_varnode(self.x87.tags, 0);
+        }
         Ok(())
     }
 
@@ -1130,6 +1294,26 @@ fn environment_size(decoded: &Decoded) -> u64 {
     if decoded.operand_size == 2 { 14 } else { 28 }
 }
 
+/// Check a descriptor for a load of a segment register at privilege level 0.
+fn check_segment(segment: u8, selector: u16, descriptor: Descriptor) -> Result<(), EngineExit> {
+    let is_code = descriptor.has(CODE);
+    let is_allowed = descriptor.has(READABLE_OR_WRITABLE);
+    if !descriptor.has(NOT_SYSTEM) || is_code && !is_allowed {
+        return Err(FAULT);
+    }
+    if segment == SS && (is_code || !is_allowed || selector & 3 != 0 || descriptor.level() != 0) {
+        return Err(FAULT);
+    }
+    let is_conforming = is_code && descriptor.has(CONFORMING);
+    if segment != SS && !is_conforming && descriptor.level() < selector & 3 {
+        return Err(FAULT);
+    }
+    if !descriptor.has(PRESENT) {
+        return Err(EngineExit::Interrupt(SEGMENT_NOT_PRESENT));
+    }
+    Ok(())
+}
+
 /// Get what `lar` and `lsl` read from a descriptor, or whether `verr` and `verw` allow the access.
 fn inspect_descriptor(instruction: SystemInstruction, descriptor: Descriptor) -> Option<u32> {
     let is_system = !descriptor.has(NOT_SYSTEM);
@@ -1155,7 +1339,7 @@ fn inspect_descriptor(instruction: SystemInstruction, descriptor: Descriptor) ->
 fn get_cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
     let leaf = match leaf {
         0x0..=0xd | 0x8000_0000..=0x8000_0008 => leaf,
-        _ if leaf & 0xF000_0000 == 0x4000_0000 => return [0; 4],
+        0x4000_0000 | 0x4000_0001 => return [0; 4],
         _ => 0xd,
     };
     match (leaf, subleaf) {

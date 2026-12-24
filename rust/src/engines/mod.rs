@@ -9,6 +9,7 @@ mod optimize;
 pub mod sleigh;
 pub mod sleigh_data;
 pub mod softfloat;
+pub mod string_compare;
 pub mod system;
 pub mod vector;
 pub mod vm;

@@ -1955,25 +1955,24 @@ macro ptr8(r,x) {
 @endif
 }
 
+# The size of the stack segment gives the size of the stack pointer, not the size of the address, and the engine has
+# only stack segments of 32 bits.
 macro push22(x) {
   mysave:2 = x;
-  SP = SP -2;
-  tmp:$(SIZE) = segment(SS,SP);
-  *:2 tmp = mysave;
+  *:2 ($(STACKPTR) - 2) = mysave;
+  $(STACKPTR) = $(STACKPTR) - 2;
 }
 
 macro push24(x) {
   mysave:4 = x;
-  SP = SP-4;
-  tmp:$(SIZE) = segment(SS,SP);
-  *:4 tmp = mysave;
+  *:4 ($(STACKPTR) - 4) = mysave;
+  $(STACKPTR) = $(STACKPTR) - 4;
 }
 
 macro push28(x) {
   mysave:8 = x;
-  SP = SP-8;
-  tmp:$(SIZE) = segment(SS,SP);
-  *:8 tmp = mysave;
+  *:8 ($(STACKPTR) - 8) = mysave;
+  $(STACKPTR) = $(STACKPTR) - 8;
 }
 
 macro push42(x) {
@@ -2034,23 +2033,20 @@ macro pushseg88(x) {
 
 # Order pop operations so they are correct for both POP [RSP + offset] and POP RSP.
 macro pop22(x) {
-  tmp:$(SIZE) = segment(SS,SP);
-  value:2 = *:2 tmp;
-  SP = SP+2;
+  value:2 = *:2 $(STACKPTR);
+  ESP = ESP + 2;
   x = value;
 }
 
 macro pop24(x) {
-  tmp:$(SIZE) = segment(SS,SP);
-  value:4 = *:4 tmp;
-  SP = SP+4;
+  value:4 = *:4 $(STACKPTR);
+  ESP = ESP + 4;
   x = value;
 }
 
 macro pop28(x) {
-  tmp:$(SIZE) = segment(SS,SP);
-  value:8 = *:8 tmp;
-  SP = SP+8;
+  value:8 = *:8 $(STACKPTR);
+  ESP = ESP + 8;
   x = value;
 }
 

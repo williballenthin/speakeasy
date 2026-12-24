@@ -1,6 +1,8 @@
 //! The part of the emulator that is only for user mode processes.
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     artifacts::get_sha256,
     bail,
@@ -904,6 +906,18 @@ impl WindowsEmulator {
         module.is_some_and(|module| module.borrow().image.source != ImageSource::Synthetic)
     }
 
+    /// Hash the size and the written pages of mapped memory. A region that is mostly untouched is much cheaper to
+    /// hash this way than as a whole.
+    fn hash_memory_content(&self, address: u64, size: u64) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(size.to_le_bytes());
+        for (start, data) in self.emu_eng.written_pages(address, size).into_iter().flatten() {
+            hasher.update((start - address).to_le_bytes());
+            hasher.update(data);
+        }
+        hasher.finalize().into()
+    }
+
     /// Record the memory layout and the loaded modules in the report of the run.
     fn capture_memory_layout(&mut self, run: &Shared<Run>) {
         let config = self.config.clone();
@@ -918,12 +932,20 @@ impl WindowsEmulator {
             if is_free && !keeps_freed {
                 continue;
             }
-            let data = if is_guest { self.mem_read(base, size as usize).ok() } else { None };
+            let mut data = None;
+            let is_guest = is_guest && self.emu_eng.written_pages(base, size).is_some();
             for part in self.get_region_parts(&shared) {
-                let data_ref = data.as_ref().map(|data| {
-                    let start = ((part.base - base) as usize).min(data.len());
-                    let end = start.saturating_add(part.size as usize).min(data.len());
-                    self.profiler.artifact_store.put_bytes(&data[start..end])
+                let start = (part.base - base).min(size);
+                let end = start.saturating_add(part.size).min(size);
+                let content = is_guest.then(|| self.hash_memory_content(base + start, end - start));
+                let data_ref = content.map(|content| match self.profiler.artifact_store.memory_refs.get(&content) {
+                    Some(data_ref) => data_ref.clone(),
+                    None => {
+                        let data = data.get_or_insert_with(|| self.mem_read(base, size as usize).unwrap_or_default());
+                        let data_ref = self.profiler.artifact_store.put_bytes(&data[start as usize..end as usize]);
+                        self.profiler.artifact_store.memory_refs.insert(content, data_ref.clone());
+                        data_ref
+                    }
                 });
                 regions.push(MemoryRegion {
                     base: part.base,

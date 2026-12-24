@@ -26,6 +26,8 @@ const BUSY: u16 = 1 << 15;
 const EXCEPTIONS: u16 = 0x3F;
 
 pub const INITIAL_CONTROL: u16 = 0x37F;
+/// The number of bits of the significand of an 80-bit number.
+const FULL_PRECISION: u32 = 64;
 const EMPTY: u16 = 3;
 const ALL_EMPTY: u16 = 0xFFFF;
 
@@ -38,6 +40,8 @@ pub struct X87 {
     pub registers: [VarNode; 8],
     pub status: VarNode,
     pub control: VarNode,
+    /// Whether the unit computes with the full precision, whatever the control word says.
+    is_precision_full: VarNode,
     /// Two bits for each register: 3 for an empty register, and 0 for the others.
     pub tags: VarNode,
     pub instruction_pointer: VarNode,
@@ -194,6 +198,7 @@ impl X87 {
             registers,
             status,
             control,
+            is_precision_full: add("x87_is_precision_full", 1)?,
             tags,
             instruction_pointer,
             data_pointer,
@@ -223,9 +228,27 @@ impl X87 {
         cpu.write_trunc(self.registers[index & 7], value.0);
     }
 
+    pub fn write_control(&self, cpu: &mut Cpu, value: u16) {
+        cpu.write_var(self.control, value);
+        cpu.write_var(self.is_precision_full, 0_u8);
+    }
+
+    /// Set the state from before the first instruction. In Unicorn, the control word is zero and no register is empty,
+    /// but the unit computes with the full precision until the first write of the control word.
+    pub fn start(&self, cpu: &mut Cpu) {
+        self.reset(cpu);
+        cpu.write_var(self.control, 0_u16);
+        cpu.write_var(self.is_precision_full, 1_u8);
+        cpu.write_var(self.tags, 0_u16);
+        for i in 0..8 {
+            self.write_register(cpu, i, F80::ZERO);
+        }
+    }
+
+    /// Set the state that `fninit` gives.
     pub fn reset(&self, cpu: &mut Cpu) {
         cpu.write_var(self.status, 0_u16);
-        cpu.write_var(self.control, INITIAL_CONTROL);
+        self.write_control(cpu, INITIAL_CONTROL);
         cpu.write_var(self.tags, ALL_EMPTY);
         cpu.write_trunc(self.instruction_pointer, 0_u64);
         cpu.write_trunc(self.data_pointer, 0_u64);
@@ -258,10 +281,14 @@ impl X87 {
 
     /// Run the instruction with this opcode and ModRM byte, from `X87::operand` to `X87::result`.
     pub fn run(&self, cpu: &mut Cpu, opcode: u8, modrm: u8) {
+        let mut control = get_control(self.read16(cpu, self.control));
+        if cpu.read_var::<u8>(self.is_precision_full) != 0 {
+            control.precision = FULL_PRECISION;
+        }
         let mut unit = Unit {
             status: self.read16(cpu, self.status),
             tags: self.read16(cpu, self.tags),
-            control: get_control(self.read16(cpu, self.control)),
+            control,
             x87: self,
             cpu,
         };
@@ -282,7 +309,7 @@ fn get_control(word: u16) -> Control {
     let precision = match word >> 8 & 3 {
         0 => 24,
         2 => 53,
-        _ => 64,
+        _ => FULL_PRECISION,
     };
     Control { rounding: Rounding::from_bits(word as u32 >> 10), precision }
 }
@@ -408,7 +435,7 @@ impl Unit<'_> {
     fn run_memory_instruction(&mut self, opcode: u8, reg: u8, operand: u128) -> bool {
         match get_memory_use(opcode, reg) {
             Some(MemoryUse::Load(MemoryKind::Word)) => {
-                self.cpu.write_var(self.x87.control, operand as u16);
+                self.x87.write_control(self.cpu, operand as u16);
                 false
             }
             Some(MemoryUse::Load(kind)) => {

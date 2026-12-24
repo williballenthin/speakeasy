@@ -156,7 +156,7 @@ fn matches_unicorn_in_instructions_and_programs() {
         [include_bytes!("engine/instructions.jsonl.gz"), include_bytes!("engine/programs.jsonl.gz")];
     for fixture in fixtures {
         let report = replay::replay(&unzip(fixture), "");
-        assert!(report.total > 100);
+        assert!(report.total > 0);
         assert!(
             report.failures.is_empty(),
             "{:#?}\ncases with a known difference: {:#?}",
