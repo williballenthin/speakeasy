@@ -21,8 +21,6 @@ use super::{
 
 /// The exception code of the exit for an instruction that the engine runs.
 pub const SYSTEM_INSTRUCTION: u32 = ExceptionCode::Environment as u32;
-/// The exception code of a division that fails. icicle uses the codes below 0x10000.
-pub const DIVIDE_ERROR: u32 = 0x1_0004;
 
 const NOP: u8 = 0x90;
 /// A prefix that changes nothing. In 32-bit code, a segment override after it replaces it.
@@ -214,9 +212,11 @@ impl Patcher {
             Source::Nothing => {}
             Source::X87 => self.emit_x87(&mut emitter),
             Source::Integer(_) if decoded.opcode == 0xD4 && decoded.immediate == 0 => {
-                emitter.block.push((Op::Exception, (DIVIDE_ERROR, 0_u64)));
+                emitter.block.push((Op::Exception, (ExceptionCode::DivisionException as u32, 0_u64)));
             }
-            Source::Integer(IntegerInstruction::Bits(operation)) => emitter.emit_bits(operation, self.bit_helper),
+            Source::Integer(IntegerInstruction::Bits(operation)) => {
+                emitter.emit_bits(operation, self.bit_helper)
+            }
             Source::Integer(instruction) => emitter.emit_integer(instruction, self.decimal_helper),
             Source::Vector(instruction) => self.emit_vector(&mut emitter, &instruction),
             Source::FloatCompare(instruction) => self.emit_float_compare(&mut emitter, instruction),
@@ -226,7 +226,8 @@ impl Patcher {
             let tags = if decoded.opcode == 0x77 { 0xFFFF } else { 0 };
             emitter.copy(self.x87.tags, Value::Const(tags, 2));
             if decoded.opcode != 0x77 {
-                let status = emitter.compute(2, Op::IntAnd, self.x87.status, Value::Const(!x87::TOP_MASK as u64, 2));
+                let status =
+                    emitter.compute(2, Op::IntAnd, self.x87.status, Value::Const(!x87::TOP_MASK as u64, 2));
                 emitter.copy(self.x87.status, status);
             }
         }
@@ -234,9 +235,8 @@ impl Patcher {
 
     /// Give the p-code of the address of an operand with a 16-bit offset.
     fn replace_segment_operation(&self, emitter: &mut Emitter) {
-        let is_segment = |op: &pcode::Instruction| {
-            matches!(op.op, Op::PcodeOp(id) if Some(id) == self.segment_operation)
-        };
+        let is_segment =
+            |op: &pcode::Instruction| matches!(op.op, Op::PcodeOp(id) if Some(id) == self.segment_operation);
         if !emitter.block.instructions.iter().any(is_segment) {
             return;
         }
@@ -273,7 +273,11 @@ impl Patcher {
         let old = if is_store || instruction.destination == Place::General {
             Value::Const(0, 16)
         } else {
-            let old = get(instruction.destination, destination, if instruction.destination == Place::Mmx { 8 } else { 16 });
+            let old = get(
+                instruction.destination,
+                destination,
+                if instruction.destination == Place::Mmx { 8 } else { 16 },
+            );
             emitter.extend(old, 16).into()
         };
         emitter.block.push((Op::Arg(0), Value::Const(VectorInstruction::pack(&decoded), 8)));
@@ -359,9 +363,10 @@ impl Patcher {
             if decoded.is_memory() {
                 emitter.copy(self.x87.data_selector, segments[decoded.data_segment() as usize]);
             }
-            for (register, value) in
-                [(self.x87.instruction_pointer, Some(emitter.address.into())), (self.x87.data_pointer, data_pointer)]
-            {
+            for (register, value) in [
+                (self.x87.instruction_pointer, Some(emitter.address.into())),
+                (self.x87.data_pointer, data_pointer),
+            ] {
                 let Some(value) = value else { continue };
                 match value {
                     Value::Const(value, _) => emitter.copy(register, Value::Const(value, register.size)),

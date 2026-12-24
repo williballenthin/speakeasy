@@ -109,7 +109,17 @@ fn has_modrm(map: OpcodeMap, opcode: u8, is_64bit: bool) -> bool {
     match map {
         OpcodeMap::OneByte => match opcode {
             0x00..=0x3f => opcode & 7 < 4,
-            0x62 | 0x63 | 0x69 | 0x6b | 0x80..=0x8f | 0xc0 | 0xc1 | 0xc6 | 0xc7 | 0xd0..=0xd3 | 0xd8..=0xdf => true,
+            0x62
+            | 0x63
+            | 0x69
+            | 0x6b
+            | 0x80..=0x8f
+            | 0xc0
+            | 0xc1
+            | 0xc6
+            | 0xc7
+            | 0xd0..=0xd3
+            | 0xd8..=0xdf => true,
             0xc4 | 0xc5 => !is_64bit,
             0xf6 | 0xf7 | 0xfe | 0xff => true,
             _ => false,
@@ -187,7 +197,9 @@ impl Decoded {
                     _ => (0, 0),
                 },
                 0x68 | 0x69 | 0x81 | 0xa9 | 0xc7 | 0xe8 | 0xe9 => (word_or_dword, 0),
-                0x6a | 0x6b | 0x70..=0x7f | 0x80 | 0x82 | 0x83 | 0xa8 | 0xb0..=0xb7 | 0xc0 | 0xc1 | 0xc6 => (1, 0),
+                0x6a | 0x6b | 0x70..=0x7f | 0x80 | 0x82 | 0x83 | 0xa8 | 0xb0..=0xb7 | 0xc0 | 0xc1 | 0xc6 => {
+                    (1, 0)
+                }
                 0xcd | 0xd4 | 0xd5 | 0xe0..=0xe7 | 0xeb => (1, 0),
                 0x9a | 0xea => (word_or_dword, 2),
                 0xa0..=0xa3 => (self.address_size, 0),
@@ -294,8 +306,12 @@ impl Decoded {
 
 /// Decode the instruction at the start of `bytes`. This does not check if the processor knows the opcode.
 pub fn decode(bytes: &[u8], is_64bit: bool) -> Result<Decoded, DecodeError> {
-    let mut decoded =
-        Decoded { is_64bit, operand_size: 4, address_size: if is_64bit { 8 } else { 4 }, ..Default::default() };
+    let mut decoded = Decoded {
+        is_64bit,
+        operand_size: 4,
+        address_size: if is_64bit { 8 } else { 4 },
+        ..Default::default()
+    };
     let mut reader = Reader { bytes, at: 0 };
     let mut opcode = loop {
         let byte = reader.byte()?;
@@ -326,8 +342,8 @@ pub fn decode(bytes: &[u8], is_64bit: bool) -> Result<Decoded, DecodeError> {
         (false, true) => 2,
         (false, false) => 4,
     };
-    let is_vex =
-        matches!(opcode, 0xc4 | 0xc5) && (is_64bit || bytes.get(reader.at).is_some_and(|modrm| modrm >> 6 == 3));
+    let is_vex = matches!(opcode, 0xc4 | 0xc5)
+        && (is_64bit || bytes.get(reader.at).is_some_and(|modrm| modrm >> 6 == 3));
     if is_vex {
         decoded.read_vex(&mut reader, opcode)?;
         opcode = decoded.opcode;

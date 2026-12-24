@@ -309,7 +309,8 @@ impl Emitter<'_> {
         let result = self.compute(size, Op::IntOr, high, low);
         self.write(operand, result);
         let top = self.get_bit(result, bits - 1);
-        let (carry, other) = if is_left { (self.get_bit(result, 0_u8), top) } else { (top, self.get_bit(result, bits - 2)) };
+        let (carry, other) =
+            if is_left { (self.get_bit(result, 0_u8), top) } else { (top, self.get_bit(result, bits - 2)) };
         let overflow = self.compute(1, Op::IntXor, carry, other);
         self.set_shift_flags(count, &[(flags.carry, carry.into()), (flags.overflow, overflow.into())]);
     }
@@ -506,7 +507,8 @@ impl Emitter<'_> {
         let expected = pair(self, RDX, RAX);
         let new = pair(self, RCX, RBX);
         let old = self.read(operand, size);
-        let halves = [0, half].map(|at| self.compute(half, Op::IntXor, expected.slice(at, half), old.slice(at, half)));
+        let halves =
+            [0, half].map(|at| self.compute(half, Op::IntXor, expected.slice(at, half), old.slice(at, half)));
         let difference = self.compute(half, Op::IntOr, halves[0], halves[1]);
         let is_equal = self.is_zero(difference);
         self.set_condition(is_equal);
@@ -591,7 +593,8 @@ impl Emitter<'_> {
 
         // The step is `size`, or `-size` if the direction flag is set.
         let direction = self.extend(flags.direction, address_size);
-        let twice = self.compute(address_size, Op::IntMul, direction, Value::Const(2 * size as u64, address_size));
+        let twice =
+            self.compute(address_size, Op::IntMul, direction, Value::Const(2 * size as u64, address_size));
         let step = self.compute(address_size, Op::IntSub, Value::Const(size as u64, address_size), twice);
         if uses_source {
             self.advance(RSI, step);
@@ -850,7 +853,8 @@ pub fn adjust_decimal(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
         0xD4 => [al % base, al / base, 0, 0],
         0xD5 => [ah.wrapping_mul(base).wrapping_add(al), 0, 0, 0],
         opcode => {
-            let correction = if is_low_digit_wrong { 6 } else { 0 } + if is_high_digit_wrong { 0x60 } else { 0 };
+            let correction =
+                if is_low_digit_wrong { 6 } else { 0 } + if is_high_digit_wrong { 0x60 } else { 0 };
             let is_addition = opcode == 0x27;
             let borrows = !is_addition && is_low_digit_wrong && al < 6;
             let al = if is_addition { al.wrapping_add(correction) } else { al.wrapping_sub(correction) };

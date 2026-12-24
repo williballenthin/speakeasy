@@ -261,7 +261,13 @@ fn simplify(op: Instruction) -> Instruction {
     let zero = Value::Const(0, size);
     let result = match op.op {
         Op::IntAdd | Op::IntOr | Op::IntXor if a.const_eq(0) => Some(b),
-        Op::IntAdd | Op::IntSub | Op::IntOr | Op::IntXor | Op::IntLeft | Op::IntRight | Op::IntSignedRight
+        Op::IntAdd
+        | Op::IntSub
+        | Op::IntOr
+        | Op::IntXor
+        | Op::IntLeft
+        | Op::IntRight
+        | Op::IntSignedRight
             if b.const_eq(0) =>
         {
             Some(a)
@@ -307,8 +313,12 @@ fn get_exit_values(exit: &BlockExit) -> [Value; 3] {
     };
     match exit {
         BlockExit::Jump { target } => [get_target(target), Value::invalid(), Value::invalid()],
-        BlockExit::Branch { cond, target, fallthrough } => [*cond, get_target(target), get_target(fallthrough)],
-        BlockExit::Call { target, .. } | BlockExit::Return { target } => [*target, Value::invalid(), Value::invalid()],
+        BlockExit::Branch { cond, target, fallthrough } => {
+            [*cond, get_target(target), get_target(fallthrough)]
+        }
+        BlockExit::Call { target, .. } | BlockExit::Return { target } => {
+            [*target, Value::invalid(), Value::invalid()]
+        }
     }
 }
 

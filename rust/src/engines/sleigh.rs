@@ -31,13 +31,9 @@ pub fn build(is_64bit: bool) -> Result<(Box<Cpu>, lifter::BlockLifter)> {
     let register = |name: &str| sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"));
     let reg_pc = register(&program_counter)?;
     let reg_sp = register(&stack_pointer)?;
-    let temporaries = ["xmmTmp1", "xmmTmp2"]
-        .iter()
-        .map(|name| Ok(register(name)?.id))
-        .collect::<Result<Vec<_>>>()?;
-    let reg_next_pc = sleigh
-        .add_custom_reg("NEXT_PC", 8)
-        .ok_or_else(|| anyhow!("add NEXT_PC"))?;
+    let temporaries =
+        ["xmmTmp1", "xmmTmp2"].iter().map(|name| Ok(register(name)?.id)).collect::<Result<Vec<_>>>()?;
+    let reg_next_pc = sleigh.add_custom_reg("NEXT_PC", 8).ok_or_else(|| anyhow!("add NEXT_PC"))?;
 
     // the VM, like icicle's `build_with_path` and `build_vm`.
     let arch = Arch {

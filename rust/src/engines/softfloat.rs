@@ -38,10 +38,15 @@ impl Rounding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Zero,
-    Finite { exponent: i32, significand: u128 },
+    Finite {
+        exponent: i32,
+        significand: u128,
+    },
     Infinity,
     /// The payload has the quiet bit of the 64-bit significand of `F80` at bit 62.
-    Nan { payload: u64 },
+    Nan {
+        payload: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +104,10 @@ impl Value {
             return Self::zero(sign);
         }
         let shift = significand.leading_zeros();
-        Self { sign, class: Class::Finite { exponent: exponent - shift as i32, significand: significand << shift } }
+        Self {
+            sign,
+            class: Class::Finite { exponent: exponent - shift as i32, significand: significand << shift },
+        }
     }
 
     pub fn from_i64(value: i64) -> Self {
@@ -211,8 +219,11 @@ impl Value {
             Class::Infinity => self,
             Class::Finite { exponent, significand } => {
                 // The value is `radicand * 2^(even - 126)`.
-                let (even, radicand) =
-                    if exponent & 1 == 0 { (exponent, significand >> 1) } else { (exponent - 1, significand) };
+                let (even, radicand) = if exponent & 1 == 0 {
+                    (exponent, significand >> 1)
+                } else {
+                    (exponent - 1, significand)
+                };
                 let root = radicand.isqrt();
                 let rest = radicand - root * root;
                 // The root has 64 bits. The next bit tells whether the rest is more than half of the lowest bit.
@@ -331,7 +342,13 @@ impl Format {
         let exponent = (bits >> self.fraction_bits) as i32 & ((1 << self.exponent_bits) - 1);
         let class = match exponent {
             0 if fraction == 0 => Class::Zero,
-            0 => return Value::normalized(sign, 1 - self.bias(), (fraction as u128) << (127 - self.fraction_bits)),
+            0 => {
+                return Value::normalized(
+                    sign,
+                    1 - self.bias(),
+                    (fraction as u128) << (127 - self.fraction_bits),
+                );
+            }
             _ if exponent == (1 << self.exponent_bits) - 1 => match fraction {
                 0 => Class::Infinity,
                 _ => Class::Nan { payload: fraction << (63 - self.fraction_bits) },
@@ -427,7 +444,8 @@ impl F80 {
 
     /// Round and pack a value. The precision does not limit the exponent.
     pub fn pack(value: Value, control: Control) -> Self {
-        let pack = |exponent: u16, significand: u64| Self::new((value.sign as u16) << 15 | exponent, significand);
+        let pack =
+            |exponent: u16, significand: u64| Self::new((value.sign as u16) << 15 | exponent, significand);
         let (exponent, significand) = match value.class {
             Class::Zero => return pack(0, 0),
             Class::Infinity => return pack(0x7FFF, 1 << 63),
@@ -440,7 +458,8 @@ impl F80 {
             let kept = round_significand(shifted, control.precision, value.sign, control.rounding).0 << shift;
             return pack((kept >> 63) as u16, kept);
         }
-        let (kept, has_grown) = round_significand(significand, control.precision, value.sign, control.rounding);
+        let (kept, has_grown) =
+            round_significand(significand, control.precision, value.sign, control.rounding);
         let exponent = exponent + has_grown as i32;
         if exponent >= 0x7FFF {
             return if control.rounding.rounds_up(value.sign, true, true, true) {

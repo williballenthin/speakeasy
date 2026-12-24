@@ -21,26 +21,32 @@ use std::{
 use anyhow::{Result, anyhow};
 use icicle_cpu::{
     Cpu, Exception, ExceptionCode, InternalError, StoreRef, ValueSource,
-    lifter::{Block, BlockExit, BlockGroup, BlockKey, BlockLifter, BlockTable, Context, DecodeError, InstructionSource, Target},
+    lifter::{
+        Block, BlockExit, BlockGroup, BlockKey, BlockLifter, BlockTable, Context, DecodeError,
+        InstructionSource, Target,
+    },
     mem::{MemoryMapping, UnallocatedMemory, perm},
 };
 use pcode::{Op, RAM_SPACE, Value, VarNode};
 
 use super::{
     decode::{self, Decoded, OpcodeMap},
-    lift::{DIVIDE_ERROR, Instruction, Patcher, SYSTEM_INSTRUCTION},
+    lift::{Instruction, Patcher, SYSTEM_INSTRUCTION},
     optimize::{DeadWriteRemover, Simplifier},
     x87::X87,
 };
 
-/// The number of runs of a block in the interpreter before the JIT compiles it.
-const HOT_THRESHOLD: u32 = 16;
+/// The number of runs of a block in the interpreter before the JIT compiles it. The compilation costs about as much time
+/// as 400 runs.
+const HOT_THRESHOLD: u32 = 256;
 /// The number of entries of the memory trace.
 const TRACE_CAPACITY: usize = 1 << 16;
 /// More entries than one block can add.
 const TRACE_MARGIN: usize = 1 << 13;
 /// The number of shadow registers of an instruction, see `Registers::shadows`.
 const SHADOW_COUNT: usize = 24;
+/// The number of blocks without an entry that the VM keeps.
+const MAX_DEAD_BLOCKS: usize = 1 << 12;
 const PAGE_SHIFT: u32 = 12;
 
 /// Exception codes of this module. icicle uses the codes below 0x10000.
@@ -146,6 +152,8 @@ struct Suspended {
     partial: Vec<(VarNode, u128)>,
     /// The number of accesses of the operation at `offset` that the owner saw already.
     announced: usize,
+    /// The number of accesses of the operation at `offset` that the memory trace has already.
+    recorded: usize,
 }
 
 struct CodeSource<'a> {
@@ -195,8 +203,16 @@ pub struct Vm {
     count_store: StoreRef,
     block_traces: Vec<BlockTrace>,
     suspended: Option<Suspended>,
-    /// The block that ran last, and how many of its instructions ran.
-    last_block: Option<(usize, usize)>,
+    /// The block and the offset of the operation that continued last, and the number of its accesses that the memory
+    /// trace had before.
+    resumed: Option<(usize, usize, usize)>,
+    last_instruction: Option<u64>,
+    /// The blocks with `BlockTrace::corrections`.
+    corrected_blocks: Vec<usize>,
+    /// The instructions of dropped blocks, and how often they ran.
+    dropped_executions: Vec<(Box<[u64]>, u64)>,
+    /// The number of blocks in `code` that no entry uses.
+    dead_blocks: usize,
     trace_hook: pcode::HookId,
     trap_hook: pcode::HookId,
     divide_hook: pcode::HookId,
@@ -210,9 +226,12 @@ pub struct Vm {
     instruction: Rc<Cell<Instruction>>,
     /// In `step`, stop before each memory access.
     stops_at_accesses: bool,
+    /// See `run`.
+    stops_between_blocks: bool,
     jit_context_is_stale: bool,
     is_64bit: bool,
-    pub enable_jit: bool,
+    /// The number of runs of a block in the interpreter before the JIT compiles it. The JIT is off if there is none.
+    pub jit_threshold: Option<u32>,
     pub enable_trace: bool,
 }
 
@@ -229,7 +248,9 @@ impl Vm {
             position: add("trace_position", 8)?,
             trap_armed: add("trace_trap_armed", 1)?,
             temporaries: [add("trace_tmp0", 8)?, add("trace_tmp1", 8)?],
-            shadows: (0..SHADOW_COUNT).map(|i| add(&format!("trace_shadow{i}"), 16)).collect::<Result<_>>()?,
+            shadows: (0..SHADOW_COUNT)
+                .map(|i| add(&format!("trace_shadow{i}"), 16))
+                .collect::<Result<_>>()?,
             trap_flag: cpu.arch.sleigh.get_varnode("TF").ok_or_else(|| anyhow!("no register TF"))?,
         };
         cpu.arch.temporaries.extend(registers.temporaries.iter().map(|v| v.id));
@@ -248,7 +269,9 @@ impl Vm {
                 cpu.exception = raw_exception(TRAP_FLAG_SET);
             }
         });
-        let divide_hook = cpu.add_hook(|cpu: &mut Cpu, _: u64| cpu.exception = raw_exception(DIVIDE_ERROR));
+        let divide_hook = cpu.add_hook(|cpu: &mut Cpu, _: u64| {
+            cpu.exception = raw_exception(ExceptionCode::DivisionException as u32)
+        });
 
         let instruction: Rc<Cell<Instruction>> = Rc::default();
         let x87 = X87::new(&mut cpu)?;
@@ -274,7 +297,11 @@ impl Vm {
             count_store,
             block_traces: Vec::new(),
             suspended: None,
-            last_block: None,
+            resumed: None,
+            last_instruction: None,
+            corrected_blocks: Vec::new(),
+            dropped_executions: Vec::new(),
+            dead_blocks: 0,
             trace_hook,
             trap_hook,
             divide_hook,
@@ -284,9 +311,10 @@ impl Vm {
             regions: Vec::new(),
             instruction,
             stops_at_accesses: false,
+            stops_between_blocks: false,
             jit_context_is_stale: true,
             is_64bit,
-            enable_jit: true,
+            jit_threshold: Some(HOT_THRESHOLD),
             enable_trace: true,
         })
     }
@@ -333,14 +361,16 @@ impl Vm {
 
     /// The address of the instruction that ran last.
     pub fn last_instruction(&self) -> Option<u64> {
-        let (block, executed) = self.last_block?;
-        self.block_traces[block].addresses.get(executed.checked_sub(1)?).copied()
+        self.last_instruction
     }
 
-    /// Run at most `fuel` instructions.
-    pub fn run(&mut self, fuel: u64) -> VmExit {
+    /// Run at most `fuel` instructions. If `is_exact` is not set, the guest can stop before the last instructions, so
+    /// that the PC stays at the start of a translation.
+    pub fn run(&mut self, fuel: u64, is_exact: bool) -> VmExit {
+        self.stops_between_blocks = !is_exact;
         self.cpu.update_fuel(fuel);
         let exit = self.run_blocks();
+        self.stops_between_blocks = false;
         self.cpu.update_fuel(0);
         exit
     }
@@ -382,14 +412,36 @@ impl Vm {
     }
 
     fn resume(&mut self, suspended: Suspended, stops_at_accesses: bool) -> Option<VmExit> {
-        for (register, value) in suspended.partial {
+        for &(register, value) in &suspended.partial {
             self.write_wide(register, value);
         }
         self.note_partial_run(suspended.block, suspended.offset, 1);
+        self.record_remaining_accesses(&suspended);
+        self.resumed = Some((suspended.block, suspended.offset, suspended.recorded));
         self.stops_at_accesses = stops_at_accesses;
         let exit = self.interpret(suspended.block, suspended.offset, suspended.announced);
         self.stops_at_accesses = false;
+        self.resumed = None;
         exit
+    }
+
+    /// Add the accesses of an operation that failed before, and that runs again, to the memory trace.
+    fn record_remaining_accesses(&mut self, suspended: &Suspended) {
+        let op = self.code.blocks[suspended.block].pcode.instructions[suspended.offset];
+        if !self.enable_trace || suspended.recorded >= MAX_ACCESS_PARTS {
+            return;
+        }
+        let access =
+            self.get_access(&op).expect("only a memory access has accesses that are not in the trace");
+        let position = self.cpu.read_var::<u64>(self.registers.position);
+        let mut position = position as usize;
+        for (address, ..) in access.parts().skip(suspended.recorded) {
+            let entry = address << 2 | if access.is_write { TRACE_WRITE } else { 0 };
+            let trace = self.cpu.trace[self.trace_store].data_mut();
+            trace[position..position + 8].copy_from_slice(&entry.to_le_bytes());
+            position += 8;
+        }
+        self.cpu.write_var::<u64>(self.registers.position, position as u64);
     }
 
     fn run_blocks(&mut self) -> VmExit {
@@ -403,7 +455,7 @@ impl Vm {
                 return VmExit::Fuel;
             }
             let pc = self.pc();
-            if self.jit.lookup_fast(pc).is_some() {
+            if self.find_compiled(pc) {
                 if let Some(exit) = self.run_compiled(pc) {
                     return exit;
                 }
@@ -418,7 +470,7 @@ impl Vm {
                 return VmExit::WatchedCode;
             }
             entry.runs += 1;
-            if entry.runs > HOT_THRESHOLD && self.enable_jit {
+            if self.jit_threshold.is_some_and(|threshold| entry.runs > threshold) {
                 self.compile(group);
                 continue;
             }
@@ -435,6 +487,10 @@ impl Vm {
         if self.cpu.fuel.remaining >= size as i64 {
             return self.interpret(group.blocks.0, 0, 0);
         }
+        if self.stops_between_blocks {
+            self.cpu.write_pc(group.start);
+            return Some(VmExit::Fuel);
+        }
         match self.get_or_lift((group.start, true)) {
             Ok(group) => self.interpret(group.blocks.0, 0, 0),
             Err(exit) => Some(exit),
@@ -447,6 +503,19 @@ impl Vm {
         let exit = self.resume(suspended, false);
         self.cpu.fuel.remaining = fuel;
         exit.filter(|exit| *exit != VmExit::Fuel)
+    }
+
+    /// Whether the JIT compiled the code at an address. The code then has the entry in the table of `lookup_fast`, that
+    /// it shares with other addresses.
+    fn find_compiled(&mut self, address: u64) -> bool {
+        if self.jit.lookup_fast(address).is_some() {
+            return true;
+        }
+        let function = self.jit.entry_points.get(&BlockKey { vaddr: address, isa_mode: 0 }).copied();
+        if let Some(function) = function {
+            self.jit.add_fast_lookup(address, function);
+        }
+        function.is_some()
     }
 
     /// Run compiled code from `pc` until the guest stops or gets to code that is not compiled.
@@ -466,7 +535,7 @@ impl Vm {
         }
         let (block, offset) = (self.cpu.block_id as usize, self.cpu.block_offset as usize);
         if self.cpu.exception.code == ExceptionCode::None as u32 {
-            self.last_block = Some((block, self.block_traces[block].addresses.len()));
+            self.note_last_instruction(block, None);
             return None;
         }
         if self.cpu.exception == SWITCH_TO_INTERPRETER {
@@ -504,12 +573,12 @@ impl Vm {
                 Target::Internal(next) => (block, offset) = (next, 0),
                 Target::External(address) => {
                     let address: u64 = self.cpu.read_dynamic(address).zxt();
-                    self.last_block = Some((block, self.block_traces[block].addresses.len()));
+                    self.note_last_instruction(block, None);
                     self.cpu.write_pc(address);
                     break None;
                 }
                 Target::Invalid(_, address) => {
-                    self.last_block = Some((block, self.block_traces[block].addresses.len()));
+                    self.note_last_instruction(block, None);
                     self.cpu.write_pc(address);
                     break None;
                 }
@@ -557,8 +626,9 @@ impl Vm {
     fn handle_stop(&mut self, block: usize, offset: usize) -> Option<VmExit> {
         let exception = self.cpu.exception;
         self.cpu.exception.clear();
-        self.last_block = Some((block, self.count_executed(block, offset)));
-        let instruction = self.code.blocks[block].pcode.address_of(offset).unwrap_or(self.code.blocks[block].start);
+        self.note_last_instruction(block, Some(offset));
+        let instruction =
+            self.code.blocks[block].pcode.address_of(offset).unwrap_or(self.code.blocks[block].start);
         match exception.code {
             TRACE_FULL => {
                 self.suspend(block, offset);
@@ -589,11 +659,11 @@ impl Vm {
         self.note_partial_run(block, offset, -1);
         self.restore_shadows(block, instruction);
         self.cpu.write_pc(instruction);
-        Some(match (exception.code, ExceptionCode::from_u32(exception.code)) {
-            (SYSTEM_INSTRUCTION, _) => VmExit::System,
-            (DIVIDE_ERROR, _) | (_, ExceptionCode::DivisionException) => VmExit::DivideError,
-            (_, ExceptionCode::InvalidInstruction) => VmExit::System,
-            (code, _) => VmExit::Unsupported(code),
+        Some(match ExceptionCode::from_u32(exception.code) {
+            ExceptionCode::DivisionException => VmExit::DivideError,
+            code if code as u32 == SYSTEM_INSTRUCTION => VmExit::System,
+            ExceptionCode::InvalidInstruction => VmExit::System,
+            code => VmExit::Unsupported(code as u32),
         })
     }
 
@@ -620,7 +690,7 @@ impl Vm {
             let suspended = self.suspended.take().expect("the instruction was just suspended");
             return self.finish_instruction(suspended);
         };
-        self.forget_accesses(&access, fault.0);
+        self.forget_accesses(block, offset, &access, fault.0);
         Some(fault.1)
     }
 
@@ -664,17 +734,32 @@ impl Vm {
         None
     }
 
-    /// Correct the trace entry of an access that failed after `started` of its parts.
-    fn forget_accesses(&mut self, access: &GuestAccess, started: usize) {
-        if !self.enable_trace || started == access.parts().count() {
+    /// Remove the parts of a failed access after the first `started` ones from the memory trace.
+    fn forget_accesses(&mut self, block: usize, offset: usize, access: &GuestAccess, started: usize) {
+        let suspended = self.suspended.as_mut().expect("the instruction was just suspended");
+        let count = access.parts().count();
+        let resumed = self.resumed.filter(|resumed| (resumed.0, resumed.1) == (block, offset));
+        let kept = started.max(resumed.map_or(0, |resumed| resumed.2.min(count)));
+        if !self.enable_trace || kept == count {
             return;
         }
-        let position = self.cpu.read_var::<u64>(self.registers.position) - 8;
-        if started == 0 {
-            self.cpu.write_var(self.registers.position, position);
+        suspended.recorded = kept;
+        let position = self.cpu.read_var::<u64>(self.registers.position);
+        if resumed.is_none() && kept == 1 {
+            // One entry has both parts.
+            self.cpu.trace[self.trace_store].data_mut()[position as usize - 8] &= !(TRACE_TWICE as u8);
         } else {
-            self.cpu.trace[self.trace_store].data_mut()[position as usize] &= !(TRACE_TWICE as u8);
+            let removed = if resumed.is_none() { 1 } else { count - kept };
+            self.cpu.write_var(self.registers.position, position - 8 * removed as u64);
         }
+    }
+
+    /// Record the instruction that ran last: the last of a block, or the last one before the p-code at `offset`.
+    fn note_last_instruction(&mut self, block: usize, offset: Option<usize>) {
+        let addresses = &self.block_traces[block].addresses;
+        let executed = offset.map_or(addresses.len(), |offset| self.count_executed(block, offset));
+        self.last_instruction =
+            executed.checked_sub(1).and_then(|i| addresses.get(i).copied()).or(self.last_instruction);
     }
 
     fn count_executed(&self, block: usize, offset: usize) -> usize {
@@ -686,7 +771,13 @@ impl Vm {
         self.note_partial_run(block, offset, -1);
         let pc = self.code.blocks[block].pcode.address_of(offset).unwrap_or(self.pc());
         self.cpu.write_pc(pc);
-        self.suspended = Some(Suspended { block, offset, partial: Vec::new(), announced: MAX_ACCESS_PARTS });
+        self.suspended = Some(Suspended {
+            block,
+            offset,
+            partial: Vec::new(),
+            announced: MAX_ACCESS_PARTS,
+            recorded: MAX_ACCESS_PARTS,
+        });
     }
 
     fn suspend_with_shadows(&mut self, block: usize, offset: usize, instruction: u64) {
@@ -723,6 +814,7 @@ impl Vm {
             if executed < trace.addresses.len() {
                 if trace.corrections.is_empty() {
                     trace.corrections = vec![0; trace.addresses.len()];
+                    self.corrected_blocks.push(block);
                 }
                 trace.corrections[executed..].iter_mut().for_each(|correction| *correction += sign);
             }
@@ -732,16 +824,39 @@ impl Vm {
     fn get_or_lift(&mut self, key: EntryKey) -> Result<BlockGroup, VmExit> {
         match self.entries.get(&key) {
             Some(entry) => Ok(entry.group),
-            None => self.lift(key),
+            None => {
+                self.free_dead_blocks();
+                self.lift(key)
+            }
         }
+    }
+
+    /// Drop all blocks if most of them are dead. The JIT cannot free the code of one block.
+    fn free_dead_blocks(&mut self) {
+        let live_blocks = self.code.blocks.len() - self.dead_blocks;
+        if self.dead_blocks < MAX_DEAD_BLOCKS.max(live_blocks) || self.suspended.is_some() {
+            return;
+        }
+        let mut executions = std::mem::take(&mut self.dropped_executions);
+        self.drain_executions(|addresses, count| executions.push((addresses.into(), count)));
+        self.dropped_executions = executions;
+        self.entries.clear();
+        self.entries_by_page.clear();
+        self.code = BlockTable::default();
+        self.block_traces.clear();
+        self.dead_blocks = 0;
+        // Safety: no compiled code runs now, and the module has no references to it.
+        unsafe { self.jit.reset() };
     }
 
     fn lift(&mut self, key: EntryKey) -> Result<BlockGroup, VmExit> {
         let (address, is_single) = key;
         self.code.disasm.clear();
-        self.lifter.settings.max_instructions_per_block = if is_single { 1 } else { MAX_INSTRUCTIONS_PER_BLOCK };
+        self.lifter.settings.max_instructions_per_block =
+            if is_single { 1 } else { MAX_INSTRUCTIONS_PER_BLOCK };
         self.lifter.set_context(self.cpu.arch.isa_mode_context[0]);
-        let mut source = CodeSource { cpu: &mut self.cpu, instruction: &self.instruction, is_64bit: self.is_64bit };
+        let mut source =
+            CodeSource { cpu: &mut self.cpu, instruction: &self.instruction, is_64bit: self.is_64bit };
         let block_key = BlockKey { vaddr: address, isa_mode: 0 };
         let group = match self.lifter.lift_block(&mut Context::new(&mut source, &mut self.code, block_key)) {
             Ok(group) => group,
@@ -773,7 +888,8 @@ impl Vm {
     fn add_system_block(&mut self, address: u64) -> Result<BlockGroup, VmExit> {
         let mut bytes = [0; 16];
         self.peek(address, &mut bytes);
-        let length = decode::decode(&bytes, self.is_64bit).map_or(decode::MAX_LENGTH, |decoded| decoded.length);
+        let length =
+            decode::decode(&bytes, self.is_64bit).map_or(decode::MAX_LENGTH, |decoded| decoded.length);
         if let Some(fault) = self.find_unfetchable_byte(address, length as u64) {
             return Err(fault);
         }
@@ -807,14 +923,16 @@ impl Vm {
         let blocks: Vec<usize> = group.range().collect();
         let target = icicle_jit::CompilationTarget::new(&self.code.blocks, &blocks);
         if let Err(error) = self.jit.compile(&target) {
-            eprintln!("0x{:x}: the JIT cannot compile the block: {error}", group.start);
+            log::warn!("0x{:x}: the JIT cannot compile the block: {error}", group.start);
             self.entries.get_mut(&(group.start, false)).expect("the group has an entry").runs = 0;
         }
     }
 
     fn keys_overlapping(&self, begin: u64, end: u64) -> Vec<EntryKey> {
         let pages = begin >> PAGE_SHIFT..=end >> PAGE_SHIFT;
-        let overlaps = |key: &EntryKey| self.entries.get(key).is_some_and(|e| e.group.start <= end && begin < e.group.end);
+        let overlaps = |key: &EntryKey| {
+            self.entries.get(key).is_some_and(|e| e.group.start <= end && begin < e.group.end)
+        };
         let mut keys: Vec<EntryKey> = if end - begin >> PAGE_SHIFT > self.entries_by_page.len() as u64 {
             self.entries.keys().copied().filter(overlaps).collect()
         } else {
@@ -832,6 +950,7 @@ impl Vm {
             for block in entry.group.range() {
                 self.jit.invalidate(block);
             }
+            self.dead_blocks += entry.group.range().len();
             for page in key.0 >> PAGE_SHIFT..=(entry.group.end - 1) >> PAGE_SHIFT {
                 if let Some(keys) = self.entries_by_page.get_mut(&page) {
                     keys.retain(|k| *k != key);
@@ -853,7 +972,8 @@ impl Vm {
     /// so that the VM sees a write to it.
     fn update_protection(&mut self, begin: u64, end: u64) {
         let first = self.regions.partition_point(|r| r.end < begin);
-        let regions: Vec<Region> = self.regions[first..].iter().take_while(|r| r.begin <= end).copied().collect();
+        let regions: Vec<Region> =
+            self.regions[first..].iter().take_while(|r| r.begin <= end).copied().collect();
         for region in regions {
             let (from, to) = (region.begin.max(begin), region.end.min(end));
             self.update_permissions(from, to, region.perms);
@@ -1050,22 +1170,31 @@ impl Vm {
 
     /// Hand the addresses of instructions, and how often they ran since the last call, to `consume`.
     pub fn drain_executions(&mut self, mut consume: impl FnMut(&[u64], u64)) {
-        let counts = self.cpu.trace[self.count_store].data_mut();
-        for (trace, count) in self.block_traces.iter_mut().zip(counts.chunks_exact_mut(8)) {
-            let total = i64::from_le_bytes((&*count).try_into().expect("8 bytes"));
+        for (addresses, count) in std::mem::take(&mut self.dropped_executions) {
+            consume(&addresses, count);
+        }
+        let store =
+            self.cpu.trace[self.count_store].as_mut_any().downcast_mut::<Vec<u64>>().expect("a vector");
+        let mut consume_block = |trace: &mut BlockTrace, count: &mut u64| {
+            let total = std::mem::take(count) as i64;
             let corrections = std::mem::take(&mut trace.corrections);
             if corrections.is_empty() {
                 if total > 0 {
                     consume(&trace.addresses, total as u64);
                 }
-            } else {
-                for (address, correction) in trace.addresses.iter().zip(corrections) {
-                    if total + correction > 0 {
-                        consume(std::slice::from_ref(address), (total + correction) as u64);
-                    }
+                return;
+            }
+            for (address, correction) in trace.addresses.iter().zip(corrections) {
+                if total + correction > 0 {
+                    consume(std::slice::from_ref(address), (total + correction) as u64);
                 }
             }
-            count.fill(0);
+        };
+        for block in self.corrected_blocks.drain(..) {
+            consume_block(&mut self.block_traces[block], &mut store[block]);
+        }
+        for (block, count) in store.iter_mut().enumerate().filter(|(_, count)| **count != 0) {
+            consume_block(&mut self.block_traces[block], count);
         }
     }
 
@@ -1077,7 +1206,8 @@ impl Vm {
     /// Add the p-code of this module to a new block group.
     fn instrument(&mut self, group: &BlockGroup) {
         let needed = group.blocks.1 * 8;
-        let store = self.cpu.trace[self.count_store].as_mut_any().downcast_mut::<Vec<u64>>().expect("a vector");
+        let store =
+            self.cpu.trace[self.count_store].as_mut_any().downcast_mut::<Vec<u64>>().expect("a vector");
         if store.len() * 8 < needed {
             store.resize((group.blocks.1 * 2).max(store.len() * 2), 0);
             self.jit_context_is_stale = true;
@@ -1178,13 +1308,12 @@ impl Vm {
                 output.push((Op::HookIf(self.trap_hook), r.trap_flag).into());
             }
             block.pcode.instructions = output;
-            self.block_traces[id] =
-                BlockTrace {
-                    count_offset,
-                    addresses: addresses.into(),
-                    corrections: Vec::new(),
-                    shadows: shadows.clone(),
-                };
+            self.block_traces[id] = BlockTrace {
+                count_offset,
+                addresses: addresses.into(),
+                corrections: Vec::new(),
+                shadows: shadows.clone(),
+            };
         }
     }
 }
@@ -1196,7 +1325,13 @@ fn raw_exception(code: u32) -> Exception {
 }
 
 /// Compute the trace entry of a memory access in `entry`.
-fn push_access(output: &mut Vec<pcode::Instruction>, entry: VarNode, address: Value, size: u8, is_write: bool) {
+fn push_access(
+    output: &mut Vec<pcode::Instruction>,
+    entry: VarNode,
+    address: Value,
+    size: u8,
+    is_write: bool,
+) {
     let flags = if is_write { TRACE_WRITE } else { 0 } | if size > 8 { TRACE_TWICE } else { 0 };
     output.push(match address.size() {
         8 => (entry, Op::Copy, address).into(),
@@ -1208,7 +1343,12 @@ fn push_access(output: &mut Vec<pcode::Instruction>, entry: VarNode, address: Va
     }
 }
 
-fn push_access_store(output: &mut Vec<pcode::Instruction>, store: StoreRef, position: VarNode, entry: VarNode) {
+fn push_access_store(
+    output: &mut Vec<pcode::Instruction>,
+    store: StoreRef,
+    position: VarNode,
+    entry: VarNode,
+) {
     // Safety: each block starts with a check that the store has `TRACE_MARGIN` free entries.
     output.push(unsafe { store.store_unchecked(position, entry) });
     output.push((position, Op::IntAdd, position, 8_u64).into());
@@ -1251,7 +1391,11 @@ fn collect_shadows(
             }
             _ => {}
         }
-        if op.output.id > 0 && op.output.id < first_custom && op.output.size <= 16 && !written.contains(&op.output) {
+        if op.output.id > 0
+            && op.output.id < first_custom
+            && op.output.size <= 16
+            && !written.contains(&op.output)
+        {
             written.push(op.output);
         }
     }

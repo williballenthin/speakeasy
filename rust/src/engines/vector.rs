@@ -275,13 +275,25 @@ fn decode_two_byte(decoded: &Decoded) -> Option<VectorInstruction> {
         }
         _ if decoded.repeat.is_some() => return None,
         0xC4 => {
-            return Some(VectorInstruction { source: Place::General, source_size: 2, ..whole(Insert(2), decoded) });
+            return Some(VectorInstruction {
+                source: Place::General,
+                source_size: 2,
+                ..whole(Insert(2), decoded)
+            });
         }
         0xC5 if !decoded.is_memory() => {
-            return Some(VectorInstruction { destination: Place::General, size: 4, ..whole(Extract(2), decoded) });
+            return Some(VectorInstruction {
+                destination: Place::General,
+                size: 4,
+                ..whole(Extract(2), decoded)
+            });
         }
         0xD7 if !decoded.is_memory() => {
-            return Some(VectorInstruction { destination: Place::General, size: 4, ..whole(SignMask(1), decoded) });
+            return Some(VectorInstruction {
+                destination: Place::General,
+                size: 4,
+                ..whole(SignMask(1), decoded)
+            });
         }
         0x71..=0x73 if !decoded.is_memory() => {
             let size = 2 << (decoded.opcode - 0x71);
@@ -293,7 +305,11 @@ fn decode_two_byte(decoded: &Decoded) -> Option<VectorInstruction> {
                 (7, 8) if has_66 => ShiftBytesLeft,
                 _ => return None,
             };
-            return Some(VectorInstruction { is_immediate: true, is_reversed: true, ..whole(operation, decoded) });
+            return Some(VectorInstruction {
+                is_immediate: true,
+                is_reversed: true,
+                ..whole(operation, decoded)
+            });
         }
         _ => {}
     }
@@ -333,7 +349,10 @@ fn decode_two_byte(decoded: &Decoded) -> Option<VectorInstruction> {
     };
     let is_low_unpack = matches!(operation, UnpackLow(_)) && !has_66;
     let instruction = whole(operation, decoded);
-    Some(VectorInstruction { source_size: if is_low_unpack { 4 } else { instruction.source_size }, ..instruction })
+    Some(VectorInstruction {
+        source_size: if is_low_unpack { 4 } else { instruction.source_size },
+        ..instruction
+    })
 }
 
 fn decode_map38(decoded: &Decoded) -> Option<VectorInstruction> {
@@ -393,7 +412,11 @@ fn decode_map3a(decoded: &Decoded) -> Option<VectorInstruction> {
     let extract = |element: u8| {
         // A register gets a zero-extended element, and memory gets the element alone.
         let size = if decoded.is_memory() { element } else { element.max(4) };
-        VectorInstruction { destination: Place::General, is_reversed: true, ..xmm(Extract(element), size, 16) }
+        VectorInstruction {
+            destination: Place::General,
+            is_reversed: true,
+            ..xmm(Extract(element), size, 16)
+        }
     };
     let insert =
         |element: u8| VectorInstruction { source: Place::General, ..xmm(Insert(element), 16, element) };
@@ -443,7 +466,11 @@ impl Environment {
     fn unpack(self, float: Float, bits: u64) -> Value {
         let value = float.format().unpack(bits);
         let is_denormal = !value.is_zero() && float.is_denormal(bits);
-        if self.denormals_are_zero && is_denormal { float.format().unpack(bits & float.sign_bit()) } else { value }
+        if self.denormals_are_zero && is_denormal {
+            float.format().unpack(bits & float.sign_bit())
+        } else {
+            value
+        }
     }
 
     fn pack(self, float: Float, value: Value) -> u64 {
@@ -481,7 +508,9 @@ impl Float {
     /// Get the result of an operation that has a NaN operand, or no valid result. Of two NaNs, Unicorn takes a quiet
     /// one, or the one with the larger significand, as the x87 unit does.
     fn select_nan(self, a: u64, b: u64) -> u64 {
-        let rank = |bits: u64| (bits & self.quiet_bit() != 0, bits & (self.sign_bit() - 1), bits & self.sign_bit() == 0);
+        let rank = |bits: u64| {
+            (bits & self.quiet_bit() != 0, bits & (self.sign_bit() - 1), bits & self.sign_bit() == 0)
+        };
         match (self.is_nan(a), self.is_nan(b)) {
             (true, true) if rank(b) > rank(a) => b | self.quiet_bit(),
             (true, _) => a | self.quiet_bit(),
@@ -603,7 +632,8 @@ fn build(size: usize, elements: impl IntoIterator<Item = u64>) -> u128 {
 
 fn saturate(value: i64, size: usize, is_signed: bool) -> u64 {
     let bits = 8 * size;
-    let (low, high) = if is_signed { (-1 << (bits - 1), (1 << (bits - 1)) - 1) } else { (0, (1 << bits) - 1) };
+    let (low, high) =
+        if is_signed { (-1 << (bits - 1), (1 << (bits - 1)) - 1) } else { (0, (1 << bits) - 1) };
     value.clamp(low, high) as u64
 }
 
@@ -693,10 +723,17 @@ impl VectorInstruction {
         };
         let signed = |size: u8, operation: &dyn Fn(i64, i64) -> i64| {
             let size = size as usize;
-            build(size, (0..total / size).map(|i| operation(get_signed(a, size, i), get_signed(b, size, i)) as u64))
+            build(
+                size,
+                (0..total / size).map(|i| operation(get_signed(a, size, i), get_signed(b, size, i)) as u64),
+            )
         };
         let integers = |size: u8, is_signed: bool, operation: &dyn Fn(i64, i64) -> i64| {
-            if is_signed { signed(size, operation) } else { unsigned(size, &|a, b| operation(a as i64, b as i64) as u64) }
+            if is_signed {
+                signed(size, operation)
+            } else {
+                unsigned(size, &|a, b| operation(a as i64, b as i64) as u64)
+            }
         };
         // Elements of the destination and then of the source, for the horizontal operations.
         let joined = |size: usize, index: usize| {
@@ -710,7 +747,8 @@ impl VectorInstruction {
             Multiply(float) => floats(float, &|a, b| multiply_floats(environment, float, a, b)),
             Divide(float) => floats(float, &|a, b| divide_floats(environment, float, a, b)),
             Minimum(float) | Maximum(float) => {
-                let wanted = if matches!(self.operation, Minimum(_)) { Ordering::Less } else { Ordering::Greater };
+                let wanted =
+                    if matches!(self.operation, Minimum(_)) { Ordering::Less } else { Ordering::Greater };
                 floats(float, &|a, b| if compare(inputs.mxcsr, float, a, b) == Some(wanted) { a } else { b })
             }
             SquareRoot(float) => floats(float, &|_, b| take_square_root(environment, float, b)),
@@ -738,8 +776,9 @@ impl VectorInstruction {
                 let size = float.size();
                 build(
                     size,
-                    (0..total / size)
-                        .map(|i| add_floats(environment, float, get(a, size, i), get(b, size, i), i & 1 == 0)),
+                    (0..total / size).map(|i| {
+                        add_floats(environment, float, get(a, size, i), get(b, size, i), i & 1 == 0)
+                    }),
                 )
             }
             DotProduct(float) => {
@@ -761,13 +800,17 @@ impl VectorInstruction {
             Round(float) => floats(float, &|_, b| round_float(environment, float, b, immediate)),
             ConvertFloat(to, from) => {
                 let count = (total / to.size()).min(self.source_size as usize / from.size());
-                build(to.size(), (0..count).map(|i| convert_float(environment, to, from, get(b, from.size(), i))))
+                build(
+                    to.size(),
+                    (0..count).map(|i| convert_float(environment, to, from, get(b, from.size(), i))),
+                )
             }
             ToInteger(float, size, truncates) => {
                 let count = self.source_size as usize / float.size();
                 build(
                     size as usize,
-                    (0..count).map(|i| to_integer(environment, float, get(b, float.size(), i), size, truncates)),
+                    (0..count)
+                        .map(|i| to_integer(environment, float, get(b, float.size(), i), size, truncates)),
                 )
             }
             FromInteger(float, size) => {
@@ -883,9 +926,10 @@ impl VectorInstruction {
                     }),
                 )
             }
-            ShuffleFloat(Float::Single) => {
-                build(4, (0..4).map(|i| get(if i < 2 { a } else { b }, 4, (immediate >> (2 * i) & 3) as usize)))
-            }
+            ShuffleFloat(Float::Single) => build(
+                4,
+                (0..4).map(|i| get(if i < 2 { a } else { b }, 4, (immediate >> (2 * i) & 3) as usize)),
+            ),
             ShuffleFloat(Float::Double) => {
                 build(8, [get(a, 8, (immediate & 1) as usize), get(b, 8, (immediate >> 1 & 1) as usize)])
             }
@@ -919,12 +963,12 @@ impl VectorInstruction {
                 let (from, to) = (from as usize, to as usize);
                 build(
                     to,
-                    (0..16 / to).map(|i| if is_signed { get_signed(b, from, i) as u64 } else { get(b, from, i) }),
+                    (0..16 / to)
+                        .map(|i| if is_signed { get_signed(b, from, i) as u64 } else { get(b, from, i) }),
                 )
             }
             MinimumPosition => {
-                let (value, index) =
-                    (0..8).map(|i| (get(b, 2, i), i)).min().expect("a vector has elements");
+                let (value, index) = (0..8).map(|i| (get(b, 2, i), i)).min().expect("a vector has elements");
                 build(2, [value, index as u64])
             }
             InsertFloat => {
@@ -941,7 +985,10 @@ impl VectorInstruction {
             Insert(size) => {
                 let size = size as usize;
                 let index = immediate as usize & (total / size - 1);
-                build(size, (0..total / size).map(|i| if i == index { get(b, size, 0) } else { get(a, size, i) }))
+                build(
+                    size,
+                    (0..total / size).map(|i| if i == index { get(b, size, 0) } else { get(a, size, i) }),
+                )
             }
             Extract(size) => {
                 let size = size as usize;

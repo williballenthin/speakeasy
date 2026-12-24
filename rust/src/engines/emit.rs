@@ -46,8 +46,7 @@ impl Registers {
             .sleigh
             .add_custom_reg("select_condition", 1)
             .ok_or_else(|| anyhow!("add the register select_condition"))?;
-        let get =
-            |name: &str| cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"));
+        let get = |name: &str| cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"));
         let general = if is_64bit {
             ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI"]
                 .into_iter()
@@ -55,7 +54,10 @@ impl Registers {
                 .map(get)
                 .collect::<Result<Vec<_>>>()?
         } else {
-            ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"].into_iter().map(get).collect::<Result<_>>()?
+            ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"]
+                .into_iter()
+                .map(get)
+                .collect::<Result<_>>()?
         };
         let count = general.len();
         let all_flags = [

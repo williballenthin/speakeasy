@@ -6,24 +6,6 @@ use pcode::{Value, VarNode};
 /// the XCR0 register: x87 and SSE state enabled, AVX not.
 pub const XCR0: u64 = 0b11;
 
-/// `pshufb dst, src`: shuffle the bytes of `dst` using the indexes in `src`;
-/// an index with its high bit set selects zero. for MMX (8 bytes) and SSE (16 bytes) registers.
-fn pshufb(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
-    let n = dst.size as usize;
-    let read = |cpu: &mut Cpu, v: Value| -> Vec<u8> { (0..n).map(|i| cpu.read::<u8>(v.slice(i as u8, 1))).collect() };
-    let data = read(cpu, args[0]);
-    let indexes = read(cpu, args[1]);
-    for (i, &index) in indexes.iter().enumerate() {
-        let value = if index & 0x80 != 0 { 0 } else { data[index as usize & (n - 1)] };
-        cpu.write_var(dst.slice(i as u8, 1), value);
-    }
-}
-
-/// used by `xgetbv`: which processor state components are in use (here: the enabled ones).
-fn xinuse(cpu: &mut Cpu, dst: VarNode, _: [Value; 2]) {
-    cpu.write_var(dst, XCR0);
-}
-
 /// the AES S-box, and its inverse, computed at compile time from the field arithmetic.
 const SBOX: [u8; 256] = sbox();
 const INV_SBOX: [u8; 256] = inverse(&SBOX);
@@ -54,7 +36,8 @@ const fn sbox() -> [u8; 256] {
             }
             y += 1;
         }
-        sbox[x] = inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63;
+        sbox[x] =
+            inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63;
         x += 1;
     }
     sbox
@@ -169,9 +152,7 @@ fn aeskeygenassist(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
 }
 
 pub fn install(cpu: &mut Cpu) {
-    let helpers: [(&str, icicle_cpu::exec::helpers::PcodeOpHelper); 8] = [
-        ("pshufb", pshufb),
-        ("xinuse", xinuse),
+    let helpers: [(&str, icicle_cpu::exec::helpers::PcodeOpHelper); 6] = [
         ("aesenc", aesenc),
         ("aesenclast", aesenclast),
         ("aesdec", aesdec),

@@ -17,9 +17,9 @@ use pcode::VarNode;
 
 use super::{
     access_counts::AccessCounts,
+    softfloat::F80,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, Progress},
     vm::{Vm, VmExit},
-    softfloat::F80,
     x87::X87,
 };
 use crate::{
@@ -45,28 +45,52 @@ pub enum EngineExit {
     /// Another thread set the exit event.
     ExitEvent,
     /// A memory access failed. The PC is at the instruction, or at `address` for a fetch.
-    InvalidMemory { access: InvalidAccess, address: u64, size: u32, value: u64 },
+    InvalidMemory {
+        access: InvalidAccess,
+        address: u64,
+        size: u32,
+        value: u64,
+    },
     /// A software interrupt, with the PC after the instruction, or a processor exception, with the PC at the
     /// instruction. For the debug exception, the PC is after the instruction that ran with the trap flag.
     Interrupt(u32),
     InvalidInstruction,
     /// An `in` instruction. The caller must call `finish_in` to continue after it.
-    In { port: u32, size: u32 },
+    In {
+        port: u32,
+        size: u32,
+    },
     /// An `out` instruction. The caller must call `skip_instruction` to continue after it.
-    Out { port: u32, size: u32, value: u32 },
+    Out {
+        port: u32,
+        size: u32,
+        value: u32,
+    },
     /// A `syscall` instruction. The caller must call `skip_instruction` to continue after it.
     Syscall,
     Sysenter,
     /// A `hlt` instruction ran. The PC is after it.
     Halt,
     /// The PC is in a range of `set_code_stops`.
-    Code { address: u64 },
+    Code {
+        address: u64,
+    },
     /// The guest is about to access mapped memory, see `stop_at_accesses`.
-    Access { is_write: bool, address: u64, size: u32, value: u64 },
+    Access {
+        is_write: bool,
+        address: u64,
+        size: u32,
+        value: u64,
+    },
     /// The guest is about to write to a range of `watch_writes`.
-    WatchedWrite { address: u64, size: u32 },
+    WatchedWrite {
+        address: u64,
+        size: u32,
+    },
     /// The guest goes from other code into a range of `set_block_stops`.
-    WatchedBlock { address: u64 },
+    WatchedBlock {
+        address: u64,
+    },
     /// The engine cannot run the instruction at the PC.
     Unsupported(u32),
 }
@@ -228,7 +252,10 @@ impl EmuEngine {
                 .map(get)
                 .collect::<Result<Vec<_>>>()?
         } else {
-            ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"].into_iter().map(get).collect::<Result<_>>()?
+            ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"]
+                .into_iter()
+                .map(get)
+                .collect::<Result<_>>()?
         };
         let flags = [
             (0, "CF"),
@@ -256,7 +283,8 @@ impl EmuEngine {
         for (segment, name) in segments.iter_mut().zip(["ES", "CS", "SS", "DS", "FS", "GS"]) {
             *segment = get(name)?;
         }
-        let xmm = (0..if is_64bit { 16 } else { 8 }).map(|i| get(&format!("XMM{i}"))).collect::<Result<_>>()?;
+        let xmm =
+            (0..if is_64bit { 16 } else { 8 }).map(|i| get(&format!("XMM{i}"))).collect::<Result<_>>()?;
         let mxcsr = get("MXCSR")?;
         let segment_bases = [get("FS_OFFSET")?, get("GS_OFFSET")?];
         let mut engine = Self {
@@ -350,7 +378,11 @@ impl EmuEngine {
     pub fn mem_regions(&self, start: u64) -> impl Iterator<Item = Region> + '_ {
         let regions = self.vm.regions();
         let first = regions.partition_point(|r| r.end < start);
-        regions[first..].iter().map(|r| Region { begin: r.begin, end: r.end, perms: from_native_perms(r.perms) })
+        regions[first..].iter().map(|r| Region {
+            begin: r.begin,
+            end: r.end,
+            perms: from_native_perms(r.perms),
+        })
     }
 
     /// Get the mapped region that holds `address`.
@@ -461,7 +493,8 @@ impl EmuEngine {
 
     /// Read a register by its name in the SLEIGH specification.
     pub fn read_named(&self, name: &str) -> Result<u128> {
-        let register = self.vm.cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"))?;
+        let register =
+            self.vm.cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"))?;
         Ok(self.read_varnode(register))
     }
 
@@ -470,7 +503,8 @@ impl EmuEngine {
         if name == "EFLAGS" {
             return self.reg_write_wide(arch::X86_REG_EFLAGS, value);
         }
-        let register = self.vm.cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"))?;
+        let register =
+            self.vm.cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"))?;
         self.write_varnode(register, value);
         Ok(())
     }
@@ -632,13 +666,18 @@ impl EmuEngine {
         }
     }
 
+    /// Set the number of times that a block of code runs in the interpreter before the JIT compiles it. Without a
+    /// number, all code runs in the interpreter.
+    pub fn set_jit_threshold(&mut self, threshold: Option<u32>) {
+        self.vm.jit_threshold = threshold;
+        self.vm.flush_code();
+    }
+
     // Execution
 
-    /// Run guest code at `address`. A `count` of 0 sets no limit.
+    /// Run guest code at `address`. A `count` of 0 sets no limit. An instruction that stopped before its end starts again.
     pub fn start(&mut self, address: u64, timeout: Option<Duration>, count: u64) -> EngineExit {
-        if address != self.pc() {
-            self.set_pc(address);
-        }
+        self.set_pc(address);
         self.reported_code = None;
         self.reported_block = None;
         self.is_trap_pending = false;
@@ -694,10 +733,14 @@ impl EmuEngine {
         self.vm.arm_trap_flag(self.vm.trap_flag());
         let before = self.vm.instruction_count();
         let is_code_stop = is_in(&self.code_stops, pc);
-        let mut exit = if self.stops_at_accesses || self.traps || is_code_stop || is_suspended && self.has_step_modes() {
+        let mut exit = if self.stops_at_accesses
+            || self.traps
+            || is_code_stop
+            || is_suspended && self.has_step_modes()
+        {
             self.vm.step(self.stops_at_accesses)
         } else {
-            self.vm.run(self.remaining.min(FUEL_CHUNK))
+            self.vm.run(self.remaining.min(FUEL_CHUNK), self.remaining <= FUEL_CHUNK)
         };
         if exit == VmExit::WatchedCode {
             self.count_instructions(before);
@@ -764,7 +807,12 @@ impl EmuEngine {
                     (false, true) => InvalidAccess::PermRead,
                     (false, false) => InvalidAccess::Read,
                 };
-                EngineExit::InvalidMemory { access, address: self.mask_address(address), size: size as u32, value }
+                EngineExit::InvalidMemory {
+                    access,
+                    address: self.mask_address(address),
+                    size: size as u32,
+                    value,
+                }
             }
             VmExit::Fetch { address, is_mapped } => {
                 let access = if is_mapped { InvalidAccess::PermExec } else { InvalidAccess::Exec };

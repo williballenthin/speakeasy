@@ -150,8 +150,9 @@ fn read_integer(bits: u128, kind: MemoryKind) -> i64 {
 
 fn read_bcd(bits: u128) -> F80 {
     let digits = (0..9).rev().map(|i| (bits >> (8 * i)) as u8);
-    let magnitude =
-        digits.fold(0_i64, |value, byte| value.wrapping_mul(100).wrapping_add(((byte >> 4) * 10 + (byte & 15)) as i64));
+    let magnitude = digits.fold(0_i64, |value, byte| {
+        value.wrapping_mul(100).wrapping_add(((byte >> 4) * 10 + (byte & 15)) as i64)
+    });
     let value = Value::from_i64(magnitude);
     F80::from_value(if bits >> 79 & 1 != 0 { value.negated() } else { value })
 }
@@ -161,7 +162,8 @@ fn to_bcd(value: Value, rounding: Rounding) -> u128 {
     const INDEFINITE: u128 = 0xFFFF_C000_0000_0000_0000;
     const LIMIT: u64 = 1_000_000_000_000_000_000;
 
-    let Some(integer) = value.to_integer(64, rounding).filter(|integer| integer.unsigned_abs() < LIMIT) else {
+    let Some(integer) = value.to_integer(64, rounding).filter(|integer| integer.unsigned_abs() < LIMIT)
+    else {
         return INDEFINITE;
     };
     let mut rest = integer.unsigned_abs();
@@ -176,8 +178,7 @@ fn to_bcd(value: Value, rounding: Rounding) -> u128 {
 
 impl X87 {
     pub fn new(cpu: &mut Cpu) -> Result<Self> {
-        let get =
-            |name: &str| cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"));
+        let get = |name: &str| cpu.arch.sleigh.get_varnode(name).ok_or_else(|| anyhow!("no register {name}"));
         let mut registers = [VarNode::NONE; 8];
         for (i, register) in registers.iter_mut().enumerate() {
             *register = get(&format!("ST{i}"))?;
@@ -250,7 +251,8 @@ impl X87 {
 
     /// Write the tag word. Only the empty registers matter, because the values give the other tags.
     pub fn write_tags(&self, cpu: &mut Cpu, tags: u16) {
-        let empty = (0..8).filter(|i| tags >> (2 * i) & 3 == EMPTY).fold(0, |empty, i| empty | EMPTY << (2 * i));
+        let empty =
+            (0..8).filter(|i| tags >> (2 * i) & 3 == EMPTY).fold(0, |empty, i| empty | EMPTY << (2 * i));
         cpu.write_var(self.tags, empty);
     }
 
@@ -428,7 +430,8 @@ impl Unit<'_> {
                 let truncates = reg == 1;
                 let rounding = if truncates { Rounding::Zero } else { self.control.rounding };
                 let value = self.st(0).unpack();
-                let integer = |bits: u32| value.to_integer(bits, rounding).unwrap_or(i64::MIN >> (64 - bits)) as u128;
+                let integer =
+                    |bits: u32| value.to_integer(bits, rounding).unwrap_or(i64::MIN >> (64 - bits)) as u128;
                 let result = match kind {
                     MemoryKind::F32 => F32.pack(value, rounding, false) as u128,
                     MemoryKind::F64 => F64.pack(value, rounding, false) as u128,
@@ -592,7 +595,8 @@ impl Unit<'_> {
                 if st0.sign() {
                     self.set_conditions(C2);
                 }
-                let result = if st0.is_unsupported() { F80::DEFAULT_NAN } else { self.pack(st0.unpack().sqrt()) };
+                let result =
+                    if st0.is_unsupported() { F80::DEFAULT_NAN } else { self.pack(st0.unpack().sqrt()) };
                 self.set_st(0, result);
             }
             0xFC => {

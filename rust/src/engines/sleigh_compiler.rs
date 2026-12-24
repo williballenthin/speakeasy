@@ -53,11 +53,13 @@ pub fn compile(directory: &Path, is_64bit: bool) -> Result<Language> {
     let id = if is_64bit { "x86:LE:64:default" } else { "x86:LE:32:default" };
     let definitions: LanguageDef = serde_xml_rs::from_str(&read("x86.ldefs")?).context("parse x86.ldefs")?;
     let language = definitions.find_match(id).ok_or_else(|| anyhow!("no language {id}"))?;
-    let processor: ProcessorSpec =
-        serde_xml_rs::from_str(&read(&language.processorspec)?).context("parse the processor specification")?;
+    let processor: ProcessorSpec = serde_xml_rs::from_str(&read(&language.processorspec)?)
+        .context("parse the processor specification")?;
     let compiler = ["default", "gcc"]
         .iter()
-        .find_map(|name| language.compiler.iter().find(|compiler| compiler.id == *name || compiler.name == *name))
+        .find_map(|name| {
+            language.compiler.iter().find(|compiler| compiler.id == *name || compiler.name == *name)
+        })
         .ok_or_else(|| anyhow!("no compiler specification for {id}"))?;
     let compiler: CompilerSpec =
         serde_xml_rs::from_str(&read(&compiler.spec)?).context("parse the compiler specification")?;
@@ -65,7 +67,8 @@ pub fn compile(directory: &Path, is_64bit: bool) -> Result<Language> {
     let mut parser = sleigh_parse::Parser::new(FileLoader::new(directory.to_owned()), &["ICICLE"]);
     let source = format!("{}.slaspec", language.slafile.trim_end_matches(".sla"));
     parser.include_file(source).map_err(|error| anyhow!("{}", parser.error_formatter(error)))?;
-    let sleigh = sleigh_compile::build_inner(parser, false).map_err(|error| anyhow!("compile SLEIGH: {error}"))?;
+    let sleigh =
+        sleigh_compile::build_inner(parser, false).map_err(|error| anyhow!("compile SLEIGH: {error}"))?;
 
     let mut context = 0;
     for value in processor.context_data.context_set.map(|context| context.set).unwrap_or_default() {

@@ -8,9 +8,9 @@ use std::{collections::HashMap, hash::Hash};
 use pcode::{BranchHint, Op, VarNode};
 use sleigh_parse::ast::{ConstraintCmp, Ident, PatternOp};
 use sleigh_runtime::{
-    AttachmentIndex, Constructor, ContextField, ContextModValue, DebugInfo, DecodeAction, DisasmConstantValue,
-    DisplaySegment, EvalKind, Field, GlobalSetAddr,
-    NamedRegister, RegisterAlias, RegisterAttachment, RegisterInfo, SleighData, Table, Token,
+    AttachmentIndex, Constructor, ContextField, ContextModValue, DebugInfo, DecodeAction,
+    DisasmConstantValue, DisplaySegment, EvalKind, Field, GlobalSetAddr, NamedRegister, RegisterAlias,
+    RegisterAttachment, RegisterInfo, SleighData, Table, Token,
     expr::PatternExprOp,
     matcher::{Constraint, ConstraintOperand, MatchCase, Pattern, SequentialMatcher},
     semantics::{Export, Local, PcodeTmp, SemanticAction, Value},

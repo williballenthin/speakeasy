@@ -72,7 +72,7 @@ impl Session {
         }
         let args = match emu.get_handler_signature(dll, function, argc) {
             Some(signature) => {
-                let rendered = emu.render_signature_args(signature, &argv)?;
+                let rendered = emu.render_signature_args(signature, &argv);
                 HandlerArgs::from_signature(signature, emu.ptr_size, &rendered, &argv)?
             }
             None => HandlerArgs::from_slots(&argv),

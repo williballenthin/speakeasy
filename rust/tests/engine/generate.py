@@ -6,6 +6,8 @@ writes one JSON object for each run.
 """
 
 import argparse
+import gzip
+import io
 import itertools
 import json
 import random
@@ -527,14 +529,22 @@ def record_programs(forms, machines, rng, count, log):
         yield make_case(bits, "; ".join(texts), code, limit, 0, state, memory, result)
 
 
+def open_output(path):
+    """Open a text file for the cases. It is compressed if its name ends with ``.gz``."""
+    if path.suffix == ".gz":
+        return io.TextIOWrapper(gzip.GzipFile(path, "wb", mtime=0))
+    return path.open("w")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", type=Path, help="directory with PE files")
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="the file for the cases, compressed if the name ends with .gz")
     parser.add_argument("--examples", type=int, default=1, help="examples of each instruction form")
     parser.add_argument("--states", type=int, default=3, help="register states for each example")
     parser.add_argument("--files", type=int, default=150, help="number of PE files to read")
     parser.add_argument("--programs", type=int, default=0, help="record this many random programs instead")
+    parser.add_argument("--sample", type=int, help="write only this number of cases, chosen at random")
     parser.add_argument("--seed", type=int, default=2)
     args = parser.parse_args()
     paths = sorted(p for p in args.corpus.iterdir() if p.is_file() and p.stat().st_size < 3_000_000)[: args.files]
@@ -545,14 +555,17 @@ def main():
     if not args.programs:
         forms = itertools.chain(get_extension_forms(), forms)
     forms = ((b, i) for b, i in forms if i.mnemonic not in CRASHING and not is_vex(i))
-    with args.output.open("w") as out, Path(f"{args.output}.log").open("w") as log:
-        header = {"memory": machines[32].pristine.hex()}
-        header |= {"selectors": {bits: machine.selectors for bits, machine in machines.items()}}
+    header = {"memory": machines[32].pristine.hex()}
+    header |= {"selectors": {bits: machine.selectors for bits, machine in machines.items()}}
+    with open_output(args.output) as out, Path(f"{args.output}.log").open("w") as log:
         out.write(json.dumps(header) + "\n")
         if args.programs:
             cases = record_programs(forms, machines, rng, args.programs, log)
         else:
             cases = record_instructions(forms, machines, rng, args.states, log)
+        if args.sample:
+            cases = list(cases)
+            cases = rng.sample(cases, min(args.sample, len(cases)))
         for case in cases:
             out.write(json.dumps(case) + "\n")
             total += 1

@@ -204,9 +204,16 @@ impl SystemInstruction {
             0x34 => Self::Sysenter,
             0x35 => Self::MissingDescriptor,
             0xA2 => Self::Cpuid,
-            0x04 | 0x07 | 0x0A..=0x0C | 0x0E | 0x0F | 0x24..=0x27 | 0x33 | 0x36..=0x37 | 0x39 | 0x3B..=0x3F => {
-                Self::Undefined
-            }
+            0x04
+            | 0x07
+            | 0x0A..=0x0C
+            | 0x0E
+            | 0x0F
+            | 0x24..=0x27
+            | 0x33
+            | 0x36..=0x37
+            | 0x39
+            | 0x3B..=0x3F => Self::Undefined,
             0x78..=0x7B | 0xA6 | 0xA7 | 0xAA | 0xB9 | 0xFF => Self::Undefined,
             0x02 => Self::LoadAccessRights,
             0x03 => Self::LoadLimit,
@@ -398,7 +405,9 @@ impl EmuEngine {
     fn write_general(&mut self, index: usize, size: u8, value: u64) {
         let register = self.general[index];
         match size {
-            4 | 8 => self.write_varnode(register, if size == 4 { value & 0xFFFF_FFFF } else { value } as u128),
+            4 | 8 => {
+                self.write_varnode(register, if size == 4 { value & 0xFFFF_FFFF } else { value } as u128)
+            }
             _ => self.write_varnode(register.truncate(size), value as u128),
         }
     }
@@ -408,7 +417,13 @@ impl EmuEngine {
     }
 
     /// Check a memory access, and record it. Return an exit if the access fails, or if the emulator wants to see it.
-    fn check_access(&mut self, address: u64, size: u32, is_write: bool, value: u64) -> Result<(), EngineExit> {
+    fn check_access(
+        &mut self,
+        address: u64,
+        size: u32,
+        is_write: bool,
+        value: u64,
+    ) -> Result<(), EngineExit> {
         let index = self.progress.next_access;
         self.progress.next_access += 1;
         let needed = if is_write { perm::WRITE } else { perm::READ };
@@ -430,7 +445,12 @@ impl EmuEngine {
                 (false, false) => InvalidAccess::Read,
             };
             let address = if at == address { address } else { last & !0xfff };
-            return Err(EngineExit::InvalidMemory { access, address: self.mask_address(address), size, value });
+            return Err(EngineExit::InvalidMemory {
+                access,
+                address: self.mask_address(address),
+                size,
+                value,
+            });
         }
         if self.stops_at_accesses && index >= self.progress.announced {
             self.progress.announced = index + 1;
@@ -471,7 +491,8 @@ impl EmuEngine {
     /// Get the address of the memory operand of the instruction at the PC.
     fn get_operand_address(&self, decoded: &Decoded) -> u64 {
         let operand = decoded.memory.unwrap_or_default();
-        let read = |index: Option<u8>| index.map_or(0, |i| self.read_varnode(self.general[i as usize]) as u64);
+        let read =
+            |index: Option<u8>| index.map_or(0, |i| self.read_varnode(self.general[i as usize]) as u64);
         let mut address = (operand.displacement as u64)
             .wrapping_add(read(operand.base))
             .wrapping_add(read(operand.index).wrapping_mul(operand.scale as u64));
@@ -484,7 +505,9 @@ impl EmuEngine {
 
     fn get_linear_address(&self, offset: u64, decoded: &Decoded) -> u64 {
         let base = match decoded.segment {
-            Some(segment @ (FS | GS)) => self.read_varnode(self.segment_bases[(segment - FS) as usize]) as u64,
+            Some(segment @ (FS | GS)) => {
+                self.read_varnode(self.segment_bases[(segment - FS) as usize]) as u64
+            }
             _ => 0,
         };
         self.mask_pointer(offset.wrapping_add(base))
@@ -506,7 +529,9 @@ impl EmuEngine {
             return None;
         }
         let mut bytes = [0; 8];
-        self.vm.read(self.gdtr.base + offset as u64, &mut bytes).then(|| Descriptor(u64::from_le_bytes(bytes)))
+        self.vm
+            .read(self.gdtr.base + offset as u64, &mut bytes)
+            .then(|| Descriptor(u64::from_le_bytes(bytes)))
     }
 
     /// Read a descriptor, and record the accesses.
@@ -771,7 +796,8 @@ impl EmuEngine {
             LoadGdt | LoadIdt => {
                 let address = self.get_operand_address(decoded);
                 let limit = self.guest_read_integer(address, 2)? as u32;
-                let base = self.guest_read_integer(address.wrapping_add(2), if self.is_64bit { 8 } else { 4 })?;
+                let base =
+                    self.guest_read_integer(address.wrapping_add(2), if self.is_64bit { 8 } else { 4 })?;
                 if instruction == LoadGdt { self.set_gdtr(base, limit) } else { self.set_idtr(base, limit) }
             }
             StoreLdt | StoreTask | StoreMachineStatus => {
@@ -836,8 +862,11 @@ impl EmuEngine {
         let descriptor = self.guest_read_descriptor(selector)?.ok_or(FAULT)?;
         let level = selector & 3;
         let is_code = descriptor.has(CODE) && descriptor.has(NOT_SYSTEM);
-        let is_allowed =
-            if descriptor.has(CONFORMING) { descriptor.level() <= level } else { descriptor.level() == level };
+        let is_allowed = if descriptor.has(CONFORMING) {
+            descriptor.level() <= level
+        } else {
+            descriptor.level() == level
+        };
         if !is_code || !is_allowed {
             return Err(FAULT);
         }

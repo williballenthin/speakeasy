@@ -88,7 +88,12 @@ fn embed_signatures(path: &Path, out: &Path) {
         let mut text = String::new();
         GzDecoder::new(fs::File::open(path).unwrap()).read_to_string(&mut text).unwrap();
         let document: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(document["format"], signature_tables::SUPPORTED_FORMAT, "{} has a different format", path.display());
+        assert_eq!(
+            document["format"],
+            signature_tables::SUPPORTED_FORMAT,
+            "{} has a different format",
+            path.display()
+        );
         tables = compress(&signature_tables::encode_tables(&document));
     } else {
         println!("cargo:warning={} is missing: run `just gen-signatures`", path.display());
