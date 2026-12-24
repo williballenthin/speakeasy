@@ -27,6 +27,7 @@ use icicle_cpu::{
     },
     mem::{MemError, MemoryMapping, Mmu, UnallocatedMemory, perm},
 };
+use indexmap::IndexMap;
 use pcode::{Op, RAM_SPACE, Value, VarNode};
 
 use super::{
@@ -215,7 +216,7 @@ pub struct Vm {
     /// The blocks with `BlockTrace::corrections`.
     corrected_blocks: Vec<usize>,
     /// The instructions of dropped blocks, and how often they ran.
-    dropped_executions: Vec<(Box<[u64]>, u64)>,
+    dropped_executions: IndexMap<Box<[u64]>, u64>,
     /// The number of instructions that count but did not run.
     skipped_instructions: u64,
     /// The number of blocks in `code` that no entry uses.
@@ -358,7 +359,7 @@ impl Vm {
             resumed: None,
             last_instruction: None,
             corrected_blocks: Vec::new(),
-            dropped_executions: Vec::new(),
+            dropped_executions: IndexMap::new(),
             skipped_instructions: 0,
             dead_blocks: 0,
             trace_hook,
@@ -440,8 +441,12 @@ impl Vm {
     /// Count an instruction that does not run.
     pub fn count_skipped_instruction(&mut self, address: u64) {
         self.skipped_instructions += 1;
-        self.dropped_executions.push((Box::new([address]), 1));
+        self.add_dropped_executions([address].into(), 1);
         self.last_instruction = Some(address);
+    }
+
+    fn add_dropped_executions(&mut self, addresses: Box<[u64]>, count: u64) {
+        *self.dropped_executions.entry(addresses).or_insert(0) += count;
     }
 
     /// The address of the instruction that ran last.
@@ -798,7 +803,7 @@ impl Vm {
                 stops_at_accesses = false;
             }
             self.cpu.fuel.remaining -= 1;
-            self.dropped_executions.push((Box::new([instruction]), 1));
+            self.add_dropped_executions([instruction].into(), 1);
         }
         let suspended = self.suspended.take().expect("the instruction was just suspended");
         let fuel = std::mem::replace(&mut self.cpu.fuel.remaining, 0);
@@ -982,7 +987,7 @@ impl Vm {
             return;
         }
         let mut executions = std::mem::take(&mut self.dropped_executions);
-        self.drain_executions(|addresses, count| executions.push((addresses.into(), count)));
+        self.drain_executions(|addresses, count| *executions.entry(addresses.into()).or_insert(0) += count);
         self.dropped_executions = executions;
         self.entries.clear();
         self.entries_by_page.clear();

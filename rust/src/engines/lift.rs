@@ -523,8 +523,9 @@ impl Patcher {
         };
         let mut data_pointer = None;
         if decoded.is_memory() {
-            let address = emitter.operand_address();
-            data_pointer = Some(address);
+            let offset = emitter.operand_offset();
+            data_pointer = Some(offset);
+            let address = emitter.linear_address(offset);
             match x87::get_memory_use(decoded.opcode, decoded.reg()) {
                 Some(MemoryUse::Load(kind)) => {
                     emitter.copy(self.x87.operand, Value::Const(0, 16));

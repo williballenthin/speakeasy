@@ -403,6 +403,34 @@ fn keeps_the_counts_of_code_that_changes_often() {
 }
 
 #[test]
+fn keeps_one_count_for_each_block_of_code_that_changes_often() {
+    // 1: inc byte [2f + 1]; jmp 2f; 2: mov al, 0; dec ecx; jnz 1b; hlt
+    let mut guest = Guest::new("fe0509000100 eb00 b000 49 75f3 f4", None);
+    guest.set(arch::X86_REG_ECX, 50_000);
+    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+    let mut entries = 0;
+    guest.engine.drain_executions(|_, _| entries += 1);
+    assert!(entries < 10_000, "{entries} entries for one loop");
+}
+
+#[test]
+fn stores_the_offset_of_an_x87_operand_without_the_segment_base() {
+    const MSR_FS_BASE: u32 = 0xC000_0100;
+    let mut engine = EmuEngine::new(true).unwrap();
+    engine.mem_map(CODE, 0x1000, PERM_MEM_RWX).unwrap();
+    engine.mem_map(DATA, 0x1000, PERM_MEM_RW).unwrap();
+    // fld dword fs:[rsi]; fnstenv [rdi]; hlt
+    engine.mem_write(CODE, &replay::unhex("64d906d937f4")).unwrap();
+    engine.write_msr(MSR_FS_BASE, DATA);
+    engine.reg_write(arch::AMD64_REG_RSI, 0x40).unwrap();
+    engine.reg_write(arch::AMD64_REG_RDI, DATA + 0x100).unwrap();
+    assert_eq!(engine.start(CODE, None, 0), EngineExit::Halt);
+    let mut offset = [0; 4];
+    engine.mem_read_into(DATA + 0x100 + 20, &mut offset).unwrap();
+    assert_eq!(u32::from_le_bytes(offset), 0x40);
+}
+
+#[test]
 fn stops_at_the_timeout_and_the_exit_event() {
     use std::{
         sync::{Arc, atomic::AtomicBool},
