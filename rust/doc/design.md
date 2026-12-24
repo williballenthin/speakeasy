@@ -66,11 +66,13 @@ Unicorn translates a whole block before it runs the block. When straight-line co
 
 Where Unicorn does not follow the manual of the processor, the engine follows the manual. Examples are the `int1` instruction, the exact remainder of `fprem`, `cvtps2pd` with a memory operand of 8 bytes, and the flags of an x87 comparison. The flags that the manual leaves undefined, such as the zero flag of `imul`, are those of an Intel processor. The state of the x87 unit and of `MXCSR` at the start is the one that Windows gives to a thread.
 
+The text of an instruction in the report and in the log is the output of Zydis, for example `call [0x00403030]`. Python uses Capstone, which gives `call dword ptr [0x403030]`.
+
 The number of instructions and the numbers of memory accesses in the report are not those of the Python version. Unicorn counts some instructions two times when they change their own code, and splits an access of 16 bytes. The report has no accesses to the descriptor table, which the processor reads when a segment register changes. The coverage omits an instruction that the run only reaches but does not execute, such as the one after `int 0x29`. The time stamp counter gets one tick for each instruction, at a rate of 1 GHz, so that two runs of a sample give the same report.
 
 The text of the help, of the errors of the command line and of the errors of the config comes from `clap`, `serde` and `serde_json`. The exit codes are the same as in Python. An error of the config gives the path of the first wrong field, and the log has no colors and no line wrapping.
 
-The config takes a value only in its JSON type. Pydantic also converts some others, for example `"100"` to a number and `"yes"` or `1` to a boolean. An address and `stack_size` can also be a hex string, and an integer can be a number such as `1e6`. `--raw-offset` and `--entry-point` take no negative number, and `--gdb-port` takes only a port from 0 to 65535. Numbers in the config and on the command line must fit in 64 bits. Paths on the host must be UTF-8. A Python string can hold half of a UTF-16 surrogate pair, and a Rust string shows U+FFFD in its place.
+The config takes a value only in its JSON type. Pydantic also converts some others, for example `"100"` to a number and `"yes"` or `1` to a boolean. An address and `stack_size` can also be a hex string, and an integer can be a number such as `1e6`. `--raw-offset` and `--entry-point` take no negative number, and `--gdb-port` takes only a port from 0 to 65535. Numbers in the config and on the command line must fit in 64 bits. Paths on the host must be UTF-8. `system.start_time` has the form `2026-10-31T15:15:00Z`, with an optional fraction and with `Z` or an offset such as `+02:00`. Python also takes the short forms of ISO 8601, for example a time without seconds or without the separators. A Python string can hold half of a UTF-16 surrogate pair, and a Rust string shows U+FFFD in its place.
 
 A hook callback that removes a hook calls `remove_hook` of the emulator that it gets, because the `Speakeasy` object is borrowed while the guest runs. The deprecated aliases `add_IN_instruction_hook` and `add_SYSCALL_instruction_hook` do not exist.
 
@@ -85,6 +87,10 @@ The object of a driver has the name of its file, for example `\Driver\sample`. T
 An API handler gives the results of Windows. Where the Python version gives a different result, or ends the run with an `internal_error`, `tests/handlers/overrides.json` has the result of the Rust version for each such call of the scenarios. The docstring of a handler states where the handler is only an approximation of Windows.
 
 Each view of a section has its own memory. When the guest writes through one shared view, the other views show the write after the next run starts, or after the guest maps or unmaps a view of the section. A write of an API handler reaches all views at once.
+
+A thread that has not run starts with the context that `SetThreadContext` gives it. The stack pointer of the context has no effect, because the runs of all threads use one stack. A thread does not run after `TerminateThread`, and the APC of a suspended thread waits for the resume of the thread. `SendMessage` calls the window procedure and returns its result. The Python version ignores the context and the termination of these threads, runs the APC at once and returns 0 from `SendMessage`.
+
+`PsTerminateSystemThread` fails in a run that has no system thread, for example `DriverEntry`. The attachment of `KeStackAttachProcess` ends with its run. In the Python version, the first ends the run and the second stays for the next runs.
 
 On x64, a fault in a `__finally` block during an unwind continues the unwind after the scope of the block, as on Windows. In kernel mode, a run without a thread has the `tid` 0, and an exception does not walk the x86 registration chain.
 

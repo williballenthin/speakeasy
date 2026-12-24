@@ -1355,7 +1355,7 @@ impl Ntoskrnl {
 
     // VOID KeStackAttachProcess(PRKPROCESS PROCESS, PRKAPC_STATE ApcState);
     /// The handler writes only the `Process` field of the KAPC_STATE. The current process stays if `PROCESS` is not the
-    /// address of a process object.
+    /// address of a process object. The attachment ends at the end of the run, also without KeUnstackDetachProcess.
     #[apihook("KeStackAttachProcess", argc = 2)]
     fn KeStackAttachProcess(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[PROCESS, ApcState] = argv else { unreachable!() };
@@ -1645,14 +1645,20 @@ impl Ntoskrnl {
     }
 
     // NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
+    /// Only a run of PsCreateSystemThread has a system thread.
     #[apihook("PsTerminateSystemThread", argc = 1)]
-    fn PsTerminateSystemThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
+    fn PsTerminateSystemThread(
+        emu: &mut WindowsEmulator,
+        argv: &[u64],
+        _ctx: &ApiContext,
+    ) -> Result<api::ReturnValue> {
         let &[ExitStatus] = argv else { unreachable!() };
-        if let Some(thread) = emu.get_current_thread() {
-            thread.borrow_mut().exit_code = Some(ExitStatus);
-        }
+        let Some(thread) = emu.get_current_thread() else {
+            return Ok(Some(ddk::STATUS_INVALID_PARAMETER.into()));
+        };
+        thread.borrow_mut().exit_code = Some(ExitStatus);
         emu.end_run(None, false);
-        Ok(())
+        Ok(None)
     }
 
     // VOID IoRegisterBootDriverReinitialization(
@@ -3061,10 +3067,7 @@ impl Ntoskrnl {
         };
         if ThreadContext != 0 {
             let context = seh::read_context(emu, ThreadContext)?;
-            thread.borrow_mut().ctx = Some(context);
-            if let Some(process) = thread.borrow().process.clone() {
-                process.borrow_mut().is_modified = true;
-            }
+            emu.set_thread_context(&thread, &context)?;
         }
         Ok(ddk::STATUS_SUCCESS)
     }

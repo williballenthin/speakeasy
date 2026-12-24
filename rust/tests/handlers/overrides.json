@@ -1455,7 +1455,7 @@
  },
  "187": {
   "results": {
-   "68": {"call":"ntoskrnl!PsTerminateSystemThread","args":[{"type":"int","value":"0x0","display":"0x0"}],"last_error":0,"memory":{}},
+   "68": {"call":"ntoskrnl!PsTerminateSystemThread","return":3221225485,"args":[{"type":"int","value":"0x0","display":"0x0"}],"last_error":0,"memory":{}},
    "89": {"call":"ntoskrnl!KeInitializeApc","args":[{"type":"int","value":"0x2002c000","display":"0x2002c000"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x401000","display":"0x401000"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"}],"last_error":0,"memory":{"s0_s8_b1":"120030000000000000000000000000000000000000104000000000000000000000000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}
   }
  },
@@ -1528,7 +1528,7 @@
  },
  "200": {
   "results": {
-   "117": {"call":"ntoskrnl!PsTerminateSystemThread","args":[{"type":"int","value":"0x0","display":"0x0"}],"last_error":0,"memory":{}},
+   "117": {"call":"ntoskrnl!PsTerminateSystemThread","return":3221225485,"args":[{"type":"int","value":"0x0","display":"0x0"}],"last_error":0,"memory":{}},
    "138": {"call":"ntoskrnl!KeInitializeApc","args":[{"type":"int","value":"0x20044000","display":"0x20044000"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x401000","display":"0x401000"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"}],"last_error":0,"memory":{"s0_s10_b1":"12005800000000000000000000000000000000000000000000000000000000000010400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}
   }
  },

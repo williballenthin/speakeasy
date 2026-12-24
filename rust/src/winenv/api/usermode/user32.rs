@@ -1129,8 +1129,11 @@ impl User32 {
         Ok(true)
     }
 
+    /// The window procedure runs in the current thread, also for a window of another thread.
+    ///
+    /// The emulator drops a message for HWND_BROADCAST.
     #[apihook("SendMessage", argc = 4)]
-    fn SendMessage(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i64> {
+    fn SendMessage(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let &[hWnd, Msg, wParam, lParam] = argv else { unreachable!() };
         if let Some(window) = emu.sessman.windows.get(&GuiKey::Atom(hWnd)).cloned() {
             let is_list_view = matches!(
@@ -1140,13 +1143,23 @@ impl User32 {
             if is_list_view
                 && let Some(msg) = LIST_VIEW_COLUMN_MESSAGES.into_iter().find(|msg| u64::from(*msg) == Msg)
             {
-                return send_list_view_column_message(emu, &window, msg, wParam, lParam);
+                let result = send_list_view_column_message(emu, &window, msg, wParam, lParam)?;
+                return Ok(HandlerResult::Return(Some(result as u64)));
             }
         }
-        if let Some(wndproc) = get_user32(emu).wndprocs.get(&hWnd).copied() {
-            emu.set_pc(wndproc);
+        let wndproc = get_window_procedure(emu, hWnd);
+        if wndproc == 0 {
+            return Ok(HandlerResult::Return(Some(0)));
         }
-        Ok(0)
+        Ok(HandlerResult::Call(HandlerFunctionCall {
+            function: |mut co, argv, _ctx| {
+                Box::pin(
+                    async move { Ok(HandlerResult::Return(Some(co.guest_call(argv[0], &argv[1..]).await))) },
+                )
+            },
+            argv: vec![wndproc, hWnd, Msg, wParam, lParam],
+            ctx: ctx.clone(),
+        }))
     }
 
     #[apihook("CallNextHookEx", argc = 4)]

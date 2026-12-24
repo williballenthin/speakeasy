@@ -487,6 +487,28 @@ fn a_write_through_a_view_reaches_the_other_shared_views_of_the_section() {
 }
 
 #[test]
+fn a_thread_starts_with_its_context_and_does_not_run_after_its_termination() {
+    for name in ["thread_control_x86.exe", "thread_control_x64.exe"] {
+        let report = run_program(name);
+        let main = &report.runs[0];
+        assert_eq!((&main.error, main.return_value), (&None, Some(3)), "{name}");
+        let threads = report.runs[1..].iter();
+        let mut values: Vec<_> = threads.map(|run| (run.args[0], run.return_value)).collect();
+        // The registers at the end of an APC and of a thread that terminated are not results.
+        assert_eq!((values[3].0, values[5].0), (4, 6), "{name}");
+        values.remove(5);
+        values.remove(3);
+        let expected = [(0x99, 0x99), (2, 0x33), (5, 5), (3, 3), (7, 5)];
+        assert_eq!(values, expected.map(|(arg, value)| (arg, Some(value))), "{name}");
+    }
+}
+
+#[test]
+fn a_sent_message_returns_the_result_of_the_window_procedure() {
+    assert_eq!(run_program("send_message_x86.exe").runs[0].return_value, Some(0x321));
+}
+
+#[test]
 fn a_fault_in_a_finally_block_continues_the_unwind_after_its_scope() {
     let report = run_program("collided_unwind_x64.exe");
     assert_eq!(report.runs[0].return_value, Some(0x105));
@@ -504,6 +526,15 @@ fn a_system_thread_ends_at_its_termination_and_does_not_affect_later_runs() {
     assert_eq!(event.pos.tid, 0);
     let error = export.error.as_ref().unwrap();
     assert_eq!((error.r#type.as_str(), error.address), ("invalid_read", Some(0x10)));
+}
+
+#[test]
+fn an_attachment_to_a_process_ends_with_its_run() {
+    let report = run_program("attach_process_x86.sys");
+    let get_run = |kind: &str| report.runs.iter().find(|run| run.r#type.as_str() == kind).unwrap();
+    const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
+    assert_eq!(get_run("driver_entry").return_value, Some(STATUS_INVALID_PARAMETER));
+    assert_eq!(get_run("thread").return_value, Some(1));
 }
 
 /// Start an emulator without a program, with `network` replaced in the config of the tests.

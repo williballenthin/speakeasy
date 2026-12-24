@@ -87,6 +87,22 @@ fn the_error_of_an_invalid_config_has_the_path_of_the_field() {
 }
 
 #[test]
+fn a_config_has_objects_and_hex_numbers_in_the_form_of_the_python_version() {
+    for (data, path) in [
+        (json!({"limits": [5]}), "limits"),
+        (json!({"memory": {"dynamic_code_contents": []}}), "memory.dynamic_code_contents"),
+        (json!({"registry": {"keys": [["HKEY_CURRENT_USER\\a", []]]}}), "registry.keys[0]"),
+        (json!({"runs": {"stack_size": "16"}}), "runs.stack_size"),
+        (json!({"runs": {"stack_size": " 0x10"}}), "runs.stack_size"),
+    ] {
+        let Err(error) = SpeakeasyConfig::from_json(data.clone()) else { panic!("{data} is valid") };
+        assert!(error.to_string().starts_with(&format!("Invalid config: {path}: ")), "{data}: {error}");
+    }
+    let config = SpeakeasyConfig::from_json(json!({"runs": {"stack_size": "0X1_0"}})).unwrap();
+    assert_eq!(config.runs.stack_size, 0x10);
+}
+
+#[test]
 fn a_config_has_only_addresses_and_sids_that_the_guest_can_use() {
     for data in [
         json!({"user": {"sid": "S-1"}}),

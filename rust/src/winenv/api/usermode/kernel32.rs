@@ -2065,12 +2065,15 @@ impl Kernel32 {
         Ok(emu.suspend_thread(&obj))
     }
 
-    /// The queued run of the thread still runs.
     #[apihook("TerminateThread", argc = 2)]
     fn TerminateThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
-        let &[hThread, _dwExitCode] = argv else { unreachable!() };
-        if get_thread(emu, hThread).is_none() {
-            fail!(emu, ERROR_INVALID_HANDLE, false);
+        let &[hThread, dwExitCode] = argv else { unreachable!() };
+        let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, false) };
+        if emu.get_current_thread().as_ref() == Some(&thread) {
+            thread.borrow_mut().exit_code = Some(dwExitCode);
+            emu.exit_process()?;
+        } else {
+            emu.terminate_thread(&thread, dwExitCode);
         }
         Ok(true)
     }
@@ -4639,28 +4642,19 @@ impl Kernel32 {
         }
         // Change only the sections that ContextFlags selects.
         let context = seh::read_context(emu, lpContext)?;
-        let mut stored = get_stored_context(emu, &thread)?;
-        thread_context::copy_sections(&context, &mut stored, context.flags());
-        thread.borrow_mut().ctx = Some(stored);
-        if thread_context::has(context.flags(), thread_context::CONTEXT_DEBUG_REGISTERS) {
-            emu.set_debug_registers(&thread, &context);
-        }
-        set_process_modified(&thread);
+        emu.set_thread_context(&thread, &context)?;
         Ok(true)
     }
 
     #[apihook("Wow64SetThreadContext", argc = 2)]
-    fn Wow64SetThreadContext(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
+    fn Wow64SetThreadContext(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<bool> {
+        if !emu.is_x64() {
+            return Self::SetThreadContext(emu, argv, ctx);
+        }
         let &[hThread, lpContext] = argv else { unreachable!() };
         let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, false) };
         if lpContext == 0 {
             return Ok(true);
-        }
-        if !emu.is_x64() {
-            let mut context = thread_context::Context::new(false);
-            let data = emu.mem_read(lpContext, context.sizeof())?;
-            context.cast(&data);
-            thread.borrow_mut().ctx = Some(context);
         }
         set_process_modified(&thread);
         Ok(true)
@@ -5108,14 +5102,23 @@ impl Kernel32 {
         Ok(length)
     }
 
-    /// The APC runs as a new thread in the process of the target thread, and not when the target thread waits.
+    /// The APC runs as a new thread in the process of the target thread, and not when the target thread waits. The APC of a
+    /// suspended thread runs after the resume of the thread, before the thread.
     #[apihook("QueueUserAPC", argc = 3)]
     fn QueueUserAPC(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[pfnAPC, hThread, dwData] = argv else { unreachable!() };
         let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
         let process = thread.borrow().process.clone();
-        let apc = emu.create_thread(pfnAPC, dwData, process.as_ref(), Some("apc"), false)?;
-        Ok(apc.is_some().into())
+        let is_current = emu.get_current_thread().as_ref() == Some(&thread);
+        let is_suspended = !is_current && thread.borrow().suspend_count > 0;
+        let apc = emu.create_thread(pfnAPC, dwData, process.as_ref(), Some("apc"), is_suspended)?;
+        let Some((_, apc)) = apc else { return Ok(0) };
+        if is_suspended {
+            // The run of the APC waits for the resume of the target, not for a resume of its own thread.
+            apc.borrow_mut().suspend_count = 0;
+            thread.borrow_mut().pending_apcs.push(apc);
+        }
+        Ok(1)
     }
 
     #[apihook("DuplicateHandle", argc = 7)]

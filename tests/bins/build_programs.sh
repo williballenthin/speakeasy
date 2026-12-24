@@ -41,12 +41,15 @@ program() {
 }
 
 implib x64 KERNEL32 Sleep IsProcessorFeaturePresent CreateFileA WriteFile CloseHandle GetStdHandle GetLastError \
-    SetLastError RaiseException
+    SetLastError RaiseException CreateThread ResumeThread TerminateThread GetExitCodeThread GetThreadContext \
+    SetThreadContext QueueUserAPC
 implib x64 ntdll __C_specific_handler
-implib x86 ntoskrnl.exe PsCreateSystemThread@28 PsTerminateSystemThread@4 KeGetCurrentIrql@0
+implib x86 ntoskrnl.exe PsCreateSystemThread@28 PsTerminateSystemThread@4 KeGetCurrentIrql@0 \
+    IoGetCurrentProcess@0 PsLookupProcessByProcessId@8 KeStackAttachProcess@8
 implib x86 KERNEL32 Sleep@4 IsProcessorFeaturePresent@4 CreateThread@24 ExitThread@4 GetExitCodeThread@8 CreateFileA@28 \
     WriteFile@20 CloseHandle@4 LocalAlloc@8 CreateProcessA@40 GetTickCount@0 GetStdHandle@4 GetLastError@0 SetLastError@4 \
-    CreateFileMappingA@24 MapViewOfFile@20 UnmapViewOfFile@4 SpeakeasyNoSuchExport@0
+    CreateFileMappingA@24 MapViewOfFile@20 UnmapViewOfFile@4 ResumeThread@4 TerminateThread@8 \
+    GetThreadContext@8 SetThreadContext@8 QueueUserAPC@12 SpeakeasyNoSuchExport@0
 implib x64 bcrypt BCryptOpenAlgorithmProvider BCryptSetProperty BCryptGenerateSymmetricKey BCryptGetProperty \
     BCryptEncrypt BCryptDecrypt BCryptDestroyKey
 implib x86 bcrypt BCryptOpenAlgorithmProvider@16 BCryptSetProperty@20 BCryptGenerateSymmetricKey@28 BCryptGetProperty@24 \
@@ -54,7 +57,8 @@ implib x86 bcrypt BCryptOpenAlgorithmProvider@16 BCryptSetProperty@20 BCryptGene
 implib x64 CRYPT32 CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA
 implib x86 CRYPT32 CryptStringToBinaryA@28 CryptStringToBinaryW@28 CryptBinaryToStringA@20
 implib x64 msvcrt pow floor ceil sin fmod ceilf floorf
-implib x86 USER32 DialogBoxParamA@20 EndDialog@8 EnumWindows@8 CreateWindowExA@48 RegisterClassExA@4 DefWindowProcA@16
+implib x86 USER32 DialogBoxParamA@20 EndDialog@8 EnumWindows@8 CreateWindowExA@48 RegisterClassExA@4 DefWindowProcA@16 \
+    SendMessageA@16
 implib x86 ole32 CoInitializeEx@8 CoCreateInstance@20
 implib x86 msvcrt pow floor ceil sin fmod _CIfmod _beginthread _endthread _endthreadex
 
@@ -70,6 +74,10 @@ cflags=
 program thread_cases thread_cases x86 KERNEL32_x86.lib msvcrt_x86.lib
 llvm-rc /fo window_cases.res -- "$here/window_cases.rc"
 program window_cases window_cases x86 USER32_x86.lib window_cases.res
+program send_message send_message x86 USER32_x86.lib
+for arch in x64 x86; do
+    program thread_control thread_control $arch KERNEL32_$arch.lib
+done
 program wmi_cases wmi_cases x86 ole32_x86.lib
 for arch in x64 x86; do
     program bcrypt_cases bcrypt_cases $arch bcrypt_$arch.lib KERNEL32_$arch.lib
@@ -86,3 +94,4 @@ program section_cases section_cases x86 KERNEL32_x86.lib
 program collided_unwind collided_unwind x64 KERNEL32_x64.lib ntdll_x64.lib
 suffix=sys
 program system_thread system_thread x86 ntoskrnl.exe_x86.lib /entry:DriverEntry /subsystem:native /driver
+program attach_process attach_process x86 ntoskrnl.exe_x86.lib /entry:DriverEntry /subsystem:native /driver

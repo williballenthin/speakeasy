@@ -545,6 +545,8 @@ pub struct Thread {
     pub ctx: Option<Context>,
     pub fls: Vec<u64>,
     pub suspend_count: u32,
+    /// The threads that run the APCs of this thread after its resume.
+    pub pending_apcs: Vec<Shared<Thread>>,
     pub token: Shared<Token>,
     pub stack_base: u64,
     pub stack_commit: u64,
@@ -570,6 +572,7 @@ impl Thread {
             ctx: Some(ctx),
             fls: Vec::new(),
             suspend_count: 0,
+            pending_apcs: Vec::new(),
             token,
             stack_base,
             stack_commit,

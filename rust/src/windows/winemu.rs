@@ -941,18 +941,8 @@ impl WindowsEmulator {
             process.peb.write_back(self)?;
         }
         let peb_address = process.borrow().peb.address;
-        match &mut thread.borrow_mut().ctx {
-            Some(thread_context::Context::Amd64(context)) => {
-                context.Rip = 0;
-                context.Rcx = ep;
-                context.Rdx = peb_address;
-            }
-            Some(thread_context::Context::I386(context)) => {
-                context.Eip = 0;
-                context.Eax = ep as u32;
-                context.Ebx = peb_address as u32;
-            }
-            None => {}
+        if let Some(context) = &mut thread.borrow_mut().ctx {
+            context.set_thread_start(ep, peb_address);
         }
 
         process.borrow_mut().threads.push(thread);
@@ -981,6 +971,9 @@ impl WindowsEmulator {
         }
         let thread = self.new_thread()?;
         thread.borrow_mut().process = process.cloned();
+        if let Some(context) = &mut thread.borrow_mut().ctx {
+            context.set_thread_start(address, parameter);
+        }
         let handle = self.new_handle(thread.clone());
         let run = Shared::new(Run {
             r#type: Some(RunType::Thread),
@@ -1045,14 +1038,57 @@ impl WindowsEmulator {
         Ok(count)
     }
 
-    /// Move the suspended run of `thread` to the queue.
+    /// Set the exit code of `thread`, and remove its runs and its APCs. A thread that ended keeps its exit code.
+    pub fn terminate_thread(&mut self, thread: &Shared<Thread>, exit_code: u64) {
+        thread.borrow_mut().exit_code.get_or_insert(exit_code);
+        let mut ended = std::mem::take(&mut thread.borrow_mut().pending_apcs);
+        ended.push(thread.clone());
+        for runs in [&mut self.run_queue, &mut self.suspended_runs] {
+            runs.retain(|run| !run.borrow().thread.as_ref().is_some_and(|thread| ended.contains(thread)));
+        }
+    }
+
+    /// Change the sections of the context of `thread` that the flags of `context` select.
+    ///
+    /// A thread that has not run starts with the changed context. The registers of a thread that runs do not change.
+    pub fn set_thread_context(
+        &mut self,
+        thread: &Shared<Thread>,
+        context: &thread_context::Context,
+    ) -> Result<()> {
+        let mut stored = self.get_thread_context(Some(thread))?;
+        thread_context::copy_sections(context, &mut stored, context.flags());
+        thread.borrow_mut().ctx = Some(stored);
+        if thread_context::has(context.flags(), thread_context::CONTEXT_DEBUG_REGISTERS) {
+            self.set_debug_registers(thread, context);
+        }
+        if let Some(process) = &thread.borrow().process {
+            process.borrow_mut().is_modified = true;
+        }
+        Ok(())
+    }
+
+    /// Move the suspended runs of the APCs of `thread` and of `thread` to the queue. The run of the thread starts with the
+    /// thread context.
     ///
     /// If `thread` has no suspended run and belongs to a child process that the guest changed, add a run at the start
     /// address of the thread context. Leave an unchanged child for child emulation.
     fn start_resumed_thread(&mut self, thread: &Shared<Thread>) -> Result<()> {
+        let apcs = std::mem::take(&mut thread.borrow_mut().pending_apcs);
+        let is_apc =
+            |run: &mut Shared<Run>| run.borrow().thread.as_ref().is_some_and(|thread| apcs.contains(thread));
+        self.run_queue.extend(self.suspended_runs.extract_if(.., is_apc));
+
+        let context = self.get_thread_context(Some(thread))?;
         let index = self.suspended_runs.iter().position(|run| run.borrow().thread.as_ref() == Some(thread));
         if let Some(index) = index {
             let run = self.suspended_runs.remove(index);
+            if run.borrow().r#type == Some(RunType::Thread) {
+                let mut run = run.borrow_mut();
+                run.start_addr = Some(context.start_address());
+                run.args = vec![context.start_parameter()];
+                run.registers = context.start_registers();
+            }
             self.run_queue.push(run);
             return Ok(());
         }
@@ -1061,13 +1097,10 @@ impl WindowsEmulator {
         if !self.child_processes.contains(&process) || !process.borrow().is_modified {
             return Ok(());
         }
-        let start = match &thread.borrow().ctx {
-            Some(thread_context::Context::Amd64(context)) if context.Rip != 0 => context.Rip,
-            Some(thread_context::Context::Amd64(context)) => context.Rcx,
-            Some(thread_context::Context::I386(context)) if context.Eip != 0 => context.Eip as u64,
-            Some(thread_context::Context::I386(context)) => context.Eax as u64,
-            None => 0,
-        };
+        if thread.borrow().exit_code.is_some() {
+            return Ok(());
+        }
+        let start = context.start_address();
         // The context of a child that has an image in the emulated file system gets its entry point only when child
         // emulation loads the image, so the child stays for child emulation unless the parent set a start address.
         if start == 0 {
@@ -1085,7 +1118,11 @@ impl WindowsEmulator {
             self.ensure_pe_import_hooks(base);
         }
         let name = winpath::basename(&process.borrow().path).to_owned();
-        self.create_thread(start, 0, Some(&process), Some(&name), false)?;
+        if self.create_thread(start, 0, Some(&process), Some(&name), false)?.is_some()
+            && let Some(run) = self.run_queue.last()
+        {
+            run.borrow_mut().registers = context.start_registers();
+        }
         self.child_processes.retain(|other| *other != process);
         Ok(())
     }

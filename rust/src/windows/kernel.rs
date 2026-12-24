@@ -410,6 +410,10 @@ impl WindowsEmulator {
                 self.queue_driver_routines(&driver, Some(&run))?;
             }
         }
+        // The thread of the run can be in another process, or attached to one. The next run starts in the System process.
+        if let Some(system) = self.get_system_process() {
+            self.set_current_process(&system);
+        }
         Ok(())
     }
 

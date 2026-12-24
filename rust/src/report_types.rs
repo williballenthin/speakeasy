@@ -183,7 +183,9 @@ impl<'de> Deserialize<'de> for WideInt {
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<WideInt, E> {
-                WideInt::parse(value).ok_or_else(|| E::invalid_value(de::Unexpected::Str(value), &self))
+                let is_hex = value.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"));
+                let number = if is_hex { WideInt::parse(value) } else { None };
+                number.ok_or_else(|| E::invalid_value(de::Unexpected::Str(value), &self))
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<WideInt, E> {

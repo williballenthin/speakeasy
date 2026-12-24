@@ -1102,8 +1102,36 @@ impl SpeakeasyConfig {
             return Err(EmuError::Config("Invalid config: the data is not a JSON object".to_owned()));
         }
         convert_whole_floats(&mut data);
-        serde_path_to_error::deserialize(data)
-            .map_err(|error| EmuError::Config(format!("Invalid config: {error}")))
+        let config: Self = serde_path_to_error::deserialize(&data)
+            .map_err(|error| EmuError::Config(format!("Invalid config: {error}")))?;
+        let parsed = serde_json::to_value(&config).expect("a config has a JSON form");
+        if let Some(path) = find_array_for_object(&data, &parsed) {
+            return Err(EmuError::Config(format!("Invalid config: {path}: an array is not a JSON object")));
+        }
+        Ok(config)
+    }
+}
+
+/// Get the path of the first array in `data` that `parsed`, the JSON form of the config of `data`, has as an object.
+///
+/// `serde` also reads a struct from an array with the values of its fields.
+fn find_array_for_object(data: &Value, parsed: &Value) -> Option<String> {
+    let join = |name: String, path: String| {
+        let separator = if path.is_empty() || path.starts_with('[') { "" } else { "." };
+        format!("{name}{separator}{path}")
+    };
+    match (data, parsed) {
+        (Value::Array(_), Value::Object(_)) => Some(String::new()),
+        (Value::Array(data), Value::Array(parsed)) => {
+            let mut items = data.iter().zip(parsed).enumerate();
+            items.find_map(|(index, (data, parsed))| {
+                Some(join(format!("[{index}]"), find_array_for_object(data, parsed)?))
+            })
+        }
+        (Value::Object(data), Value::Object(parsed)) => data.iter().find_map(|(name, data)| {
+            Some(join(name.clone(), find_array_for_object(data, parsed.get(name)?)?))
+        }),
+        _ => None,
     }
 }
 

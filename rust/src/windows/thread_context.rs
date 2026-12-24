@@ -187,6 +187,54 @@ impl Context {
         }
     }
 
+    /// Set the start address and the parameter of a thread that has not run, where `RtlUserThreadStart` gets them.
+    ///
+    /// The instruction pointer is 0 in place of the address of `RtlUserThreadStart`.
+    pub fn set_thread_start(&mut self, address: u64, parameter: u64) {
+        match self {
+            Self::I386(context) => {
+                (context.Eip, context.Eax, context.Ebx) = (0, address as u32, parameter as u32)
+            }
+            Self::Amd64(context) => (context.Rip, context.Rcx, context.Rdx) = (0, address, parameter),
+        }
+    }
+
+    /// Get the address where a thread that has not run starts: the instruction pointer if the guest set it, else the start
+    /// address of the thread.
+    pub fn start_address(&self) -> u64 {
+        match self {
+            Self::I386(context) if context.Eip != 0 => context.Eip.into(),
+            Self::I386(context) => context.Eax.into(),
+            Self::Amd64(context) if context.Rip != 0 => context.Rip,
+            Self::Amd64(context) => context.Rcx,
+        }
+    }
+
+    /// Get the parameter of a thread that has not run.
+    pub fn start_parameter(&self) -> u64 {
+        match self {
+            Self::I386(context) => context.Ebx.into(),
+            Self::Amd64(context) => context.Rdx,
+        }
+    }
+
+    /// Get the registers that a thread that has not run starts with. The map is empty if the guest did not set the
+    /// instruction pointer, because then `RtlUserThreadStart` sets the registers.
+    ///
+    /// The map has no stack pointer, because the runs of all threads use one stack.
+    pub fn start_registers(&self) -> IndexMap<Register, u64> {
+        fn read<T>(fields: &[Field<T>], context: &T) -> IndexMap<Register, u64> {
+            let general = fields.iter().take_while(|field| field.name != "EFlags");
+            let general = general.filter(|field| !["Esp", "Eip", "Rsp", "Rip"].contains(&field.name));
+            general.map(|field| (field.register, (field.get)(context))).collect()
+        }
+        match self {
+            _ if self.instruction_pointer() == 0 => IndexMap::new(),
+            Self::I386(context) => read(CPU_REGISTERS_I386, context),
+            Self::Amd64(context) => read(CPU_REGISTERS_AMD64, context),
+        }
+    }
+
     /// Get the value of the return register.
     pub fn return_value(&self) -> u64 {
         match self {
