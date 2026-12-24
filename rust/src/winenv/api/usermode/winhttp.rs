@@ -41,7 +41,7 @@ fn read_string_array(emu: &mut WindowsEmulator, mut address: u64) -> Result<Vec<
             return Ok(strings);
         }
         strings.push(api::read_wide_string(emu, string)?);
-        address += emu.ptr_size as u64;
+        address = address.wrapping_add(emu.ptr_size as u64);
     }
 }
 
@@ -210,7 +210,7 @@ impl WinHttp {
             return Ok(false);
         }
         let Some(url) = read_string_arg(emu, ctx, "pwszUrl", 2, pwszUrl)? else { return Ok(false) };
-        crack_url(emu, &url, pwszUrl, lpUrlComponents, 2, false)
+        crack_url(emu, &url, pwszUrl, lpUrlComponents, 2, true)
     }
 
     #[apihook("WinHttpAddRequestHeaders", argc = 4, conv = arch::CALL_CONV_STDCALL)]

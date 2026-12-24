@@ -29,6 +29,12 @@ emu_struct! {
         // Data[1]
     }
 
+    pub struct KEY_VALUE_PARTIAL_INFORMATION_ALIGN64 {
+        Type: u32,
+        DataLength: u32,
+        // Data[1]
+    }
+
     pub struct KEY_VALUE_BASIC_INFORMATION {
         TitleIndex: u32,
         Type: u32,

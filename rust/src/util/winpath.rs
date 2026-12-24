@@ -45,6 +45,11 @@ pub fn join(directory: &str, path: &str) -> String {
     format!("{directory}{}{tail}", if needs_separator { "\\" } else { "" })
 }
 
+/// Get the full path of a path that can be relative to a current directory, without `.` and `..` components.
+pub fn resolve(current_directory: &str, path: &str) -> String {
+    normalize(&join(current_directory, path))
+}
+
 /// Split a path into the directory and the name after the last separator.
 fn split(path: &str) -> (&str, &str) {
     let (_, _, tail) = split_root(path);

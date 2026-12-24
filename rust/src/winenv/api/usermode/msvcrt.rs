@@ -526,11 +526,6 @@ fn get_winmain_command_line(command_line: &str) -> &str {
     command_line[end.unwrap_or(command_line.len())..].trim_start_matches([' ', '\t'])
 }
 
-/// Resolve a path against a current directory, as the CRT _fullpath does.
-fn get_full_path(cwd: &str, path: &str) -> String {
-    winpath::normalize(&winpath::join(cwd, path))
-}
-
 /// Join the parts of a path as the CRT _makepath does. An empty part is left out.
 fn get_made_path(drive: &str, directory: &str, name: &str, extension: &str) -> String {
     let mut path = String::new();
@@ -638,8 +633,9 @@ fn render_finddata(name: &str, is_dir: bool, is_time64: bool) -> Vec<u8> {
     data
 }
 
-/// Format a time as strftime does in the C locale, with the emulated time zone (UTC). The # flag removes leading zeros.
-/// Return `None` for a format with a directive that is not valid.
+/// Format a time as strftime does in the C locale, with the emulated time zone (UTC). The # flag removes leading zeros
+/// and gives the long form of `%c` and `%x`. Return `None` for a format with a directive that the CRT does not have.
+/// Among these are the modifiers `E` and `O`, which only the UCRT accepts.
 fn render_strftime(format: &str, t: &DateTime<Utc>) -> Option<String> {
     let mut pattern = String::new();
     let mut chars = format.chars();
@@ -654,11 +650,14 @@ fn render_strftime(format: &str, t: &DateTime<Utc>) -> Option<String> {
             directive = chars.next()?;
         }
         match directive {
+            'c' if is_stripped => pattern += "A, %B %d, %Y %T",
+            'x' if is_stripped => pattern += "A, %B %d, %Y",
             'c' => pattern += "D %T",
             'd' | 'H' | 'I' | 'j' | 'm' | 'M' | 'S' | 'U' | 'w' | 'W' | 'y' | 'Y' if is_stripped => {
                 pattern.extend(['-', directive]);
             }
-            _ => pattern.push(directive),
+            _ if "aAbBCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%".contains(directive) => pattern.push(directive),
+            _ => return None,
         }
     }
     let mut text = String::new();
@@ -690,27 +689,6 @@ fn count_chars(text: &str) -> usize {
 fn get_prefix(text: &str, count: u64) -> &str {
     let count = usize::try_from(count).unwrap_or(usize::MAX);
     text.char_indices().nth(count).map_or(text, |(end, _)| &text[..end])
-}
-
-/// Write `data` and fill the memory after it with `byte`, up to `size` bytes in total.
-///
-/// # Errors
-/// `Memory`: if the range is not mapped. The function checks a large range before it allocates the data.
-fn write_filled(emu: &mut WindowsEmulator, address: u64, data: &[u8], byte: u8, size: u64) -> Result<()> {
-    if size > isize::MAX as u64 {
-        return Err(EmuError::Memory { access: InvalidAccess::Write, address, size });
-    }
-    let end = address.saturating_add(size);
-    let mut next = address;
-    while size > 0x10_0000 && next < end {
-        let Some(region) = emu.get_mem_region(next) else {
-            return Err(EmuError::Memory { access: InvalidAccess::Write, address, size });
-        };
-        next = region.end.saturating_add(1);
-    }
-    let mut data = data.to_vec();
-    data.resize(size as usize, byte);
-    api::mem_write(emu, address, &data)
 }
 
 /// The state of the C runtime.
@@ -1571,7 +1549,7 @@ impl Msvcrt {
     #[apihook("memset", argc = 3, conv = arch::CALL_CONV_CDECL)]
     fn memset(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[dest, c, count] = argv else { unreachable!() };
-        write_filled(emu, dest, &[], c as u8, count)?;
+        api::fill_memory(emu, dest, c as u8, count)?;
         Ok(dest)
     }
 
@@ -2081,7 +2059,9 @@ impl Msvcrt {
         let &[strDest, strSource, count] = argv else { unreachable!() };
         if count != 0 {
             let text = Self::read_cstr(emu, strSource, count, 1)?;
-            write_filled(emu, strDest, &text, 0, count)?;
+            api::mem_write(emu, strDest, &text)?;
+            let length = text.len() as u64;
+            api::fill_memory(emu, strDest.wrapping_add(length), 0, count - length)?;
             ctx.args.at(1).set_display(decode_ansi(&text));
         }
         Ok(strDest)
@@ -2092,7 +2072,9 @@ impl Msvcrt {
         let &[strDest, strSource, count] = argv else { unreachable!() };
         if count != 0 {
             let text = Self::read_cstr(emu, strSource, count, 2)?;
-            write_filled(emu, strDest, &text, 0, count.saturating_mul(2))?;
+            api::mem_write(emu, strDest, &text)?;
+            let length = text.len() as u64;
+            api::fill_memory(emu, strDest.wrapping_add(length), 0, count.saturating_mul(2) - length)?;
             ctx.args.at(1).set_display(api::decode_string(&text, 2)?);
         }
         Ok(strDest)
@@ -2117,7 +2099,7 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if src == 0 || destSize < count {
-            write_filled(emu, dest, &[], 0, destSize)?;
+            api::fill_memory(emu, dest, 0, destSize)?;
             return Ok(if src == 0 { EINVAL } else { ERANGE });
         }
         let data = emu.mem_read(src, count as usize)?;
@@ -2620,7 +2602,7 @@ impl Msvcrt {
         let old = if memblock == 0 { 0 } else { Self::get_block_size(emu, memblock) };
         let copy = Self::realloc(emu, &[memblock, total], ctx)?;
         if copy != 0 && total > old {
-            write_filled(emu, copy + old, &[], 0, total - old)?;
+            api::fill_memory(emu, copy + old, 0, total - old)?;
         }
         Ok(copy)
     }
@@ -2781,7 +2763,7 @@ impl Msvcrt {
         };
         let chunk = emu.heap_alloc(total, "HeapAlloc")?;
         if chunk != 0 {
-            write_filled(emu, chunk, &[], 0, total)?;
+            api::fill_memory(emu, chunk, 0, total)?;
         }
         Ok(chunk)
     }
@@ -6223,7 +6205,7 @@ impl Msvcrt {
             if relPath == 0 { String::new() } else { decode_ansi(&Self::read_cstr(emu, relPath, 0, 1)?) };
         ctx.args.at(1).set_display(&relative);
         let path = if relative.is_empty() { "." } else { &relative };
-        let full = encode_ansi(&format!("{}\0", get_full_path(&emu.get_cd(), path)));
+        let full = encode_ansi(&format!("{}\0", winpath::resolve(&emu.get_cd(), path)));
         let mut buffer = absPath;
         if buffer == 0 {
             buffer = emu.heap_alloc(full.len() as u64, "HeapAlloc")?;

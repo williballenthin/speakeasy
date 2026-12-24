@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::bail;
 use crate::config::{ByteFillConfig, FileEntry, FileEntryFullPath, SpeakeasyConfig};
 use crate::errors::Result;
+use crate::memmgr::{ALLOCATION_GRANULARITY, PAGE_SIZE};
 use crate::profiler::AccessDetails;
 use crate::profiler_events::EventType;
 use crate::resources::{does_config_file_exist, read_config_file};
@@ -17,6 +18,7 @@ use crate::util::{wildcard::matches_wildcard, winpath};
 use crate::windows::objman::{Object, Process};
 use crate::windows::winemu::WindowsEmulator;
 use crate::winenv::api::usermode::shell32::split_command_line;
+use crate::winenv::defs::{enums::PAGE_PROTECTION_FLAGS, nt::ddk};
 
 const DIRECTORY_ENV_VARS: &[&str] = &[
     "allusersprofile",
@@ -440,6 +442,29 @@ impl FileManager {
         Some(emu.new_handle(Object::FileMap(mapping)))
     }
 
+    /// Get the size of a new view of a mapping, or the NTSTATUS of an invalid range. The size 0 gives the rest of the
+    /// section. The size of an image view is not checked.
+    pub fn get_view_size(
+        mapping: &Shared<FileMap>,
+        offset: u64,
+        size: u64,
+        base_address: u64,
+    ) -> Result<std::result::Result<u64, u32>> {
+        let mapping = mapping.borrow();
+        if !(offset | base_address).is_multiple_of(ALLOCATION_GRANULARITY) {
+            return Ok(Err(ddk::STATUS_MAPPED_ALIGNMENT));
+        }
+        let end = match &mapping.backed_file {
+            Some(file) => file.borrow_mut().get_size()?.max(mapping.size),
+            None => mapping.size.checked_next_multiple_of(PAGE_SIZE).unwrap_or(mapping.size),
+        };
+        let is_image = mapping.prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
+        if offset >= end || size > end - offset && !is_image {
+            return Ok(Err(ddk::STATUS_INVALID_VIEW_SIZE));
+        }
+        Ok(Ok(if size != 0 { size } else { end - offset }))
+    }
+
     /// Get the paths of the configured files, then the paths of the configured modules.
     pub fn walk_files(&self) -> Vec<&str> {
         let paths = self.config.filesystem.files.iter().filter_map(|entry| match entry {
@@ -460,10 +485,11 @@ impl FileManager {
     /// Get the immediate children that match a search pattern.
     ///
     /// A pattern is for example `C:\*` or `C:\Windows\*.exe`. Each item is a name and whether it is a directory. The
-    /// configured file paths give the directories.
+    /// configured file paths give the directories. As on Windows, the end of a name without a dot matches a dot of the
+    /// pattern, so `*.*` finds each entry.
     pub fn find_matching_entries(&self, search: &str) -> Vec<(String, bool)> {
-        let search_dir = winpath::dirname(search).to_lowercase();
-        let pattern = winpath::basename(search).to_lowercase();
+        let search = search.replace('/', "\\").to_lowercase();
+        let (search_dir, pattern) = (winpath::dirname(&search), winpath::basename(&search));
         let mut entries: Vec<(String, bool)> = Vec::new();
         if pattern.is_empty() {
             return entries;
@@ -476,7 +502,9 @@ impl FileManager {
                 Some((child, _)) => (child, true),
                 None => (remainder, false),
             };
-            if !entries.iter().any(|(name, _)| name == child) && matches_wildcard(child, &pattern) {
+            let is_match = matches_wildcard(child, pattern)
+                || !child.contains('.') && matches_wildcard(&format!("{child}."), pattern);
+            if is_match && !entries.iter().any(|(name, _)| name == child) {
                 entries.push((child.to_string(), is_dir));
             }
         }
@@ -597,7 +625,7 @@ impl FileManager {
         if winpath::is_absolute(path) {
             return path.to_string();
         }
-        winpath::normalize(&winpath::join(&self.config.process.current_dir, path))
+        winpath::resolve(&self.config.process.current_dir, path)
     }
 
     pub fn get_file_from_path(emu: &WindowsEmulator, path: &str) -> Option<Shared<File>> {

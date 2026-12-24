@@ -9,7 +9,7 @@ use super::lznt1;
 use crate::{
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
-    memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
+    memmgr::{MapOptions, PAGE_SIZE},
     pe::Headers,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
@@ -1360,7 +1360,7 @@ impl Ntoskrnl {
     fn KeStackAttachProcess(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[PROCESS, ApcState] = argv else { unreachable!() };
         let previous = emu.get_current_process().map_or(0, |process| process.borrow().address);
-        api::write_ptr(emu, ApcState + get_apc_state_process_offset(emu), previous)?;
+        api::write_ptr(emu, ApcState.wrapping_add(get_apc_state_process_offset(emu)), previous)?;
         attach_process(emu, PROCESS);
         Ok(())
     }
@@ -1369,7 +1369,7 @@ impl Ntoskrnl {
     #[apihook("KeUnstackDetachProcess", argc = 1)]
     fn KeUnstackDetachProcess(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[ApcState] = argv else { unreachable!() };
-        let process = emu.read_ptr(ApcState + get_apc_state_process_offset(emu))?;
+        let process = emu.read_ptr(ApcState.wrapping_add(get_apc_state_process_offset(emu)))?;
         attach_process(emu, process);
         Ok(())
     }
@@ -2543,18 +2543,24 @@ impl Ntoskrnl {
             (encode_utf16(value.get_name()), value.get_type(), value.get_bytes(2))
         };
         let info_class = to_u32(KeyValueInformationClass);
-        let output = match info_class {
+        let (header_size, output) = match info_class {
             class::KeyValueBasicInformation => {
                 let mut basic = regdefs::KEY_VALUE_BASIC_INFORMATION::new(emu.ptr_size);
                 basic.Type = value_type;
                 basic.NameLength = name.len() as u32;
-                [basic.get_bytes(), name].concat()
+                (basic.sizeof(), [basic.get_bytes(), name].concat())
             }
             class::KeyValuePartialInformation => {
                 let mut partial = regdefs::KEY_VALUE_PARTIAL_INFORMATION::new(emu.ptr_size);
                 partial.Type = value_type;
                 partial.DataLength = data.len() as u32;
-                [partial.get_bytes(), data].concat()
+                (partial.sizeof(), [partial.get_bytes(), data].concat())
+            }
+            class::KeyValuePartialInformationAlign64 => {
+                let mut partial = regdefs::KEY_VALUE_PARTIAL_INFORMATION_ALIGN64::new(emu.ptr_size);
+                partial.Type = value_type;
+                partial.DataLength = data.len() as u32;
+                (partial.sizeof(), [partial.get_bytes(), data].concat())
             }
             class::KeyValueFullInformation | class::KeyValueFullInformationAlign64 => {
                 let mut full = regdefs::KEY_VALUE_FULL_INFORMATION::new(emu.ptr_size);
@@ -2571,16 +2577,17 @@ impl Ntoskrnl {
                     full.DataOffset = offset as u32;
                     padding.resize(offset - name_end, 0);
                 }
-                [full.get_bytes(), name, padding, data].concat()
+                (full.sizeof(), [full.get_bytes(), name, padding, data].concat())
             }
             _ => return Ok(ddk::STATUS_INVALID_PARAMETER),
         };
         api::write_dword(emu, ResultLength, output.len() as u32)?;
-        if output.len() as u64 > Length {
+        let length = to_u32(Length) as usize;
+        if length < header_size {
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
-        api::mem_write(emu, KeyValueInformation, &output)?;
-        Ok(ddk::STATUS_SUCCESS)
+        api::mem_write(emu, KeyValueInformation, &output[..output.len().min(length)])?;
+        Ok(if length < output.len() { ddk::STATUS_BUFFER_OVERFLOW } else { ddk::STATUS_SUCCESS })
     }
 
     // NTSTATUS ZwCreateKey(
@@ -2863,7 +2870,15 @@ impl Ntoskrnl {
     //     PLARGE_INTEGER MaximumSize, ULONG SectionPageProtection, ULONG AllocationAttributes, HANDLE FileHandle);
     #[apihook("ZwCreateSection", argc = 7)]
     pub fn ZwCreateSection(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
-        let &[SectionHandle, _, ObjectAttributes, MaximumSize, SectionPageProtection, _, FileHandle] = argv
+        let &[
+            SectionHandle,
+            _,
+            ObjectAttributes,
+            MaximumSize,
+            SectionPageProtection,
+            AllocationAttributes,
+            FileHandle,
+        ] = argv
         else {
             unreachable!()
         };
@@ -2873,7 +2888,7 @@ impl Ntoskrnl {
         let name = read_object_name(emu, ObjectAttributes)?;
         ctx.arg("ObjectAttributes").set_display(&name);
         let size = if MaximumSize != 0 { emu.read_u64(MaximumSize)? } else { 0 };
-        let protection = SectionPageProtection as u32;
+        let protection = (SectionPageProtection | AllocationAttributes) as u32;
         let handle = FileManager::file_create_mapping(emu, FileHandle, name, size, protection);
         let Some(handle) = handle else { return Ok(ddk::STATUS_INVALID_HANDLE) };
         api::write_ptr(emu, SectionHandle, handle)?;
@@ -2950,11 +2965,12 @@ impl Ntoskrnl {
         let PageProtection = PageProtection as u32;
 
         let offset = if SectionOffset != 0 { emu.read_u64(SectionOffset)? } else { 0 };
-        let mut size = if ViewSize != 0 { emu.read_ptr(ViewSize)? } else { 0 };
+        let size = if ViewSize != 0 { emu.read_ptr(ViewSize)? } else { 0 };
         let pref_address = emu.read_ptr(BaseAddress)?;
-        if pref_address % ALLOCATION_GRANULARITY != 0 {
-            return Ok(ddk::STATUS_MAPPED_ALIGNMENT);
-        }
+        let size = match FileManager::get_view_size(&section, offset, size, pref_address)? {
+            Ok(size) => size,
+            Err(status) => return Ok(status),
+        };
 
         let file = section.borrow().backed_file.clone();
         let mut data = Vec::new();
@@ -2962,13 +2978,8 @@ impl Ntoskrnl {
         if let Some(file) = file {
             data = file.borrow_mut().get_contents()?;
             data.drain(..data.len().min(usize::try_from(offset).unwrap_or(usize::MAX)));
-            if size != 0 {
-                data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
-            }
-            size = data.len() as u64;
+            data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
             file_name = winpath::basename(&file.borrow().path).replace('.', "_") + ".";
-        } else if size == 0 {
-            size = section.borrow().size.saturating_sub(offset);
         }
 
         let (base, size) = match kernel32::get_view_range(emu, size, pref_address) {

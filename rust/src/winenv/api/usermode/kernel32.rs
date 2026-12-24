@@ -938,26 +938,24 @@ fn map_view(emu: &mut WindowsEmulator, argv: &[u64], base_address: u64) -> Resul
     const TAG_PREFIX: &str = "api.MapViewOfFile";
     let &[hmap, access, offset_high, offset_low, bytes_to_map] = argv else { unreachable!() };
     let Some(mapping) = FileManager::get_mapping(emu, hmap) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
-    if base_address & 0xFFFF != 0 {
-        fail!(emu, ERROR_INVALID_ADDRESS, 0);
-    }
     let file = mapping.borrow().backed_file.clone();
-    let (mapping_size, prot) = (mapping.borrow().size, mapping.borrow().prot);
+    let prot = mapping.borrow().prot;
     let offset = combine_offset(offset_high, offset_low);
+    let mut size = match FileManager::get_view_size(&mapping, offset, bytes_to_map, base_address)? {
+        Ok(size) => size,
+        Err(ddk::STATUS_MAPPED_ALIGNMENT) => fail!(emu, ERROR_MAPPED_ALIGNMENT, 0),
+        Err(_) => fail!(emu, ERROR_ACCESS_DENIED, 0),
+    };
     // The guest changes only its own copy of an image view and of a FILE_MAP_COPY view.
     let is_image = file.is_some() && prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
     let is_copy = access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0;
 
     let mut data = Vec::new();
     let mut tag_name = String::new();
-    let mut size = if bytes_to_map != 0 { bytes_to_map } else { mapping_size.saturating_sub(offset) };
     if let Some(file) = file {
         data = file.borrow_mut().get_contents()?;
         data.drain(..data.len().min(usize::try_from(offset).unwrap_or(usize::MAX)));
-        if bytes_to_map != 0 {
-            data.truncate(usize::try_from(bytes_to_map).unwrap_or(usize::MAX));
-        }
-        size = data.len() as u64;
+        data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
         tag_name = format!(".{}", winpath::basename(&file.borrow().path).replace('.', "_"));
     }
     if is_image {
@@ -1358,15 +1356,6 @@ fn set_process_modified(thread: &Shared<Thread>) {
     }
 }
 
-/// Fill a range of memory with a byte.
-fn fill_memory(emu: &mut WindowsEmulator, address: u64, value: u8, size: u64) -> Result<()> {
-    // Do not allocate a buffer for a size that the guest gives and that no memory has.
-    let unmapped = get_first_unmapped(emu, address, size);
-    let is_mapped = unmapped == address && (size == 0 || emu.get_mem_region(address).is_some());
-    let size = if is_mapped { size } else { size.min(unmapped - address + 1) };
-    api::mem_write(emu, address, &vec![value; size as usize])
-}
-
 /// Get the object of a handle in the table of `process`.
 fn get_process_handle_object(
     emu: &WindowsEmulator,
@@ -1444,6 +1433,12 @@ fn get_short_name(name: &str) -> String {
     }
     short
 }
+
+const DATE_LONGDATE: u64 = 2;
+const TIME_NOMINUTESORSECONDS: u64 = 1;
+const TIME_NOSECONDS: u64 = 2;
+const TIME_NOTIMEMARKER: u64 = 4;
+const TIME_FORCE24HOURFORMAT: u64 = 8;
 
 /// Read the format of GetDateFormat or GetTimeFormat.
 fn read_time_format(
@@ -2559,7 +2554,7 @@ impl Kernel32 {
             let module = mods.iter().find(|module| is_match(&module.borrow().emu_path));
             module.map_or(0, |module| module.borrow().base)
         };
-        if lib.contains(['\\', '/']) {
+        let base = if lib.contains(['\\', '/']) {
             let mut path = lib.replace('/', "\\");
             if path.ends_with('.') {
                 path.pop();
@@ -2567,10 +2562,15 @@ impl Kernel32 {
                 path.push_str(".dll");
             }
             let path = path.to_lowercase();
-            return Ok(find(&|emu_path| emu_path.to_lowercase() == path));
+            find(&|emu_path| emu_path.to_lowercase() == path)
+        } else {
+            let sname = winemu::normalize_dll_name(winpath::file_stem(&lib)).to_lowercase();
+            find(&|emu_path| winpath::file_stem(emu_path).to_lowercase() == sname)
+        };
+        if base == 0 {
+            fail!(emu, ERROR_MOD_NOT_FOUND, 0);
         }
-        let sname = winemu::normalize_dll_name(winpath::file_stem(&lib)).to_lowercase();
-        Ok(find(&|emu_path| winpath::file_stem(emu_path).to_lowercase() == sname))
+        Ok(base)
     }
 
     #[apihook("GetProcAddress", argc = 2)]
@@ -2704,10 +2704,14 @@ impl Kernel32 {
         Ok(false)
     }
 
+    /// The APCs of the thread run later, so the result is never WAIT_IO_COMPLETION.
     #[apihook("SleepEx", argc = 2)]
-    fn SleepEx(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
+    fn SleepEx(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[dwMilliseconds, _bAlertable] = argv else { unreachable!() };
-        if dwMilliseconds != 0xFFFFFFFF { advance_clock(emu, dwMilliseconds) } else { Ok(()) }
+        if dwMilliseconds != 0xFFFFFFFF {
+            advance_clock(emu, dwMilliseconds)?;
+        }
+        Ok(0)
     }
 
     #[apihook("GlobalAlloc", argc = 2)]
@@ -2800,8 +2804,9 @@ impl Kernel32 {
         let cw = ctx.get_char_width();
         let s = emu.read_mem_string(lpString2, cw, 0)?;
         ctx.arg("lpString2").set_display(&s);
-        let length = iMaxLength as i32;
-        if length > 0 {
+        // Windows uses the length as an unsigned number.
+        let length = iMaxLength as u32;
+        if length != 0 {
             emu.write_mem_string(&(take_chars(&s, length as usize - 1) + "\0"), lpString1, cw)?;
         }
         Ok(lpString1)
@@ -3055,6 +3060,8 @@ impl Kernel32 {
         Ok(true)
     }
 
+    /// The path can stay different from Windows in three cases: a path without a root on a drive that is not the current
+    /// one, the name of a device such as `NUL`, and a component that ends with dots or spaces.
     #[apihook("GetFullPathName", argc = 4)]
     fn GetFullPathName(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[lpFileName, nBufferLength, lpBuffer, lpFilePart] = argv else { unreachable!() };
@@ -3063,12 +3070,19 @@ impl Kernel32 {
             return Ok(0);
         }
         let name = emu.read_mem_string(lpFileName, cw, 0)?;
-        let base_name = winpath::basename(&name);
-        let length = count_chars(&name);
+        if name.is_empty() {
+            return Ok(0);
+        }
+        let mut path = winpath::resolve(&emu.get_cd(), &name);
+        if name.ends_with(['\\', '/']) && !path.ends_with('\\') {
+            path.push('\\');
+        }
+        let base_name = winpath::basename(&path);
+        let length = count_chars(&path);
         if lpBuffer == 0 || nBufferLength < length + 1 {
             return Ok(length + 1);
         }
-        emu.write_mem_string(&name, lpBuffer, cw)?;
+        emu.write_mem_string(&path, lpBuffer, cw)?;
         if lpFilePart != 0 {
             let offset = (length - count_chars(base_name)) * cw as u64;
             let ptr = if base_name.is_empty() { 0 } else { lpBuffer.wrapping_add(offset) };
@@ -3525,11 +3539,13 @@ impl Kernel32 {
     #[apihook("UnmapViewOfFile", argc = 1)]
     fn UnmapViewOfFile(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[lpBaseAddress] = argv else { unreachable!() };
-        if emu.get_address_map(lpBaseAddress).is_none() {
-            fail!(emu, ERROR_INVALID_PARAMETER, false);
-        }
-        FileManager::remove_view(emu, lpBaseAddress)?;
-        emu.mem_free(lpBaseAddress)?;
+        let map = emu.get_address_map(lpBaseAddress).filter(|map| !map.borrow().free);
+        let base = map.map(|map| map.borrow().base).filter(|base| {
+            emu.fileman.get_mapping_from_addr(*base).is_some() || emu.get_mod_from_addr(*base).is_some()
+        });
+        let Some(base) = base else { fail!(emu, ERROR_INVALID_ADDRESS, false) };
+        FileManager::remove_view(emu, base)?;
+        emu.mem_free(base)?;
         fail!(emu, ERROR_SUCCESS, true)
     }
 
@@ -4650,7 +4666,6 @@ impl Kernel32 {
         Ok(true)
     }
 
-    /// The handler reads both times, but it does not compare them: each pair of times is equal.
     #[apihook("CompareFileTime", argc = 2)]
     fn CompareFileTime(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i32> {
         let &[lpFileTime1, lpFileTime2] = argv else { unreachable!() };
@@ -4934,7 +4949,7 @@ impl Kernel32 {
         if pFirmwareTableBuffer == 0 {
             return Ok(0x100);
         }
-        fill_memory(emu, pFirmwareTableBuffer, 1, BufferSize)?;
+        api::fill_memory(emu, pFirmwareTableBuffer, 1, BufferSize)?;
         Ok(BufferSize)
     }
 
@@ -5257,7 +5272,7 @@ impl Kernel32 {
     #[apihook("RtlZeroMemory", argc = 2)]
     fn RtlZeroMemory(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[Destination, Length] = argv else { unreachable!() };
-        fill_memory(emu, Destination, 0, Length)
+        api::fill_memory(emu, Destination, 0, Length)
     }
 
     #[apihook("RtlMoveMemory", argc = 3)]
@@ -5486,11 +5501,14 @@ impl Kernel32 {
         Ok(1)
     }
 
+    /// Each locale gives the formats of en-US. Without a format, the flags select the short or the long date.
     #[apihook("GetDateFormat", argc = 6)]
     fn GetDateFormat(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
-        let &[Locale, _dwFlags, lpDate, lpFormat, lpDateStr, cchDate] = argv else { unreachable!() };
+        let &[Locale, dwFlags, lpDate, lpFormat, lpDateStr, cchDate] = argv else { unreachable!() };
         ctx.arg("Locale").set_display(decode(&LCID::TABLE, Locale));
-        let format = read_time_format(emu, ctx, lpFormat, "MM/dd/yyyy")?;
+        let is_long = dwFlags & DATE_LONGDATE != 0;
+        let default = if is_long { "dddd, MMMM d, yyyy" } else { "M/d/yyyy" };
+        let format = read_time_format(emu, ctx, lpFormat, default)?;
         let date = if lpDate != 0 {
             let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
             emu.mem_cast(&mut st, lpDate).ok().and_then(|()| get_date(&st))
@@ -5548,11 +5566,19 @@ impl Kernel32 {
         }
     }
 
+    /// Each locale gives the formats of en-US. The flags have no effect on a format of the caller.
     #[apihook("GetTimeFormat", argc = 6)]
     fn GetTimeFormat(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
-        let &[Locale, _dwFlags, lpTime, lpFormat, lpTimeStr, cchTime] = argv else { unreachable!() };
+        let &[Locale, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime] = argv else { unreachable!() };
         ctx.arg("Locale").set_display(decode(&LCID::TABLE, Locale));
-        let format = read_time_format(emu, ctx, lpFormat, "hh:mm:ss")?;
+        let hour = if dwFlags & TIME_FORCE24HOURFORMAT != 0 { "H" } else { "h" };
+        let rest = match dwFlags {
+            flags if flags & TIME_NOMINUTESORSECONDS != 0 => "",
+            flags if flags & TIME_NOSECONDS != 0 => ":mm",
+            _ => ":mm:ss",
+        };
+        let marker = if dwFlags & TIME_NOTIMEMARKER != 0 { "" } else { " tt" };
+        let format = read_time_format(emu, ctx, lpFormat, &format!("{hour}{rest}{marker}"))?;
         let time = if lpTime != 0 {
             let mut st = k32defs::SYSTEMTIME::new(emu.get_ptr_size());
             emu.mem_cast(&mut st, lpTime)

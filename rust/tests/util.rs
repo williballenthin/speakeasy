@@ -9,7 +9,7 @@ use speakeasy::util::{
 
 #[test]
 fn a_path_joins_to_the_current_directory_as_in_windows() {
-    let resolve = |path| winpath::normalize(&winpath::join(r"C:\Users\me", path));
+    let resolve = |path| winpath::resolve(r"C:\Users\me", path);
     assert_eq!(resolve("a.txt"), r"C:\Users\me\a.txt");
     assert_eq!(resolve(r"..\.\you//b.txt"), r"C:\Users\you\b.txt");
     assert_eq!(resolve(r"..\..\..\x"), r"C:\x");
@@ -41,7 +41,8 @@ fn a_url_keeps_its_text() {
     let url = Url::parse("HTTP://user:pw@EVIL.example:8080/A b/%41.php?q=1#x");
     assert_eq!(url.scheme, "HTTP");
     assert_eq!(url.host, "EVIL.example");
-    assert_eq!(url.port, Some(8080));
+    assert_eq!(url.get_port(), Some(8080));
+    assert_eq!((url.user, url.password), (Some("user"), Some("pw")));
     assert_eq!(url.path, "/A b/%41.php");
     assert_eq!(url.extra_info, "?q=1#x");
 }
@@ -50,7 +51,7 @@ fn a_url_keeps_its_text() {
 fn a_url_can_have_no_path_or_an_unusual_host() {
     let get_parts = |url| {
         let url = Url::parse(url);
-        (url.host, url.port.or(url.get_default_port()), url.path, url.extra_info)
+        (url.host, url.get_port().or(url.get_default_port()), url.path, url.extra_info)
     };
     assert_eq!(get_parts("http://host"), ("host", Some(80), "", ""));
     assert_eq!(get_parts("https://host?x"), ("host", Some(443), "", "?x"));
@@ -59,6 +60,7 @@ fn a_url_can_have_no_path_or_an_unusual_host() {
     assert_eq!(get_parts("http://[::1]/"), ("[::1]", Some(80), "/", ""));
     assert_eq!(get_parts("http://[::1"), ("[::1", Some(80), "", ""));
     assert_eq!(get_parts(" ftp://0x7f.1/a\r\n"), ("0x7f.1", Some(21), "/a", ""));
+    assert_eq!(get_parts(r"C:\dir\x"), ("", None, r"C:\dir\x", ""));
     assert_eq!(get_parts("/index.php?u=http://x"), ("", None, "/index.php", "?u=http://x"));
 }
 
@@ -74,6 +76,8 @@ fn a_relative_url_combines_with_its_base() {
     assert_eq!(combine(base, "ftp://other/x"), "ftp://other/x");
     assert_eq!(combine(base, ""), base);
     assert_eq!(combine("http://host", "x"), "http://host/x");
+    assert_eq!(combine(r"C:\a\b", "c"), "c");
+    assert_eq!(combine("mailto:a@host", "c"), "c");
 }
 
 #[test]
@@ -111,6 +115,8 @@ fn printf_conversions_follow_the_c_runtime() {
     assert_eq!(get("#0", 8, None).format_unsigned(0xAB, 'X'), "0X0000AB");
     assert_eq!(get("#", 0, None).format_unsigned(8, 'o'), "010");
     assert_eq!(get("#", 0, None).format_unsigned(0, 'x'), "0");
+    assert_eq!(get("+", 3, Some(0)).format_signed(0), "  +");
+    assert_eq!(get("", 0, Some(0)).format_unsigned(0, 'x'), "");
     assert_eq!(get("", 6, Some(2)).format_str("héllo"), "    hé");
     assert_eq!(get("", 0, None).format_float(1234.5, 'e'), "1.234500e+03");
     assert_eq!(get("", 0, None).format_float(1e-5, 'g'), "1e-05");

@@ -78,7 +78,7 @@ pefile rejects some files with a malformed table and drops some export names tha
 
 The date and time pictures of `GetDateFormat` and `GetTimeFormat` follow Windows, and the years go up to 30827. The Python version knows only some of the pictures, and its years stop at 9999. A wildcard in a file name has only `*` and `?`, and brackets are normal characters. The name of a registry key is not a pattern.
 
-A URL needs no valid host or port. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote. The recorded HTTP request contains the query of the URL, which the Python version drops.
+A URL needs no valid host. `InternetCrackUrl`, `InternetOpenUrl` and the download functions take a URL such as `http://[::1`, for which the Python version raises an error. The path of a request keeps its `;` parameters. The report shows a URL with the letters, the escapes and the port that the guest wrote. An invalid port is an error of `InternetCrackUrl`, and `InternetOpenUrl` uses the default port in its place. The recorded HTTP request contains the query of the URL, which the Python version drops, and its path starts with `/`.
 
 The object of a driver has the name of its file, for example `\Driver\sample`. The Python version uses the whole path of the file.
 

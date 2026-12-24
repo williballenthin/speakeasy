@@ -23,7 +23,14 @@ use crate::{
     },
 };
 
+const ERROR_INTERNET_INVALID_URL: u32 = 12005;
 const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006;
+
+/// Set the last error and return FALSE.
+fn fail(emu: &mut WindowsEmulator, code: u32) -> Result<bool> {
+    emu.set_last_error(code)?;
+    Ok(false)
+}
 
 /// Read a string argument, and show it as the display of the argument `name`. A NULL pointer gives `None`.
 pub(crate) fn read_string_arg(
@@ -56,62 +63,76 @@ pub(crate) fn get_wininet<T: TryFrom<crate::windows::netman::NetObject>>(
 
 /// Split the URL at `address` into the URL_COMPONENTS at `components`.
 ///
-/// `is_path_with_extra_info` adds the extra info to the path if the caller does not ask for the extra info.
+/// WinHTTP accepts only HTTP and HTTPS, and has its own scheme numbers. WinINet adds the extra info to the path if the
+/// caller does not ask for the extra info.
 pub(crate) fn crack_url(
     emu: &mut WindowsEmulator,
     url: &str,
     address: u64,
     components: u64,
     char_width: usize,
-    is_path_with_extra_info: bool,
+    is_winhttp: bool,
 ) -> Result<bool> {
     let mut url_comp = inetdefs::URL_COMPONENTS::new(emu.ptr_size);
     emu.mem_cast(&mut url_comp, components)?;
 
     let parts = Url::parse(url);
-    if parts.scheme.eq_ignore_ascii_case("https") {
-        url_comp.nScheme = inetdefs::INTERNET_SCHEME_HTTPS;
-    } else if parts.scheme.eq_ignore_ascii_case("http") {
-        url_comp.nScheme = inetdefs::INTERNET_SCHEME_HTTP;
+    let scheme = match parts.scheme.to_ascii_lowercase().as_str() {
+        "http" if is_winhttp => inetdefs::WINHTTP_SCHEME_HTTP,
+        "https" if is_winhttp => inetdefs::WINHTTP_SCHEME_HTTPS,
+        "" => return fail(emu, ERROR_INTERNET_UNRECOGNIZED_SCHEME),
+        _ if is_winhttp => return fail(emu, ERROR_INTERNET_UNRECOGNIZED_SCHEME),
+        "ftp" => inetdefs::INTERNET_SCHEME_FTP,
+        "gopher" => inetdefs::INTERNET_SCHEME_GOPHER,
+        "http" => inetdefs::INTERNET_SCHEME_HTTP,
+        "https" => inetdefs::INTERNET_SCHEME_HTTPS,
+        "file" => inetdefs::INTERNET_SCHEME_FILE,
+        "news" => inetdefs::INTERNET_SCHEME_NEWS,
+        "mailto" => inetdefs::INTERNET_SCHEME_MAILTO,
+        _ => inetdefs::INTERNET_SCHEME_UNKNOWN,
+    };
+    if !parts.port.is_empty() && parts.get_port().is_none() {
+        return fail(emu, ERROR_INTERNET_INVALID_URL);
     }
-    url_comp.nPort = parts.port.or(parts.get_default_port()).unwrap_or(0);
-    let mut path = parts.path.to_owned();
-    if is_path_with_extra_info && url_comp.dwExtraInfoLength == 0 {
-        path += parts.extra_info;
+    url_comp.nScheme = scheme;
+    url_comp.nPort = parts.get_port().or(parts.get_default_port()).unwrap_or(0);
+    let get_offset = |part: &str| part.as_ptr() as usize - url.as_ptr() as usize;
+    let mut path = parts.path;
+    if !is_winhttp && url_comp.dwExtraInfoLength == 0 {
+        path = &url[get_offset(path)..get_offset(parts.extra_info) + parts.extra_info.len()];
     }
-    let get_offset = |part: &str| url[..part.as_ptr() as usize - url.as_ptr() as usize].chars().count();
-    let texts = [
-        (parts.scheme, get_offset(parts.scheme)),
-        (parts.host, get_offset(parts.host)),
-        (&path, get_offset(parts.path)),
-        (parts.extra_info, get_offset(parts.extra_info)),
+    let fields = [
+        (Some(parts.scheme), &mut url_comp.lpszScheme, &mut url_comp.dwSchemeLength),
+        (Some(parts.host), &mut url_comp.lpszHostName, &mut url_comp.dwHostNameLength),
+        (parts.user, &mut url_comp.lpszUserName, &mut url_comp.dwUserNameLength),
+        (parts.password, &mut url_comp.lpszPassword, &mut url_comp.dwPasswordLength),
+        (Some(path), &mut url_comp.lpszUrlPath, &mut url_comp.dwUrlPathLength),
+        (Some(parts.extra_info), &mut url_comp.lpszExtraInfo, &mut url_comp.dwExtraInfoLength),
     ];
-    for (index, (text, offset)) in texts.into_iter().enumerate() {
-        let (buffer, length) = match index {
-            0 => (&mut url_comp.lpszScheme, &mut url_comp.dwSchemeLength),
-            1 => (&mut url_comp.lpszHostName, &mut url_comp.dwHostNameLength),
-            2 => (&mut url_comp.lpszUrlPath, &mut url_comp.dwUrlPathLength),
-            _ => (&mut url_comp.lpszExtraInfo, &mut url_comp.dwExtraInfoLength),
-        };
+    let mut is_too_small = false;
+    for (text, buffer, length) in fields {
         if *length == 0 {
             continue;
         }
-        let count = text.chars().count();
+        let count = text.unwrap_or_default().chars().count() as u32;
         if *buffer != 0 {
-            if *length as usize <= count {
-                *length = count as u32 + 1;
-                api::write_cast(emu, components, &url_comp)?;
-                emu.set_last_error(windefs::ERROR_INSUFFICIENT_BUFFER)?;
-                return Ok(false);
+            if *length <= count {
+                *length = count + 1;
+                is_too_small = true;
+                break;
             }
-            emu.write_mem_string(text, *buffer, char_width)?;
-        } else {
-            *buffer = address.wrapping_add((offset * char_width) as u64);
+            emu.write_mem_string(text.unwrap_or_default(), *buffer, char_width)?;
+        } else if let Some(text) = text {
+            let offset = url[..get_offset(text)].chars().count() * char_width;
+            *buffer = address.wrapping_add(offset as u64);
         }
-        *length = count as u32;
+        *length = count;
     }
 
     api::write_cast(emu, components, &url_comp)?;
+    if is_too_small {
+        return fail(emu, windefs::ERROR_INSUFFICIENT_BUFFER);
+    }
     Ok(true)
 }
 
@@ -286,7 +307,7 @@ impl Wininet {
             return Ok(false);
         }
         let Some(url) = read_string_arg(emu, ctx, "lpszUrl", cw, lpszUrl)? else { return Ok(false) };
-        crack_url(emu, &url, lpszUrl, lpUrlComponents, cw, true)
+        crack_url(emu, &url, lpszUrl, lpUrlComponents, cw, false)
     }
 
     #[apihook("InternetSetOption", argc = 4, conv = arch::CALL_CONV_STDCALL)]
@@ -417,7 +438,7 @@ impl Wininet {
         let is_supported =
             ["http", "https", "ftp"].iter().any(|scheme| parts.scheme.eq_ignore_ascii_case(scheme));
         // INTERNET_INVALID_PORT_NUMBER, which is 0, stands for the default port.
-        let port = parts.port.filter(|port| *port != 0).or(parts.get_default_port());
+        let port = parts.get_port().filter(|port| *port != 0).or(parts.get_default_port());
         let Some(port) = port.filter(|_| is_supported && !parts.host.is_empty()) else {
             emu.set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME)?;
             return Ok(0);

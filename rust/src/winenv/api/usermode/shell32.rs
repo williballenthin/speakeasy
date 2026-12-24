@@ -344,16 +344,20 @@ impl Shell32 {
         Ok(windefs::S_OK)
     }
 
+    /// An empty command line gives the path of the program.
     #[apihook("CommandLineToArgv", argc = 2)]
     fn CommandLineToArgv(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let &[lpCmdLine, pNumArgs] = argv else { unreachable!() };
         let cw = ctx.get_char_width();
         let cl = emu.read_mem_string(lpCmdLine, cw, 0)?;
         let ptrsize = emu.ptr_size;
-        let split = split_command_line(&cl);
+        let split = match emu.get_current_process() {
+            Some(process) if cl.is_empty() => vec![process.borrow().path.clone()],
+            _ => split_command_line(&cl),
+        };
 
         let array_size = (split.len() + 1) * ptrsize;
-        let size = array_size + cl.chars().count() * cw + split.len() * cw;
+        let size = array_size + split.iter().map(|arg| arg.chars().count() + 1).sum::<usize>() * cw;
         let buf = emu.heap_alloc(size as u64, "CommandLineToArgv")?;
         let mut strs = buf + array_size as u64;
         for (i, arg) in split.iter().enumerate() {

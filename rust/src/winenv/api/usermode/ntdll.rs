@@ -5,10 +5,8 @@ use speakeasy_macros::api_handler;
 
 use super::kernel32;
 use crate::{
-    common::InvalidAccess,
     emu_struct::EmuStruct,
-    errors::{EmuError, Result},
-    memmgr::PAGE_SIZE,
+    errors::Result,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
     shared::Shared,
@@ -16,7 +14,7 @@ use crate::{
     windows::{
         api_registry::SymbolRef,
         common::normalize_dll_name,
-        guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult, get_first_unmapped},
+        guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult},
         objman::Process,
         seh,
         winemu::WindowsEmulator,
@@ -364,17 +362,7 @@ impl Ntdll {
     #[apihook("RtlZeroMemory", argc = 2)]
     pub fn RtlZeroMemory(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[Destination, Length] = argv else { unreachable!() };
-        // Do not allocate a buffer for a size that no memory has.
-        let is_mapped = emu.get_mem_region(Destination).is_some()
-            && get_first_unmapped(emu, Destination, Length) == Destination;
-        if Length > PAGE_SIZE && !is_mapped {
-            return Err(EmuError::Memory {
-                access: InvalidAccess::Write,
-                address: Destination,
-                size: Length,
-            });
-        }
-        api::mem_write(emu, Destination, &vec![0; Length as usize])
+        api::fill_memory(emu, Destination, 0, Length)
     }
 
     // void RtlMoveMemory(void *Destination, const void *Source, size_t Length);

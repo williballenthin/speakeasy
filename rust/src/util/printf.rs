@@ -32,6 +32,8 @@ impl Conversion<'_> {
     }
 
     fn format_digits(&self, prefix: &str, digits: &str) -> String {
+        // The value 0 with the precision 0 has no digits.
+        let digits = if digits == "0" && self.precision == Some(0) { "" } else { digits };
         let size = self.precision.unwrap_or(0);
         self.pad_number(prefix, &format!("{digits:0>size$}"), self.precision.is_none())
     }

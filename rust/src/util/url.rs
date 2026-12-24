@@ -8,8 +8,10 @@ pub struct Url<'a> {
     pub scheme: &'a str,
     /// The host, with the brackets of an IPv6 address.
     pub host: &'a str,
-    /// The port, if the URL has a valid one.
-    pub port: Option<u16>,
+    /// The text of the port. It can be empty or invalid.
+    pub port: &'a str,
+    pub user: Option<&'a str>,
+    pub password: Option<&'a str>,
     pub path: &'a str,
     /// The query and the fragment, with the `?` or `#` at the start.
     pub extra_info: &'a str,
@@ -19,7 +21,9 @@ pub struct Url<'a> {
 fn split(url: &str) -> [&str; 4] {
     let url = url.trim();
     let is_scheme = |text: &str| {
-        text.starts_with(|c: char| c.is_ascii_alphabetic())
+        // A single letter is the drive of a path.
+        text.len() > 1
+            && text.starts_with(|c: char| c.is_ascii_alphabetic())
             && text.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
     };
     let (scheme, rest) =
@@ -35,13 +39,21 @@ fn split(url: &str) -> [&str; 4] {
 impl<'a> Url<'a> {
     pub fn parse(url: &'a str) -> Self {
         let [scheme, authority, path, extra_info] = split(url);
-        let address = authority.rsplit_once('@').map_or(authority, |(_, address)| address);
+        let (credentials, address) =
+            authority.rsplit_once('@').map_or((None, authority), |(user, address)| (Some(user), address));
+        let user = credentials.map(|text| text.split_once(':').map_or(text, |(user, _)| user));
+        let password = credentials.and_then(|text| text.split_once(':')).map(|(_, password)| password);
         let (host, port) = match address.rsplit_once(':') {
             // A colon in brackets is a part of an IPv6 address.
-            Some((host, port)) if host.starts_with('[') == host.ends_with(']') => (host, port.parse().ok()),
-            _ => (address, None),
+            Some((host, port)) if host.starts_with('[') == host.ends_with(']') => (host, port),
+            _ => address.split_at(address.len()),
         };
-        Self { scheme, host, port, path, extra_info }
+        Self { scheme, host, port, user, password, path, extra_info }
+    }
+
+    /// Get the port, if the URL has a valid one.
+    pub fn get_port(&self) -> Option<u16> {
+        self.port.parse().ok()
     }
 
     pub fn get_default_port(&self) -> Option<u16> {
@@ -54,7 +66,7 @@ impl<'a> Url<'a> {
     }
 }
 
-/// Resolve a URL against a base URL.
+/// Resolve a URL against a base URL. A base without a host and a root, such as a `mailto:` URL or a path, has no effect.
 pub fn combine(base: &str, relative: &str) -> String {
     let (base, relative) = (base.trim(), relative.trim());
     let [scheme, _, path, extra_info] = split(relative);
@@ -62,7 +74,7 @@ pub fn combine(base: &str, relative: &str) -> String {
         return base.to_owned();
     }
     let [base_scheme, base_authority, base_path, base_extra_info] = split(base);
-    if !scheme.is_empty() || base.is_empty() {
+    if !scheme.is_empty() || base_authority.is_empty() && !base_path.starts_with('/') {
         return relative.to_owned();
     }
     if relative.starts_with("//") {
@@ -76,7 +88,6 @@ pub fn combine(base: &str, relative: &str) -> String {
     let directory = match base_path.rfind('/') {
         _ if path.starts_with('/') => "",
         Some(slash) => &base_path[..=slash],
-        None if base_authority.is_empty() => "",
         None => "/",
     };
     format!("{origin}{}{extra_info}", resolve_dot_segments(&format!("{directory}{path}")))

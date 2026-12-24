@@ -9,7 +9,7 @@ use regex::{Captures, Regex};
 
 use crate::{
     bail,
-    common::{PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
+    common::{InvalidAccess, PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
@@ -21,7 +21,7 @@ use crate::{
     util::printf::{Conversion, format_hex_float},
     windows::{
         fileman::{File, FileManager},
-        guest_callbacks::{Coroutine, HandlerFuture, HandlerResult},
+        guest_callbacks::{Coroutine, HandlerFuture, HandlerResult, get_first_unmapped},
         loaders::get_prot_string,
         objman::Process,
         regman::RegistryManager,
@@ -661,6 +661,19 @@ pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result
         FileManager::write_view(emu, base, address - base, data)?;
     }
     emu.mem_write(address, data)
+}
+
+/// Fill a range of guest memory with a byte.
+///
+/// # Errors
+/// `Memory`: if the range is not mapped. The function checks a large range before it allocates the data.
+pub fn fill_memory(emu: &mut WindowsEmulator, address: u64, value: u8, size: u64) -> Result<()> {
+    let is_mapped =
+        emu.get_mem_region(address).is_some() && get_first_unmapped(emu, address, size) == address;
+    if size > PAGE_SIZE && !is_mapped {
+        return Err(EmuError::Memory { access: InvalidAccess::Write, address, size });
+    }
+    mem_write(emu, address, &vec![value; size as usize])
 }
 
 pub fn write_back(emu: &mut WindowsEmulator, address: u64, object: &impl EmuStruct) -> Result<()> {

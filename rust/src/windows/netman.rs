@@ -201,7 +201,7 @@ pub struct WininetRequest {
     pub handle: u64,
     /// The verb in lower case.
     pub verb: String,
-    /// The path of the object name, without the query and the fragment.
+    /// The path of the object name, without the query and the fragment. It starts with `/` or `*`.
     pub path: String,
     /// The query of the object name with the `?` at the start, or an empty text.
     pub query: String,
@@ -466,11 +466,12 @@ impl NetworkManager {
     ) -> Shared<WininetRequest> {
         let RequestParams { verb, objname, ver, referrer, accept_types, flags, ctx } = params;
         let url = Url::parse(objname.as_deref().unwrap_or_default());
+        let slash = if url.path.starts_with(['/', '*']) { "" } else { "/" };
         let query = url.extra_info.split('#').next().unwrap_or_default();
         let request = Shared::new(WininetRequest {
             handle: 0,
             verb: verb.filter(|verb| !verb.is_empty()).map_or("get".to_string(), |verb| verb.to_lowercase()),
-            path: url.path.to_owned(),
+            path: format!("{slash}{}", url.path),
             query: query.to_owned(),
             session: session.clone(),
             ver: ver.filter(|ver| !ver.is_empty()).unwrap_or_else(|| "HTTP/1.1".to_string()),

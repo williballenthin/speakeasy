@@ -4,7 +4,12 @@
 //! `overrides.json` has the results that follow Windows where the Python version does not: for a scenario, the results by
 //! step and the events. `UPDATE_OVERRIDES=1 cargo test --test handlers` writes the current differences to the file.
 //! Review each change of the file.
-use std::{collections::BTreeMap, env, fs, path::Path, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,41 +131,164 @@ fn the_handlers_give_the_expected_results() {
     assert!(differences.is_empty(), "{} scenarios differ\n{}", differences.len(), differences.join("\n"));
 }
 
-/// Format 2026-03-05 (a Thursday) 00:07:09 with GetDateFormat or GetTimeFormat, and get the text or the last error.
-fn format_time(function: &str, format: &str) -> Result<String, u64> {
-    let time: String =
-        [2026_u16, 3, 4, 5, 0, 7, 9, 0].iter().map(|field| format!("{:04x}", field.swap_bytes())).collect();
-    let format: String = format.bytes().chain([0]).map(|byte| format!("{byte:02x}")).collect();
-    let scenario = json!({
-        "sample": "argv_test_x86.exe",
-        "steps": [
-            ["alloc", "time", time],
-            ["alloc", "format", format],
-            ["alloc", "out", "ff".repeat(100)],
-            ["call", "r", function, [0x409, 0, "time", "format", "out", 100]],
-        ],
-    });
+static PROGRAM: LazyLock<PathBuf> = LazyLock::new(|| {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("argv_test_x86.exe");
     fs::write(&path, fixtures::read_program("argv_test_x86.exe")).unwrap();
-    let (results, _) = session::run_scenario(&scenario, path.to_str().unwrap());
-    let result = &results[0].1;
-    if result["return"] == 0 {
-        return Err(result["last_error"].as_u64().unwrap());
-    }
-    let bytes = result["memory"]["out"].as_str().unwrap().as_bytes().chunks(2);
+    path
+});
+
+/// Run the steps of one scenario, and get the results of the steps.
+fn run_steps(steps: Value) -> Vec<Value> {
+    let scenario = json!({ "sample": "argv_test_x86.exe", "steps": steps });
+    let (results, _) = session::run_scenario(&scenario, PROGRAM.to_str().unwrap());
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Get the hex digits of a string with its terminator.
+fn encode_text(text: &str) -> String {
+    text.bytes().chain([0]).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Get the string at the start of a memory block that a call changed.
+fn read_text(result: &Value, block: &str) -> String {
+    let bytes = result["memory"][block].as_str().unwrap().as_bytes().chunks(2);
     let bytes = bytes.map(|digits| u8::from_str_radix(str::from_utf8(digits).unwrap(), 16).unwrap());
-    Ok(String::from_utf8(bytes.take_while(|byte| *byte != 0).collect()).unwrap())
+    String::from_utf8(bytes.take_while(|byte| *byte != 0).collect()).unwrap()
+}
+
+/// Format 2026-03-05 (a Thursday) 13:07:09 with GetDateFormat or GetTimeFormat.
+fn format_time(function: &str, flags: u32, format: Option<&str>) -> String {
+    let time: String =
+        [2026_u16, 3, 4, 5, 13, 7, 9, 0].iter().map(|field| format!("{:04x}", field.swap_bytes())).collect();
+    let format_address = if format.is_some() { json!("format") } else { json!(0) };
+    let results = run_steps(json!([
+        ["alloc", "time", time],
+        ["alloc", "format", encode_text(format.unwrap_or_default())],
+        ["alloc", "out", "ff".repeat(100)],
+        ["call", "r", function, [0x409, flags, "time", format_address, "out", 100]],
+    ]));
+    read_text(&results[0], "out")
 }
 
 #[test]
 fn the_date_and_time_pictures_are_the_ones_of_windows() {
-    let format_date = |format| format_time("kernel32!GetDateFormatA", format).unwrap();
+    let format_date = |format| format_time("kernel32!GetDateFormatA", 0, Some(format));
     assert_eq!(format_date("d/dd/ddd/dddd"), "5/05/Thu/Thursday");
     assert_eq!(format_date("M/MM/MMM/MMMM"), "3/03/Mar/March");
     assert_eq!(format_date("y yy yyyy"), "26 26 2026");
     assert_eq!(format_date("'day' d 'o''clock' %Y HH"), "day 5 o'clock %Y HH");
-    let format_clock = |format| format_time("kernel32!GetTimeFormatA", format).unwrap();
-    assert_eq!(format_clock("h:m:s t"), "12:7:9 A");
-    assert_eq!(format_clock("hh:mm:ss tt"), "12:07:09 AM");
-    assert_eq!(format_clock("H HH 'h' yyyy"), "0 00 h yyyy");
+    let format_clock = |format| format_time("kernel32!GetTimeFormatA", 0, Some(format));
+    assert_eq!(format_clock("h:m:s t"), "1:7:9 P");
+    assert_eq!(format_clock("hh:mm:ss tt"), "01:07:09 PM");
+    assert_eq!(format_clock("H HH 'h' yyyy"), "13 13 h yyyy");
+}
+
+#[test]
+fn the_flags_select_the_date_and_time_format() {
+    let format_date = |flags| format_time("kernel32!GetDateFormatA", flags, None);
+    assert_eq!(format_date(0), "3/5/2026");
+    assert_eq!(format_date(2), "Thursday, March 5, 2026");
+    let format_clock = |flags| format_time("kernel32!GetTimeFormatA", flags, None);
+    assert_eq!(format_clock(0), "1:07:09 PM");
+    assert_eq!(format_clock(1), "1 PM");
+    assert_eq!(format_clock(2), "1:07 PM");
+    assert_eq!(format_clock(4 | 8), "13:07:09");
+}
+
+#[test]
+fn strftime_accepts_only_the_directives_of_the_crt() {
+    let tm = "05000000040000000300000002000000000000007c000000020000000100000000000000";
+    let format = |format: &str| {
+        let results = run_steps(json!([
+            ["alloc", "tm", tm],
+            ["alloc", "format", encode_text(format)],
+            ["alloc", "out", "ff".repeat(100)],
+            ["call", "r", "msvcrt!strftime", ["out", 100, "format", "tm"]],
+        ]));
+        (results[0]["return"] != 0).then(|| read_text(&results[0], "out"))
+    };
+    assert_eq!(format("%F %T%n%e").unwrap(), "2024-01-02 03:04:05\n 2");
+    assert_eq!(format("%#d.%#m").unwrap(), "2.1");
+    assert_eq!(format("%#x").unwrap(), "Tuesday, January 02, 2024");
+    for invalid in ["%s", "%k", "%-d", "%.3f", "%:z", "%"] {
+        assert_eq!(format(invalid), None, "{invalid}");
+    }
+}
+
+#[test]
+fn a_view_has_a_valid_range_of_its_section() {
+    let map = |function: &str, offset, size, base: &[u32]| {
+        let args: Vec<Value> = [json!("m"), json!(4), json!(0), json!(offset), json!(size)]
+            .into_iter()
+            .chain(base.iter().map(|base| json!(base)))
+            .collect();
+        let results = run_steps(json!([
+            ["call", "m", "kernel32!CreateFileMappingA", [0xffff_ffff_u32, 0, 4, 0, 0x12345, 0]],
+            ["call", "v", function, args],
+        ]));
+        (results[1]["return"] != 0).then_some(()).ok_or(results[1]["last_error"].as_u64().unwrap())
+    };
+    const MAP: &str = "kernel32!MapViewOfFile";
+    assert_eq!(map(MAP, 0x10000, 0, &[]), Ok(()));
+    assert_eq!(map(MAP, 0, 0x13000, &[]), Ok(()));
+    assert_eq!(map(MAP, 0x1000, 0, &[]), Err(1132));
+    assert_eq!(map(MAP, 0x20000, 0, &[]), Err(5));
+    assert_eq!(map(MAP, 0x10000, 0x4000, &[]), Err(5));
+    assert_eq!(map("kernel32!MapViewOfFileEx", 0, 0, &[0x3000_1000]), Err(1132));
+}
+
+#[test]
+fn a_service_exists_from_its_creation_to_its_deletion() {
+    let results = run_steps(json!([
+        ["alloc", "name", encode_text("svc")],
+        ["call", "h", "advapi32!OpenServiceA", [1, "name", 0]],
+        ["call", "h", "advapi32!CreateServiceA", [1, "name", "name", 0, 16, 2, 1, "name", 0, 0, 0, 0, 0]],
+        ["call", "o", "advapi32!OpenServiceA", [1, "name", 0]],
+        ["call", "r", "advapi32!DeleteService", ["o"]],
+        ["call", "r", "advapi32!DeleteService", ["h"]],
+        ["call", "r", "advapi32!CloseServiceHandle", ["h"]],
+        ["call", "r", "advapi32!DeleteService", ["h"]],
+        ["call", "r", "advapi32!OpenServiceA", [1, "name", 0]],
+    ]));
+    let get_error = |index: usize| {
+        let result: &Value = &results[index];
+        (result["return"] == 0).then(|| result["last_error"].as_u64().unwrap())
+    };
+    let errors: Vec<_> = (0..results.len()).map(get_error).collect();
+    assert_eq!(errors, [Some(1060), None, None, None, Some(1072), None, Some(6), Some(1060)]);
+}
+
+#[test]
+fn a_cracked_url_has_its_scheme_and_its_credentials() {
+    // URL_COMPONENTS that asks for the address and the length of each part.
+    let fields = [60, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1];
+    let components: String = fields.iter().map(|field: &u32| format!("{:08x}", field.swap_bytes())).collect();
+    let crack = |function: &str, url: &str| {
+        let url = if function.starts_with("winhttp") {
+            url.bytes().chain([0]).map(|byte| format!("{byte:02x}00")).collect()
+        } else {
+            encode_text(url)
+        };
+        let results = run_steps(json!([
+            ["alloc", "url", url],
+            ["alloc", "parts", components],
+            ["call", "r", function, ["url", 0, 0, "parts"]],
+        ]));
+        if results[0]["return"] == 0 {
+            return Err(results[0]["last_error"].as_u64().unwrap());
+        }
+        let parts = results[0]["memory"]["parts"].as_str().unwrap();
+        let read =
+            |index: usize| u32::from_str_radix(&parts[8 * index..][..8], 16).map(u32::swap_bytes).unwrap();
+        // The scheme, and the lengths of the host, the user name, the password, the path and the extra info.
+        Ok([3, 5, 8, 10, 12, 14].map(read))
+    };
+    const WININET: &str = "wininet!InternetCrackUrlA";
+    const WINHTTP: &str = "winhttp!WinHttpCrackUrl";
+    assert_eq!(crack(WININET, "ftp://user:pw@host:99/a?b#c"), Ok([1, 4, 4, 2, 2, 4]));
+    assert_eq!(crack(WININET, "https://host"), Ok([4, 4, 0, 0, 0, 0]));
+    assert_eq!(crack(WINHTTP, "https://host"), Ok([2, 4, 0, 0, 0, 0]));
+    assert_eq!(crack(WINHTTP, "ftp://host"), Err(12006));
+    assert_eq!(crack(WININET, r"C:\path"), Err(12006));
+    assert_eq!(crack(WININET, "http://host:99999/"), Err(12005));
 }

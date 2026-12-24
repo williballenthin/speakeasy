@@ -62,7 +62,7 @@ fn get_hash_algorithm(algid: u64) -> Option<(&'static str, HashAlgorithm)> {
 struct AdvApi32State {
     /// The hash states of MD5Init, by the address of the MD5_CTX.
     md5_contexts: HashMap<u64, Hasher>,
-    /// The registry paths of the open services, by handle.
+    /// The names of the open services, by handle.
     services: HashMap<u64, String>,
 }
 
@@ -142,6 +142,14 @@ const PRIVILEGE_NAMES: &[&str] = &[
 
 fn get_service_path(name: &str) -> String {
     format!("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{name}")
+}
+
+/// Test if a service is one of EnumServicesStatus or has a registry key, and the guest did not delete it.
+fn has_service(emu: &WindowsEmulator, name: &str) -> bool {
+    let path = get_service_path(name).to_lowercase();
+    !emu.regman.deleted_paths.contains(&path)
+        && (adv32defs::EMULATED_SERVICES.iter().any(|(known, ..)| known.eq_ignore_ascii_case(name))
+            || emu.regman.get_key_paths().iter().any(|known| known.to_lowercase() == path))
 }
 
 /// Set the last error and return 0.
@@ -859,7 +867,7 @@ impl AdvApi32 {
         }
 
         let hSvc = emu.mem_map(8, MapOptions::default())?;
-        state::get_state::<AdvApi32State>(emu).services.insert(hSvc, path);
+        state::get_state::<AdvApi32State>(emu).services.insert(hSvc, sname);
         emu.set_last_error(windefs::ERROR_SUCCESS)?;
         Ok(hSvc)
     }
@@ -939,10 +947,10 @@ impl AdvApi32 {
     }
 
     // BOOL CloseServiceHandle(SC_HANDLE hSCObject);
-    /// Speakeasy does not model the state of services, so it does not free the handle. A free with mem_free would free
-    /// any guest allocation that contains the value.
+    /// The handler accepts each value, and keeps the memory that CreateService gives as the handle.
     #[apihook("CloseServiceHandle", argc = 1)]
-    fn CloseServiceHandle(emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+    fn CloseServiceHandle(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+        state::get_state::<AdvApi32State>(emu).services.remove(&argv[0]);
         succeed(emu)
     }
 
@@ -1228,9 +1236,14 @@ impl AdvApi32 {
 
     // BOOL AdjustTokenPrivileges(HANDLE TokenHandle, BOOL DisableAllPrivileges, PTOKEN_PRIVILEGES NewState,
     //     DWORD BufferLength, PTOKEN_PRIVILEGES PreviousState, PDWORD ReturnLength);
+    /// The token has each privilege, so the last error is never ERROR_NOT_ALL_ASSIGNED. The handler does not write
+    /// PreviousState and ReturnLength.
     #[apihook("AdjustTokenPrivileges", argc = 6)]
-    fn AdjustTokenPrivileges(_emu: &mut WindowsEmulator, _argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
-        Ok(true)
+    fn AdjustTokenPrivileges(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+        if emu.get_handle_object::<Shared<Token>>(argv[0]).is_none() {
+            return fail(emu, windefs::ERROR_INVALID_HANDLE);
+        }
+        succeed(emu)
     }
 
     // BOOL GetTokenInformation(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS TokenInformationClass,
@@ -1903,12 +1916,17 @@ impl AdvApi32 {
     }
 
     // SC_HANDLE OpenService(SC_HANDLE hSCManager, LPCTSTR lpServiceName, DWORD dwDesiredAccess);
+    /// The known services are those of EnumServicesStatus and those with a registry key, for example in the config.
     #[apihook("OpenService", argc = 3)]
     fn OpenService(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u64> {
         let svcname = emu.read_mem_string(argv[1], ctx.get_char_width(), 0)?;
         ctx.arg("lpServiceName").set_display(&svcname);
+        if !has_service(emu, &svcname) {
+            emu.set_last_error(windefs::ERROR_SERVICE_DOES_NOT_EXIST)?;
+            return Ok(0);
+        }
         let hSvc = emu.handle_allocator.allocate_handle();
-        state::get_state::<AdvApi32State>(emu).services.insert(hSvc, get_service_path(&svcname));
+        state::get_state::<AdvApi32State>(emu).services.insert(hSvc, svcname);
         Ok(hSvc)
     }
 
@@ -1916,10 +1934,13 @@ impl AdvApi32 {
     /// The registry key of the service goes at once, also when the service runs or has other open handles.
     #[apihook("DeleteService", argc = 1)]
     fn DeleteService(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
-        let Some(path) = state::get_state::<AdvApi32State>(emu).services.get(&argv[0]).cloned() else {
+        let Some(name) = state::get_state::<AdvApi32State>(emu).services.get(&argv[0]).cloned() else {
             return fail(emu, windefs::ERROR_INVALID_HANDLE);
         };
-        emu.regman.remove_key(&path);
+        if !has_service(emu, &name) {
+            return fail(emu, windefs::ERROR_SERVICE_MARKED_FOR_DELETE);
+        }
+        emu.regman.remove_key(&get_service_path(&name));
         Ok(1)
     }
 }

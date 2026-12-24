@@ -23,6 +23,12 @@ pub const INTERNET_SCHEME_FTP: u32 = 1;
 pub const INTERNET_SCHEME_GOPHER: u32 = 2;
 pub const INTERNET_SCHEME_HTTP: u32 = 3;
 pub const INTERNET_SCHEME_HTTPS: u32 = 4;
+pub const INTERNET_SCHEME_FILE: u32 = 5;
+pub const INTERNET_SCHEME_NEWS: u32 = 6;
+pub const INTERNET_SCHEME_MAILTO: u32 = 7;
+/// winhttp.h gives its own values to the names INTERNET_SCHEME_HTTP and INTERNET_SCHEME_HTTPS.
+pub const WINHTTP_SCHEME_HTTP: u32 = 1;
+pub const WINHTTP_SCHEME_HTTPS: u32 = 2;
 
 pub const HTTP_STATUS_OK: &str = "200";
 
