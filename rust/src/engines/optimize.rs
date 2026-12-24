@@ -10,6 +10,7 @@ use icicle_cpu::{
     lifter::{Block, BlockExit, Target},
 };
 use pcode::{Instruction, Op, PcodeLabel, RAM_SPACE, Value, VarId, VarNode};
+use rustc_hash::FxHashMap;
 
 /// Runs one operation with constant inputs.
 #[derive(Default)]
@@ -121,7 +122,7 @@ pub struct Simplifier {
     definitions: VariableTable<Definition>,
 }
 
-fn truncate(value: u64, size: u8) -> u64 {
+pub fn truncate(value: u64, size: u8) -> u64 {
     if size >= 8 { value } else { value & ((1 << (8 * size)) - 1) }
 }
 
@@ -280,6 +281,104 @@ fn simplify(op: Instruction) -> Instruction {
     match result {
         Some(value) if value.size() == size => op.output.copy_from(value),
         _ => op,
+    }
+}
+
+/// Whether the guest can stop at an operation of an instruction that changes registers.
+pub fn can_fail(op: &Instruction) -> bool {
+    matches!(
+        op.op,
+        Op::Load(_) | Op::Store(_) | Op::IntDiv | Op::IntSignedDiv | Op::IntRem | Op::IntSignedRem
+    )
+}
+
+/// Get the variables that an operation reads.
+fn get_sources(op: &Instruction) -> impl Iterator<Item = VarId> {
+    let condition = if let Op::Select(condition) = op.op { Some(condition) } else { None };
+    let sources = op.inputs.get().into_iter().filter_map(|input| match input {
+        Value::Var(var) if var != VarNode::NONE => Some(var.id),
+        _ => None,
+    });
+    sources.chain(condition)
+}
+
+/// Move operations after the last operation of their instruction that can fail, if the result stays the same.
+///
+/// If the instruction then has no changed register when it fails, it needs no copies of the registers.
+pub fn sink_writes(ops: &mut [Instruction]) {
+    let mut kept = Vec::new();
+    let mut moved = Vec::new();
+    let mut reads: Vec<VarId> = Vec::new();
+    let mut writes: Vec<VarId> = Vec::new();
+    for ops in ops.chunk_by_mut(|_, next| next.op != Op::InstructionMarker) {
+        let Some(last) = ops.iter().rposition(can_fail) else { continue };
+        reads.clear();
+        writes.clear();
+        let mut is_fixed = false;
+        for op in ops[..=last].iter().rev() {
+            let output = op.output.id;
+            let can_move = !is_fixed
+                && !op.op.has_side_effects()
+                && !can_fail(op)
+                && !reads.contains(&output)
+                && !writes.contains(&output)
+                && get_sources(op).all(|source| !writes.contains(&source));
+            if can_move {
+                moved.push(*op);
+                continue;
+            }
+            is_fixed |= op.op.has_side_effects() && !can_fail(op);
+            reads.extend(get_sources(op));
+            writes.push(output);
+            kept.push(*op);
+        }
+        for (op, new) in ops.iter_mut().zip(kept.drain(..).rev().chain(moved.drain(..).rev())) {
+            *op = new;
+        }
+    }
+}
+
+/// Finds values in a block that have a constant distance from each other.
+#[derive(Default)]
+pub struct DistanceTable {
+    /// The number of a value, and the distance of the variable from it.
+    values: FxHashMap<VarNode, (usize, u64)>,
+    value_count: usize,
+}
+
+impl DistanceTable {
+    /// Get the number of a value, and the distance of the input from this value.
+    pub fn resolve(&mut self, input: Value) -> (usize, u64) {
+        match input {
+            Value::Const(value, _) => (0, value),
+            Value::Var(var) => *self.values.entry(var).or_insert_with(|| {
+                self.value_count += 1;
+                (self.value_count, 0)
+            }),
+        }
+    }
+
+    /// Follow an operation of the block.
+    pub fn update(&mut self, op: &Instruction) {
+        let output = op.output;
+        let size = output.size;
+        let result = match (op.op, op.inputs.get()) {
+            (Op::Copy, [value, _]) => Some((value, 0)),
+            (Op::IntAdd, [value, Value::Const(offset, _)]) => Some((value, offset)),
+            (Op::IntSub, [value, Value::Const(offset, _)]) => Some((value, offset.wrapping_neg())),
+            _ => None,
+        };
+        let result = result.filter(|(value, _)| value.size() == size).map(|(value, offset)| {
+            let (number, distance) = self.resolve(value);
+            (number, truncate(distance.wrapping_add(offset), size))
+        });
+        if matches!(op.op, Op::PcodeOp(_) | Op::Hook(_) | Op::HookIf(_)) {
+            self.values.clear();
+        }
+        self.values.retain(|var, _| var.id != output.id);
+        if let Some(result) = result {
+            self.values.insert(output, result);
+        }
     }
 }
 

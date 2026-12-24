@@ -569,6 +569,87 @@ fn counts_the_accesses_of_a_page_or_of_an_address() {
     }
 }
 
+/// The JIT compiles the code of a loop into one function when the loop runs long enough, and drops the function when the
+/// loop changes its own code.
+#[test]
+fn gives_the_same_results_and_counts_for_a_long_loop_in_each_tier() {
+    // 1: push ecx; call f; xor edx, eax; call f; mov eax, g; call eax; test cx, cx; jnz 2f; inc byte [h + 2]
+    // 2: pop ecx; dec ecx; jnz 1b; hlt
+    // f: add ebx, [esp]; cmp bl, 0x80; ja 3f; mov eax, [esi]; xor eax, ebx; mov [esi], eax; 3: ret
+    // g: add dword [edi + 4], 1; h: add ebx, 5; ret
+    let code = "51e81e00000031c2e817000000b833000100ffd06685c97506fe0539000100594975ddf4 \
+        031c2480fb8077068b0631d88906c3 8347040183c305c3";
+    const ITERATIONS: u64 = 150_000;
+    let results = [None, Some(2)].map(|tier| {
+        let mut guest = Guest::new(code, tier);
+        guest.engine.count_addresses(DATA + 0x1000, 1);
+        for (register, value) in
+            [(arch::X86_REG_ECX, ITERATIONS), (arch::X86_REG_ESI, DATA), (arch::X86_REG_EDI, DATA + 0x1000)]
+        {
+            guest.set(register, value);
+        }
+        // A part of the loop runs without functions for more than one block.
+        let mut address = CODE;
+        for is_enabled in [true, false, true] {
+            guest.engine.set_function_merging(is_enabled);
+            assert_eq!(guest.engine.start(address, None, 600_000), EngineExit::Count);
+            address = guest.get(arch::X86_REG_EIP);
+        }
+        assert_eq!(guest.engine.start(address, None, 0), EngineExit::Halt);
+        let mut executions = BTreeMap::new();
+        guest.engine.drain_executions(|addresses, count| {
+            addresses.iter().for_each(|address| *executions.entry(*address).or_insert(0) += count);
+        });
+        let registers = [arch::X86_REG_EAX, arch::X86_REG_EBX, arch::X86_REG_EDX].map(|r| guest.get(r));
+        let mut data = vec![0; 0x2000];
+        guest.engine.mem_read_into(DATA, &mut data).unwrap();
+        (registers, data, guest.engine.instruction_count(), executions, get_accesses(&mut guest.engine))
+    });
+    assert!(results[0] == results[1]);
+    let (_, data, _, executions, accesses) = &results[0];
+    assert_eq!(data[0x1004..0x1008], (ITERATIONS as u32).to_le_bytes());
+    assert_eq!(executions[&CODE], ITERATIONS);
+    assert_eq!(accesses[&(DATA + 0x1004)], (ITERATIONS, ITERATIONS));
+}
+
+/// The accesses of a block are in one page, in two pages, or stop at a fault.
+#[test]
+fn counts_the_accesses_before_a_fault_in_the_middle_of_a_block() {
+    // 1: inc dword [rsi]; mov [rsi + 0x20], eax; mov edx, [rsi + 0x40]; add esi, 8; jmp 1b
+    let code = "ff06 894620 8b5640 83c608 ebf3";
+    for (tier, is_64bit) in TIERS.iter().flat_map(|tier| [(*tier, false), (*tier, true)]) {
+        let mut guest = Guest::with_mode(code, tier, is_64bit);
+        guest.set(arch::X86_REG_ESI, DATA);
+        let EngineExit::InvalidMemory { address, .. } = guest.engine.start(CODE, None, 0) else {
+            panic!("the guest must stop at a fault");
+        };
+        assert_eq!(address, DATA + 0x2000);
+        assert_eq!(guest.get(arch::X86_REG_ESI), DATA + 0x2000 - 0x40);
+        let accesses = BTreeMap::from([(DATA, (1016, 1020)), (DATA + 0x1000, (1017, 1014))]);
+        assert_eq!(get_accesses(&mut guest.engine), accesses);
+    }
+}
+
+#[test]
+fn counts_the_accesses_to_a_reservation_of_terabytes() {
+    const BASE: u64 = 1 << 44;
+    const STEP: u64 = 1 << 32;
+    // 1: inc dword [rsi]; mov eax, [rsi + 0x14]; add rsi, rdi; dec ecx; jnz 1b; hlt
+    let code = "ff06 8b4614 4801fe ffc9 75f4 f4";
+    for tier in TIERS {
+        let mut guest = Guest::new_64bit(code, tier);
+        guest.engine.mem_map(BASE, 1 << 44, PERM_MEM_RW).unwrap();
+        for _ in 0..2 {
+            guest.set(arch::X86_REG_ECX, 100);
+            guest.set(arch::AMD64_REG_RSI, BASE);
+            guest.set(arch::AMD64_REG_RDI, STEP);
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+            let accesses = (0..100).map(|i| (BASE + i * STEP, (2, 1)));
+            assert_eq!(get_accesses(&mut guest.engine), accesses.collect());
+        }
+    }
+}
+
 #[test]
 fn stops_before_a_write_to_its_own_block() {
     // inc eax; mov [2f], ecx; mov edx, [esi]; 2: nop; nop; nop; nop; hlt

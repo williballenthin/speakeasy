@@ -7,13 +7,16 @@
 //!     compilation of a block costs as much as many runs of it in the interpreter.
 //!   - Each block adds one to its execution count. The addresses of its instructions are known, so the count gives
 //!     the coverage and the execution count of each instruction.
-//!   - Each memory access calls a hook that adds one to the counter of its page, see `access_counts`.
+//!   - In the interpreter, each memory access calls a hook that adds one to the counter of its page, see
+//!     `access_counts`. The code of the JIT adds the accesses of a block to these counters at the end of the block.
+//!   - A call from the run loop costs more than most blocks. When the calls of some functions are frequent, the JIT
+//!     compiles their blocks into one function, so that the jumps between them need no call.
 //!
 //! The instructions that need the operating environment (interrupts, port I/O, segment loads) become exits, see
 //! `decode`.
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
 };
 
@@ -28,12 +31,13 @@ use icicle_cpu::{
 };
 use indexmap::IndexMap;
 use pcode::{Op, RAM_SPACE, Value, VarNode};
+use rustc_hash::FxHashMap;
 
 use super::{
-    access_counts::AccessCounts,
+    access_counts::{AccessCounts, AccessGroup, CountVariables},
     decode::{self, Decoded, OpcodeMap},
     lift::{Instruction, Patcher, SYSTEM_INSTRUCTION},
-    optimize::{DeadWriteRemover, Simplifier},
+    optimize::{DeadWriteRemover, DistanceTable, Simplifier, can_fail, sink_writes, truncate},
     vector,
     x87::X87,
 };
@@ -41,6 +45,19 @@ use super::{
 /// The number of runs of a block in the interpreter before the JIT compiles it. The compilation costs about as much time
 /// as 400 runs.
 const HOT_THRESHOLD: u32 = 256;
+/// The number of calls in a recording, see `Vm::merge_functions`.
+const RECORDING_LENGTH: usize = 1 << 12;
+/// The limits of the number of calls between two recordings. The compilation of an operation of p-code costs about as much
+/// time as `CALLS_PER_OPERATION` calls.
+const MIN_RECORDING_INTERVAL: u64 = 1 << 15;
+const MAX_RECORDING_INTERVAL: u64 = 1 << 24;
+const CALLS_PER_OPERATION: u64 = 1 << 9;
+/// The number of operations of p-code in a function with the code of more than one entry.
+const MAX_FUNCTION_SIZE: usize = 1 << 13;
+/// The number of blocks in `Vm::interpreted_blocks`.
+const MAX_INTERPRETED_BLOCKS: usize = 1 << 10;
+/// The number of groups of memory accesses that a compiled block counts without a call for each access.
+const BASE_COUNT: usize = 8;
 /// The number of shadow registers of an instruction, see `Registers::shadows`.
 const SHADOW_COUNT: usize = 24;
 /// The number of blocks without an entry that the VM keeps.
@@ -107,6 +124,11 @@ struct Registers {
     trap_armed: VarNode,
     trap_flag: VarNode,
     temporary: VarNode,
+    count: CountVariables,
+    /// Zero, or the number after the index of a compiled block if its p-code did not count some of its memory accesses.
+    skipped: VarNode,
+    /// The addresses of the first accesses of the groups of a block.
+    bases: Vec<VarNode>,
     /// Copies of the registers that an instruction changes before its last memory access. If the access fails, the
     /// guest must see the values from before the instruction.
     shadows: Vec<VarNode>,
@@ -120,10 +142,44 @@ type EntryKey = (u64, bool);
 
 struct Entry {
     group: BlockGroup,
+    /// The number of runs in the interpreter.
     runs: u32,
+    /// The function of the JIT that has the code.
+    function: Option<usize>,
     /// Whether the code must not run before the owner looks at it.
     is_watched: bool,
 }
+
+/// A call of a function of the JIT from the run loop.
+struct Call {
+    address: u64,
+    /// The block that left the function.
+    last_block: usize,
+}
+
+/// The code of one or more entries in the JIT.
+struct Function {
+    /// The addresses of the entries.
+    addresses: Vec<u64>,
+    /// The blocks in `Vm::compiled_blocks`.
+    blocks: std::ops::Range<usize>,
+}
+
+/// What this module knows about a block in the JIT. Its p-code is the one of a block of the interpreter with other
+/// counts of the memory accesses.
+struct CompiledBlock {
+    /// The block of the interpreter.
+    source: usize,
+    /// The position in the source of each operation. The p-code at the end that the source does not have gets the
+    /// position after its last operation. There is one more position for the end of the block.
+    positions: Vec<usize>,
+    access_groups: Vec<AccessGroup>,
+    /// Where the block goes most often, if the target of its exit is not constant.
+    next: Option<u64>,
+}
+
+/// The blocks in the JIT.
+type CompiledBlocks = Rc<RefCell<Vec<CompiledBlock>>>;
 
 /// What this module knows about a block.
 #[derive(Default)]
@@ -132,7 +188,7 @@ struct BlockInfo {
     is_counted: bool,
     addresses: Box<[u64]>,
     /// The shadow copies of the instructions of the block group, by address.
-    shadows: Rc<HashMap<u64, ShadowCopies>>,
+    shadows: Rc<FxHashMap<u64, ShadowCopies>>,
 }
 
 /// An instruction that stopped before its end.
@@ -192,22 +248,38 @@ pub struct Vm {
     dead_write_remover: DeadWriteRemover,
     code: BlockTable,
     jit: icicle_jit::JIT,
-    entries: HashMap<EntryKey, Entry>,
+    entries: FxHashMap<EntryKey, Entry>,
+    functions: Vec<Function>,
+    /// The blocks in the JIT. They have no p-code after the compilation.
+    compiled_blocks: Vec<Block>,
+    compiled_infos: CompiledBlocks,
+    /// The number of functions that the run loop calls before it records the calls.
+    calls_to_recording: u64,
+    /// The value of `calls_to_recording` after the last recording.
+    recording_interval: u64,
+    recording: Vec<Call>,
     /// The entries that have code in a page.
-    entries_by_page: HashMap<u64, Vec<EntryKey>>,
+    entries_by_page: FxHashMap<u64, Vec<EntryKey>>,
     registers: Registers,
     x87: X87,
     count_store: StoreRef,
+    /// The blocks that ran in the interpreter since the last call of `drain_executions`.
+    interpreted_blocks: Vec<usize>,
+    /// Whether each block can have a count in `count_store`.
+    has_counts: bool,
     block_infos: Vec<BlockInfo>,
     suspended: Option<Suspended>,
     last_instruction: Option<u64>,
     /// The instructions of dropped blocks and of blocks that stopped before their end, and how often they ran.
     other_executions: IndexMap<Box<[u64]>, u64>,
-    accesses: Rc<RefCell<AccessCounts>>,
-    /// The number of blocks in `code` that no entry uses.
+    /// The store of the `AccessCounts`.
+    access_store: StoreRef,
+    /// The number of blocks in `code` and `compiled_blocks` that no entry uses.
     dead_blocks: usize,
     /// The hooks that count a read and a write.
     access_hooks: [pcode::HookId; 2],
+    /// The hook that counts the accesses of the groups that the p-code of a block did not count.
+    group_hook: pcode::HookId,
     trap_hook: pcode::HookId,
     divide_hook: pcode::HookId,
     alignment_hook: pcode::HookId,
@@ -231,6 +303,24 @@ pub struct Vm {
 }
 
 const SWITCH_TO_INTERPRETER: Exception = Exception::internal_error(InternalError::SwitchToInterpreter);
+
+fn get_store<T: 'static>(cpu: &mut Cpu, store: StoreRef) -> &mut T {
+    cpu.trace[store].as_mut_any().downcast_mut().expect("the store has one type")
+}
+
+/// Get the address of an access of a group.
+fn get_address(cpu: &Cpu, group: &AccessGroup, distance: i64) -> u64 {
+    let base: u64 = cpu.read_dynamic(group.base).zxt();
+    truncate(base.wrapping_add_signed(distance), group.base.size())
+}
+
+/// Count the accesses of a group before `offset`.
+fn count_group(cpu: &mut Cpu, store: StoreRef, group: &AccessGroup, offset: usize) {
+    for (_, distance, is_write) in group.accesses.iter().take_while(|(position, ..)| *position < offset) {
+        let address = get_address(cpu, group, *distance);
+        get_store::<AccessCounts>(cpu, store).add(address, *is_write);
+    }
+}
 
 /// Write mapped memory one page at a time. A page that gets only zeros needs no memory of the host.
 fn write_pages(mem: &mut Mmu, address: u64, data: &[u8]) -> Result<(), MemError> {
@@ -268,20 +358,47 @@ impl Vm {
         let registers = Registers {
             trap_armed: add("trace_trap_armed", 1)?,
             temporary: add("trace_tmp", 8)?,
+            count: CountVariables {
+                address: add("trace_address", 8)?,
+                page: add("trace_page", 8)?,
+                counts: add("trace_counts", 8)?,
+                value: add("trace_value", 8)?,
+                state: add("trace_state", 8)?,
+            },
+            skipped: add("trace_skipped", 8)?,
+            bases: (0..BASE_COUNT).map(|i| add(&format!("trace_base{i}"), 8)).collect::<Result<_>>()?,
             shadows: (0..SHADOW_COUNT)
                 .map(|i| add(&format!("trace_shadow{i}"), 16))
                 .collect::<Result<_>>()?,
             trap_flag: cpu.arch.sleigh.get_varnode("TF").ok_or_else(|| anyhow!("no register TF"))?,
         };
-        cpu.arch.temporaries.push(registers.temporary.id);
+        let CountVariables { address, page, counts, value, state } = registers.count;
+        let temporaries = [registers.temporary, address, page, counts, value, state, registers.skipped];
+        cpu.arch.temporaries.extend(temporaries.map(|register| register.id));
 
         let count_store = cpu.trace.register_store(vec![0u64; 1 << 12]);
-        let accesses: Rc<RefCell<AccessCounts>> = Rc::default();
+        let access_store = cpu.trace.register_store(AccessCounts::new(is_64bit));
         let access_hooks = [false, true].map(|is_write| {
-            let accesses = accesses.clone();
             cpu.add_hook(move |cpu: &mut Cpu, _: u64| {
-                accesses.borrow_mut().add(cpu.args[ADDRESS_ARGUMENT as usize] as u64, is_write);
+                let address = cpu.args[ADDRESS_ARGUMENT as usize] as u64;
+                get_store::<AccessCounts>(cpu, access_store).add(address, is_write);
             })
+        });
+        let compiled_infos = CompiledBlocks::default();
+        let infos = compiled_infos.clone();
+        let skipped = registers.skipped;
+        let group_hook = cpu.add_hook(move |cpu: &mut Cpu, _: u64| {
+            let infos = infos.borrow();
+            let block = &infos[cpu.read_var::<u64>(skipped) as usize - 1];
+            // The first count of an access to a page changes the result for the page.
+            let mut is_done = [false; BASE_COUNT];
+            for (group, is_done) in block.access_groups.iter().zip(&mut is_done) {
+                let lowest = get_address(cpu, group, group.range.0);
+                *is_done = get_store::<AccessCounts>(cpu, access_store).is_counted(lowest, group);
+            }
+            for (group, _) in block.access_groups.iter().zip(is_done).filter(|(_, is_done)| !is_done) {
+                count_group(cpu, access_store, group, usize::MAX);
+            }
         });
         let armed = registers.trap_armed;
         let trap_hook = cpu.add_hook(move |cpu: &mut Cpu, _: u64| {
@@ -309,18 +426,27 @@ impl Vm {
             dead_write_remover: DeadWriteRemover::default(),
             code: BlockTable::default(),
             jit,
-            entries: HashMap::new(),
-            entries_by_page: HashMap::new(),
+            entries: FxHashMap::default(),
+            functions: Vec::new(),
+            compiled_blocks: Vec::new(),
+            compiled_infos,
+            calls_to_recording: MIN_RECORDING_INTERVAL,
+            recording_interval: MIN_RECORDING_INTERVAL,
+            recording: Vec::new(),
+            entries_by_page: FxHashMap::default(),
             registers,
             x87,
             count_store,
+            interpreted_blocks: Vec::new(),
+            has_counts: false,
             block_infos: Vec::new(),
             suspended: None,
             last_instruction: None,
             other_executions: IndexMap::new(),
-            accesses,
+            access_store,
             dead_blocks: 0,
             access_hooks,
+            group_hook,
             trap_hook,
             divide_hook,
             alignment_hook,
@@ -436,7 +562,7 @@ impl Vm {
                 return VmExit::Fuel;
             }
             let pc = self.pc();
-            if self.find_compiled(pc) {
+            if self.jit.lookup_fast(pc).is_some() {
                 if let Some(exit) = self.run_compiled(pc) {
                     return exit;
                 }
@@ -450,9 +576,15 @@ impl Vm {
             if entry.is_watched {
                 return VmExit::WatchedCode;
             }
+            if entry.function.is_some() {
+                // The code at another address has the place in the table of `lookup_fast`.
+                let function = self.jit.entry_points[&BlockKey { vaddr: pc, isa_mode: 0 }];
+                self.jit.add_fast_lookup(pc, function);
+                continue;
+            }
             entry.runs += 1;
             if self.jit_threshold.is_some_and(|threshold| entry.runs > threshold) {
-                self.compile(group);
+                self.compile(vec![pc], &FxHashMap::default());
                 continue;
             }
             if let Some(exit) = self.run_group(group) {
@@ -482,19 +614,6 @@ impl Vm {
         exit.filter(|exit| *exit != VmExit::Fuel)
     }
 
-    /// Whether the JIT compiled the code at an address. The code then has the entry in the table of `lookup_fast`, that
-    /// it shares with other addresses.
-    fn find_compiled(&mut self, address: u64) -> bool {
-        if self.jit.lookup_fast(address).is_some() {
-            return true;
-        }
-        let function = self.jit.entry_points.get(&BlockKey { vaddr: address, isa_mode: 0 }).copied();
-        if let Some(function) = function {
-            self.jit.add_fast_lookup(address, function);
-        }
-        function.is_some()
-    }
-
     /// Run compiled code from `pc` until the guest stops or gets to code that is not compiled.
     fn run_compiled(&mut self, pc: u64) -> Option<VmExit> {
         if self.jit_context_is_stale {
@@ -502,15 +621,23 @@ impl Vm {
             self.jit_context_is_stale = false;
         }
         self.cpu.exception.clear();
-        let mut next = pc;
-        while let Some(function) = self.jit.lookup_fast(next) {
-            // Safety: the JIT compiled the function for this CPU, and `invalidate_code` removes stale functions.
-            next = unsafe { function(self.cpu.as_mut(), next) };
-            if self.cpu.exception.code != ExceptionCode::None as u32 {
-                break;
-            }
+        self.has_counts = true;
+        if self.calls_to_recording > 0 {
+            self.calls_to_recording = self.call_functions(pc, self.calls_to_recording, |_| {});
+        } else {
+            let mut recording = std::mem::take(&mut self.recording);
+            let limit = RECORDING_LENGTH - recording.len();
+            self.call_functions(pc, limit as u64, |call| recording.push(call));
+            self.recording = recording;
         }
-        let (block, offset) = (self.cpu.block_id as usize, self.cpu.block_offset as usize);
+        let (compiled, offset) = (self.cpu.block_id as usize, self.cpu.block_offset as usize);
+        let (block, offset) = {
+            let info = &self.compiled_infos.borrow()[compiled];
+            (info.source, info.positions[offset])
+        };
+        if self.recording.len() == RECORDING_LENGTH {
+            self.merge_functions();
+        }
         if self.cpu.exception.code == ExceptionCode::None as u32 {
             self.note_last_instruction(block, None);
             return None;
@@ -524,9 +651,35 @@ impl Vm {
             };
         }
         self.count_partial_run(block, offset, None);
+        for group in &self.compiled_infos.borrow()[compiled].access_groups {
+            count_group(&mut self.cpu, self.access_store, group, offset);
+        }
+        if let Some(access) = self.get_access(&self.code.blocks[block].pcode.instructions[offset]) {
+            // The hook after the access reads the argument if the interpreter continues.
+            self.cpu.args[ADDRESS_ARGUMENT as usize] = access.address as u128;
+        }
         // The compiled code takes the fuel of a block at the end of the block.
         self.cpu.fuel.remaining -= self.count_executed(block, offset) as i64;
         self.handle_stop(block, offset)
+    }
+
+    /// Call the function at the PC, up to `limit` times. Return the rest of the limit.
+    fn call_functions(&mut self, pc: u64, limit: u64, mut record: impl FnMut(Call)) -> u64 {
+        let mut address = pc;
+        let mut remaining = limit;
+        while remaining > 0
+            && let Some(function) = self.jit.lookup_fast(address)
+        {
+            // Safety: the JIT compiled the function for this CPU, and `invalidate_code` removes stale functions.
+            let next = unsafe { function(self.cpu.as_mut(), address) };
+            record(Call { address, last_block: self.cpu.block_id as usize });
+            if self.cpu.exception.code != ExceptionCode::None as u32 {
+                break;
+            }
+            address = next;
+            remaining -= 1;
+        }
+        remaining
     }
 
     /// Run p-code in the interpreter to the end of the block group. Return `None` if the PC is at the next block. The
@@ -537,6 +690,11 @@ impl Vm {
         let mut resumed = (offset > 0).then(|| self.count_executed(block, offset));
         let code = std::mem::take(&mut self.code);
         let stop = loop {
+            if self.interpreted_blocks.len() < MAX_INTERPRETED_BLOCKS {
+                self.interpreted_blocks.push(block);
+            } else {
+                self.has_counts = true;
+            }
             let pcode = &code.blocks[block].pcode;
             if self.stops_at_accesses {
                 if let Some(stop) = self.interpret_with_stops(pcode, offset, &mut announced) {
@@ -779,7 +937,11 @@ impl Vm {
     }
 
     fn get_block_counts(&mut self) -> &mut Vec<u64> {
-        self.cpu.trace[self.count_store].as_mut_any().downcast_mut().expect("the store is a vector")
+        get_store(&mut self.cpu, self.count_store)
+    }
+
+    fn get_access_counts(&mut self) -> &mut AccessCounts {
+        get_store(&mut self.cpu, self.access_store)
     }
 
     fn get_or_lift(&mut self, key: EntryKey) -> Result<BlockGroup, VmExit> {
@@ -794,7 +956,7 @@ impl Vm {
 
     /// Drop all blocks if most of them are dead. The JIT cannot free the code of one block.
     fn free_dead_blocks(&mut self) {
-        let live_blocks = self.code.blocks.len() - self.dead_blocks;
+        let live_blocks = self.code.blocks.len() + self.compiled_blocks.len() - self.dead_blocks;
         if self.dead_blocks < MAX_DEAD_BLOCKS.max(live_blocks) || self.suspended.is_some() {
             return;
         }
@@ -803,6 +965,10 @@ impl Vm {
         self.other_executions = executions;
         self.entries.clear();
         self.entries_by_page.clear();
+        self.functions.clear();
+        self.compiled_blocks.clear();
+        self.compiled_infos.borrow_mut().clear();
+        self.recording.clear();
         self.code = BlockTable::default();
         self.block_infos.clear();
         self.dead_blocks = 0;
@@ -839,7 +1005,7 @@ impl Vm {
         }
         let last = group.end.wrapping_sub(1);
         let is_watched = self.watched_code.iter().any(|(begin, end)| *begin <= last && address <= *end);
-        self.entries.insert(key, Entry { group, runs: 0, is_watched });
+        self.entries.insert(key, Entry { group, runs: 0, function: None, is_watched });
         for page in address >> PAGE_SHIFT..=last >> PAGE_SHIFT {
             self.entries_by_page.entry(page).or_default().push(key);
         }
@@ -881,13 +1047,187 @@ impl Vm {
         Some(VmExit::Fetch { address, is_mapped: self.region_at(address).is_some() })
     }
 
-    fn compile(&mut self, group: BlockGroup) {
-        let blocks: Vec<usize> = group.range().collect();
-        let target = icicle_jit::CompilationTarget::new(&self.code.blocks, &blocks);
-        if let Err(error) = self.jit.compile(&target) {
-            log::warn!("0x{:x}: the JIT cannot compile the block: {error}", group.start);
-            self.entries.get_mut(&(group.start, false)).expect("the group has an entry").runs = 0;
+    /// Compile the code of the entries at some addresses into one function. `next` tells where blocks without a constant
+    /// target go most often.
+    fn compile(&mut self, addresses: Vec<u64>, next: &FxHashMap<usize, u64>) {
+        let start = self.compiled_blocks.len();
+        for address in &addresses {
+            let group = self.entries[&(*address, false)].group;
+            // The blocks of a group are one after the other in both tables.
+            let first = self.compiled_blocks.len();
+            for source in group.range() {
+                let (mut block, info) = self.build_compiled_block(source, next.get(&source).copied());
+                for target in get_targets(&mut block.exit) {
+                    if let Target::Internal(id) = target {
+                        *id = *id - group.blocks.0 + first;
+                    }
+                }
+                self.compiled_blocks.push(block);
+                self.compiled_infos.borrow_mut().push(info);
+            }
         }
+        let blocks = start..self.compiled_blocks.len();
+        let targets: Vec<usize> = blocks.clone().collect();
+        let result = self.jit.compile(&icicle_jit::CompilationTarget::new(&self.compiled_blocks, &targets));
+        for block in &mut self.compiled_blocks[blocks.clone()] {
+            block.pcode = pcode::Block::new();
+        }
+        if let Err(error) = result {
+            log::warn!("0x{:x}: the JIT cannot compile the code: {error}", addresses[0]);
+            self.dead_blocks += blocks.len();
+            for address in &addresses {
+                self.entries.get_mut(&(*address, false)).expect("the address has an entry").runs = 0;
+            }
+            return;
+        }
+        for address in &addresses {
+            let entry = self.entries.get_mut(&(*address, false)).expect("the address has an entry");
+            if let Some(function) = entry.function.replace(self.functions.len()) {
+                self.dead_blocks += std::mem::take(&mut self.functions[function].blocks).len();
+            }
+        }
+        self.functions.push(Function { addresses, blocks });
+    }
+
+    /// Compile the functions that the recording has most often into one function.
+    ///
+    /// A jump in a function costs much less than a call from the run loop. The jumps to constant addresses stay in the
+    /// function if it has their target. The recording shows where the other jumps and the returns go most often.
+    fn merge_functions(&mut self) {
+        let recording = std::mem::take(&mut self.recording);
+        let mut counts: IndexMap<usize, usize> = IndexMap::new();
+        let mut targets: FxHashMap<usize, FxHashMap<u64, usize>> = FxHashMap::default();
+        for (i, call) in recording.iter().enumerate() {
+            let entry = self.entries.get(&(call.address, false));
+            if let Some(function) = entry.and_then(|entry| entry.function) {
+                *counts.entry(function).or_default() += 1;
+            }
+            if let Some(next) = recording.get(i + 1) {
+                *targets.entry(call.last_block).or_default().entry(next.address).or_default() += 1;
+            }
+        }
+        counts.sort_by(|_, a, _, b| b.cmp(a));
+        let mut functions = Vec::new();
+        let mut size = 0;
+        for (function, count) in counts {
+            let blocks = self.functions[function].blocks.clone();
+            let function_size: usize =
+                self.compiled_infos.borrow()[blocks].iter().map(|info| info.positions.len()).sum();
+            if count >= RECORDING_LENGTH / 256 && size + function_size <= MAX_FUNCTION_SIZE {
+                size += function_size;
+                functions.push(function);
+            }
+        }
+
+        let addresses: Vec<u64> = functions
+            .iter()
+            .flat_map(|function| self.functions[*function].addresses.iter().copied())
+            .collect();
+        let mut next: FxHashMap<usize, u64> = FxHashMap::default();
+        let mut is_changed = functions.len() > 1;
+        for block in functions.iter().flat_map(|function| self.functions[*function].blocks.clone()) {
+            let info = &self.compiled_infos.borrow()[block];
+            let most_often =
+                targets.get(&block).and_then(|targets| targets.iter().max_by_key(|(_, count)| **count));
+            let target =
+                most_often.map(|(address, _)| *address).filter(|address| addresses.contains(address));
+            let has_constant_target = matches!(
+                self.code.blocks[info.source].exit,
+                BlockExit::Branch { .. } | BlockExit::Jump { target: Target::External(Value::Const(..)) }
+            );
+            is_changed |= info.next.is_none() && target.is_some() && !has_constant_target;
+            if let Some(target) = info.next.or(target) {
+                next.insert(info.source, target);
+            }
+        }
+        if is_changed {
+            self.recording_interval = MIN_RECORDING_INTERVAL.max(size as u64 * CALLS_PER_OPERATION);
+            self.compile(addresses, &next);
+        } else {
+            self.recording_interval = (self.recording_interval * 2).min(MAX_RECORDING_INTERVAL);
+        }
+        self.calls_to_recording = self.recording_interval;
+    }
+
+    /// Build the block for the JIT from a block of the interpreter.
+    ///
+    /// The p-code of the interpreter calls a hook for each memory access. The JIT gets p-code that counts the accesses of
+    /// the block at its end, because a call from compiled code costs more than most blocks.
+    fn build_compiled_block(&self, source: usize, next: Option<u64>) -> (Block, CompiledBlock) {
+        let block = &self.code.blocks[source];
+        let registers = &self.registers;
+        let mut output = Vec::with_capacity(block.pcode.instructions.len() * 2);
+        let mut positions = Vec::with_capacity(output.capacity());
+        let mut access_groups: Vec<AccessGroup> = Vec::new();
+        // The index of the last group, and the distance of its base, for each value of `DistanceTable`.
+        let mut last_groups: FxHashMap<usize, (usize, u64)> = FxHashMap::default();
+        let mut distances = DistanceTable::default();
+        let mut ops = block.pcode.instructions.iter().enumerate();
+        while let Some((position, op)) = ops.next() {
+            distances.update(op);
+            if op.op != Op::Arg(ADDRESS_ARGUMENT) {
+                output.push(*op);
+                positions.push(position);
+                continue;
+            }
+            let address = op.inputs.first();
+            let (value, distance) = distances.resolve(address);
+            let known = last_groups.get(&value).and_then(|(index, base)| {
+                let distance = sign_extend(distance.wrapping_sub(*base), address.size());
+                let range = access_groups[*index].range;
+                let range = (range.0.min(distance), range.1.max(distance));
+                (range.1 - range.0 < 1 << PAGE_SHIFT).then_some((*index, distance, range))
+            });
+            let (index, distance, range) = match known {
+                Some(known) => known,
+                None if access_groups.len() == BASE_COUNT => {
+                    // The hook of the interpreter counts the access.
+                    output.push(*op);
+                    positions.push(position);
+                    continue;
+                }
+                None => {
+                    let base = registers.bases[access_groups.len()].truncate(address.size());
+                    output.push((base, Op::Copy, address).into());
+                    positions.push(position);
+                    last_groups.insert(value, (access_groups.len(), distance));
+                    access_groups.push(AccessGroup {
+                        base: base.into(),
+                        range: (0, 0),
+                        accesses: Vec::new(),
+                    });
+                    (access_groups.len() - 1, 0, (0, 0))
+                }
+            };
+            let (position, op) = ops.next().expect("an access follows its address");
+            output.push(*op);
+            positions.push(position);
+            distances.update(op);
+            ops.next();
+            let group = &mut access_groups[index];
+            group.range = range;
+            group.accesses.push((position, distance, matches!(op.op, Op::Store(_))));
+        }
+
+        if !access_groups.is_empty() {
+            let counts: &AccessCounts =
+                self.cpu.trace[self.access_store].as_any().downcast_ref().expect("the store has one type");
+            output.push((registers.skipped, Op::Copy, 0_u64).into());
+            for group in &access_groups {
+                counts.emit(&mut output, self.access_store, registers.count, registers.skipped, group);
+            }
+            let number = self.compiled_blocks.len() as u64 + 1;
+            output.push((registers.skipped, Op::IntMul, registers.skipped, number).into());
+            output.push((Op::HookIf(self.group_hook), registers.skipped).into());
+        }
+        let exit = link_exit(block.exit, next, registers.temporary.truncate(1), &mut output);
+        positions.resize(output.len() + 1, block.pcode.instructions.len());
+        for op in &output {
+            assert!(self.cpu.validate(op), "invalid p-code: {op:?}");
+        }
+        let mut pcode = pcode::Block::new();
+        pcode.instructions = output;
+        (Block { pcode, exit, ..block.clone() }, CompiledBlock { source, positions, access_groups, next })
     }
 
     fn keys_overlapping(&self, begin: u64, end: u64) -> Vec<EntryKey> {
@@ -905,12 +1245,43 @@ impl Vm {
         keys
     }
 
+    /// Drop the compiled code of a function. Its entries run in the interpreter again.
+    fn drop_function(&mut self, function: usize) {
+        let Function { addresses, blocks } = &self.functions[function];
+        self.jit.invalidate(blocks.start);
+        self.dead_blocks += blocks.len();
+        for address in addresses {
+            if let Some(entry) = self.entries.get_mut(&(*address, false)) {
+                (entry.function, entry.runs) = (None, 0);
+            }
+        }
+    }
+
+    /// Set whether the JIT compiles the code of more than one entry into one function. If it does not, the run loop sees
+    /// the address of each block that the guest goes to from another block.
+    pub fn set_function_merging(&mut self, is_enabled: bool) {
+        self.recording.clear();
+        self.recording_interval = MIN_RECORDING_INTERVAL;
+        self.calls_to_recording = if is_enabled { MIN_RECORDING_INTERVAL } else { u64::MAX };
+        if !is_enabled {
+            let mut functions: Vec<usize> =
+                self.entries.values().filter_map(|entry| entry.function).collect();
+            functions.sort_unstable();
+            functions.dedup();
+            for function in functions {
+                if self.functions[function].addresses.len() > 1 {
+                    self.drop_function(function);
+                }
+            }
+        }
+    }
+
     /// Drop the translations of the code in a range. `end` is inclusive.
     pub fn invalidate_code(&mut self, begin: u64, end: u64) {
         for key in self.keys_overlapping(begin, end) {
             let entry = self.entries.remove(&key).expect("the key is from the entries");
-            for block in entry.group.range() {
-                self.jit.invalidate(block);
+            if let Some(function) = entry.function {
+                self.drop_function(function);
             }
             self.dead_blocks += entry.group.range().len();
             for page in key.0 >> PAGE_SHIFT..=(entry.group.end - 1) >> PAGE_SHIFT {
@@ -1145,7 +1516,7 @@ impl Vm {
         self.executable_pages.retain(|page| !(begin..=end).contains(page));
         let regions = self.split_regions(begin, end);
         self.regions.drain(regions);
-        self.accesses.borrow_mut().count_pages(begin >> PAGE_SHIFT, end >> PAGE_SHIFT);
+        self.get_access_counts().count_pages(begin >> PAGE_SHIFT, end >> PAGE_SHIFT);
         self.cpu.mem.unmap_memory_len(begin, end - begin + 1);
         self.cpu.mem.mapping_changed = false;
         Ok(())
@@ -1257,19 +1628,19 @@ impl Vm {
 
     /// Count the memory accesses in the pages of a range for each address, until the range is unmapped.
     pub fn count_addresses(&mut self, begin: u64, end: u64) {
-        self.accesses.borrow_mut().count_addresses(begin >> PAGE_SHIFT, end >> PAGE_SHIFT);
+        self.get_access_counts().count_addresses(begin >> PAGE_SHIFT, end >> PAGE_SHIFT);
     }
 
     /// Count a memory access that no p-code makes.
     pub fn count_access(&mut self, address: u64, is_write: bool) {
         if self.enable_trace {
-            self.accesses.borrow_mut().add(address, is_write);
+            self.get_access_counts().add(address, is_write);
         }
     }
 
     /// Hand the counts of memory accesses since the last call to `consume`, see `AccessCounts::drain`.
     pub fn drain_accesses(&mut self, consume: impl FnMut(u64, u64, u64)) {
-        self.accesses.borrow_mut().drain(consume);
+        self.get_access_counts().drain(consume);
     }
 
     /// Hand the addresses of instructions, and how often they ran since the last call, to `consume`.
@@ -1278,8 +1649,19 @@ impl Vm {
             consume(&addresses, count);
         }
         let mut counts = std::mem::take(self.get_block_counts());
-        for (info, count) in self.block_infos.iter().zip(&mut counts).filter(|(_, count)| **count != 0) {
-            consume(&info.addresses, std::mem::take(count));
+        for block in self.interpreted_blocks.drain(..) {
+            if counts[block] != 0 {
+                consume(&self.block_infos[block].addresses, std::mem::take(&mut counts[block]));
+            }
+        }
+        let count = if std::mem::take(&mut self.has_counts) { self.block_infos.len() } else { 0 };
+        for (infos, counts) in self.block_infos[..count].chunks(64).zip(counts.chunks_mut(64)) {
+            if counts.iter().fold(0, |all, count| all | count) == 0 {
+                continue;
+            }
+            for (info, count) in infos.iter().zip(counts).filter(|(_, count)| **count != 0) {
+                consume(&info.addresses, std::mem::take(count));
+            }
         }
         *self.get_block_counts() = counts;
     }
@@ -1307,6 +1689,9 @@ impl Vm {
                 let address = Value::Const(address, self.cpu.arch.reg_pc.size);
                 block.exit = BlockExit::Jump { target: Target::External(address) };
             }
+        }
+        for block in &mut blocks {
+            sink_writes(&mut block.pcode.instructions);
         }
         let shadows = Rc::new(collect_shadows(&blocks, &self.registers, self.x87.operand.id));
         let mut address = 0;
@@ -1403,6 +1788,46 @@ impl Vm {
 
 const MAX_INSTRUCTIONS_PER_BLOCK: usize = 64;
 
+fn sign_extend(value: u64, size: u8) -> i64 {
+    let shift = 64 - 8 * size as u32;
+    ((value << shift) as i64) >> shift
+}
+
+fn get_targets(exit: &mut BlockExit) -> Vec<&mut Target> {
+    match exit {
+        BlockExit::Jump { target } => vec![target],
+        BlockExit::Branch { target, fallthrough, .. } => vec![target, fallthrough],
+        BlockExit::Call { .. } | BlockExit::Return { .. } => Vec::new(),
+    }
+}
+
+/// Get an exit that does the same and that can be a jump in a function. `next` is the address where an exit without a
+/// constant target goes most often. `is_next` is a variable for the comparison with it.
+fn link_exit(
+    exit: BlockExit,
+    next: Option<u64>,
+    is_next: VarNode,
+    output: &mut Vec<pcode::Instruction>,
+) -> BlockExit {
+    let target = match exit {
+        BlockExit::Call { target, .. } | BlockExit::Return { target } => target,
+        BlockExit::Jump { target: Target::External(target) } => target,
+        _ => return exit,
+    };
+    match next {
+        Some(next) if matches!(target, Value::Var(_)) => {
+            let next = Value::Const(next, target.size());
+            output.push((is_next, Op::IntEqual, target, next).into());
+            BlockExit::Branch {
+                cond: is_next.into(),
+                target: Target::External(next),
+                fallthrough: Target::External(target),
+            }
+        }
+        _ => BlockExit::Jump { target: Target::External(target) },
+    }
+}
+
 fn raw_exception(code: u32) -> Exception {
     Exception { code, value: 0 }
 }
@@ -1421,8 +1846,8 @@ fn collect_shadows(
     blocks: &[&mut Block],
     registers: &Registers,
     first_custom: i16,
-) -> HashMap<u64, ShadowCopies> {
-    let mut shadows: HashMap<u64, ShadowCopies> = HashMap::new();
+) -> FxHashMap<u64, ShadowCopies> {
+    let mut shadows: FxHashMap<u64, ShadowCopies> = FxHashMap::default();
     let mut written: Vec<VarNode> = Vec::new();
     let mut address = 0;
     for op in blocks.iter().flat_map(|b| &b.pcode.instructions) {
@@ -1431,9 +1856,7 @@ fn collect_shadows(
                 address = op.inputs.first().as_u64();
                 written.clear();
             }
-            Op::Load(_) | Op::Store(_) | Op::IntDiv | Op::IntSignedDiv | Op::IntRem | Op::IntSignedRem
-                if !written.is_empty() =>
-            {
+            _ if can_fail(op) && !written.is_empty() => {
                 let copies = shadows.entry(address).or_default();
                 for register in written.drain(..) {
                     // The last shadow register is for the check of a division.

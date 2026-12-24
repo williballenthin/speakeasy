@@ -673,6 +673,11 @@ impl EmuEngine {
         self.vm.flush_code();
     }
 
+    /// Set whether compiled code can go from a block to another block without a return to the run loop.
+    pub fn set_function_merging(&mut self, is_enabled: bool) {
+        self.vm.set_function_merging(is_enabled);
+    }
+
     // Execution
 
     /// Run guest code at `address`. A `count` of 0 sets no limit. An instruction that stopped before its end starts again.
