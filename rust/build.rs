@@ -21,7 +21,10 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    compile_specifications(&root.join("deps").join("sleigh-x86"), &out_dir);
+    compile_specifications(
+        &root.join("..").join("deps").join("open_sleigh").join("src").join("x86"),
+        &out_dir,
+    );
     let resources = root.join("..").join("speakeasy").join("resources").join("win32");
     embed_export_files(&resources, &out_dir);
     for name in ["win32json_signatures", "phnt_signatures"] {
@@ -32,6 +35,12 @@ fn main() {
 /// Write the compiled specifications `x86.sleigh` and `x86-64.sleigh`.
 fn compile_specifications(directory: &Path, out_dir: &Path) {
     println!("cargo:rerun-if-changed={}", directory.display());
+    if !directory.is_dir() {
+        eprintln!(
+            "error: the submodule deps/open_sleigh is missing: run `git submodule update --init deps/open_sleigh`"
+        );
+        std::process::exit(1);
+    }
     println!("cargo:rerun-if-changed=src/engines/sleigh_compiler.rs");
     println!("cargo:rerun-if-changed=src/engines/sleigh_data.rs");
     for (name, is_64bit) in [("x86", false), ("x86-64", true)] {

@@ -1,6 +1,6 @@
 //! The file format of a compiled SLEIGH specification.
 //!
-//! The build script compiles the specifications of `deps/sleigh-x86` and writes them in this format, because the
+//! The build script compiles the specifications of `deps/open_sleigh` and writes them in this format, because the
 //! compilation takes much longer than the start of an emulation. An integer is in LEB128 format, a list starts with
 //! its length, and an enum starts with the number of its variant.
 use std::{collections::HashMap, hash::Hash};

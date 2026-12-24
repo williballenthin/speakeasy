@@ -1,5 +1,0 @@
-# Changed from the original of Ghidra.
-@define IA64 "IA64"
-@include "x86.slaspec"
-with : lockprefx=0 {
-}

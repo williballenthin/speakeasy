@@ -36,6 +36,7 @@ pub enum IntegerInstruction {
     SwapWord,
     String,
     TableLookup,
+    Push,
     PushAll,
     PopAll,
     PushSegment(u8),
@@ -46,6 +47,8 @@ pub enum IntegerInstruction {
     Enter,
     MoveFromSegment,
     AdjustPrivilegeLevel,
+    /// `call` with a distance.
+    Call,
     /// `jmp` and `call` with the target in an operand.
     IndirectJump,
     IndirectCall,
@@ -69,6 +72,7 @@ impl IntegerInstruction {
             (OpcodeMap::OneByte, opcode) => match opcode {
                 0x06 | 0x0E | 0x16 | 0x1E if !decoded.is_64bit => PushSegment(opcode >> 3),
                 0x27 | 0x2F | 0x37 | 0x3F | 0xD4 | 0xD5 if !decoded.is_64bit => DecimalAdjust,
+                0x50..=0x57 | 0x68 | 0x6A => Push,
                 0x60 if !decoded.is_64bit => PushAll,
                 0x61 if !decoded.is_64bit => PopAll,
                 0x63 if !decoded.is_64bit => AdjustPrivilegeLevel,
@@ -81,8 +85,10 @@ impl IntegerInstruction {
                 0xC0 | 0xC1 | 0xD0..=0xD3 => Shift,
                 0xC8 => Enter,
                 0xD7 => TableLookup,
+                0xE8 => Call,
                 0xFF if decoded.reg() == 2 => IndirectCall,
                 0xFF if decoded.reg() == 4 => IndirectJump,
+                0xFF if decoded.reg() == 6 => Push,
                 _ => return None,
             },
             (OpcodeMap::TwoByte, opcode) => match opcode {
@@ -168,14 +174,35 @@ impl Emitter<'_> {
         if !is_short_pointer_branch(&self.decoded) {
             return;
         }
-        let next = self.address + self.decoded.length as u64;
-        let target = next.wrapping_add(self.decoded.immediate as u64) & 0xFFFF;
+        let next = self.next_address();
+        let target = self.branch_target();
         for op in &mut self.block.instructions {
             if let (Op::Branch(_), [condition, Value::Const(old, size)]) = (op.op, op.inputs.get())
                 && old != next
             {
                 *op = (op.op, (condition, Value::Const(target, size))).into();
             }
+        }
+    }
+
+    /// Get the target of a branch with a distance.
+    fn branch_target(&self) -> u64 {
+        let target = self.next_address().wrapping_add(self.decoded.immediate as u64);
+        let size = if is_short_pointer_branch(&self.decoded) { 2 } else { self.pointer_size() };
+        self.constant(target, size).as_u64()
+    }
+
+    /// Correct the address of a memory operand of 32 bits in 64-bit code. The SLEIGH specification extends its sign,
+    /// and a processor extends it with zeros.
+    pub fn complete_address(&mut self) {
+        let has_register =
+            self.decoded.memory.is_some_and(|memory| memory.base.is_some() || memory.index.is_some());
+        if !self.decoded.is_64bit || self.decoded.address_size != 4 || !has_register {
+            return;
+        }
+        // The address comes first. An address without a register is a constant.
+        if let Some(op) = self.block.instructions.iter_mut().find(|op| op.op == Op::SignExtend) {
+            op.op = Op::ZeroExtend;
         }
     }
 
@@ -191,6 +218,7 @@ impl Emitter<'_> {
             IntegerInstruction::SwapWord => self.set_register(self.decoded.opcode_register(), 0_u16),
             IntegerInstruction::String => self.emit_string(),
             IntegerInstruction::TableLookup => self.emit_table_lookup(),
+            IntegerInstruction::Push => self.emit_push(),
             IntegerInstruction::PushAll => self.emit_push_all(),
             IntegerInstruction::PopAll => self.emit_pop_all(),
             IntegerInstruction::PushSegment(segment) => {
@@ -204,6 +232,7 @@ impl Emitter<'_> {
             IntegerInstruction::Enter => self.emit_enter(),
             IntegerInstruction::MoveFromSegment => self.emit_move_from_segment(),
             IntegerInstruction::AdjustPrivilegeLevel => self.emit_adjust_privilege_level(),
+            IntegerInstruction::Call => self.emit_call(),
             IntegerInstruction::IndirectJump => self.emit_indirect_branch(false),
             IntegerInstruction::IndirectCall => self.emit_indirect_branch(true),
             IntegerInstruction::Bits(_) => unreachable!("the operation needs another helper"),
@@ -681,6 +710,19 @@ impl Emitter<'_> {
         self.set_register(RAX, value);
     }
 
+    fn emit_push(&mut self) {
+        let size = self.decoded.stack_size();
+        let value: Value = match self.decoded.opcode {
+            0x68 | 0x6A => self.constant(self.decoded.immediate as u64, size),
+            0xFF => {
+                let operand = self.operand();
+                self.read(operand, size).into()
+            }
+            _ => self.register(self.decoded.opcode_register(), size).into(),
+        };
+        self.push(value);
+    }
+
     fn emit_push_all(&mut self) {
         let size = self.decoded.stack_size();
         for i in 0..8 {
@@ -798,14 +840,25 @@ impl Emitter<'_> {
         self.copy(self.registers.flags.zero, is_lower);
     }
 
+    fn push_next_address(&mut self) {
+        self.push(self.constant(self.next_address(), self.decoded.stack_size()));
+    }
+
+    fn emit_call(&mut self) {
+        self.push_next_address();
+        let target = self.branch_target();
+        // The lifter continues after a jump to the next instruction, but a call ends the block.
+        let hint = if target == self.next_address() { BranchHint::Jump } else { BranchHint::Call };
+        self.block.push((Op::Branch(hint), (1_u8, self.code_address(target))));
+    }
+
     fn emit_indirect_branch(&mut self, is_call: bool) {
         let size = self.decoded.stack_size();
         let operand = self.operand();
         let target = self.read(operand, size);
         let target = self.extend(target, self.pointer_size());
         if is_call {
-            let next = self.address + self.decoded.length as u64;
-            self.push(self.constant(next, size));
+            self.push_next_address();
         }
         let hint = if is_call { BranchHint::Call } else { BranchHint::Jump };
         self.block.push((Op::Branch(hint), (1_u8, target)));

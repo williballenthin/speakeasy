@@ -7,3 +7,6 @@
 [submodule "deps/phnt"]
 	path = deps/phnt
 	url = https://github.com/winsiderss/phnt.git
+[submodule "deps/open_sleigh"]
+	path = deps/open_sleigh
+	url = https://github.com/Garfield1002/open_sleigh.git

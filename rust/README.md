@@ -6,10 +6,10 @@ The result is one program file. The CPU specifications, the export lists, the AP
 
 ## Build
 
-A build needs a stable Rust toolchain (edition 2024), a C compiler and CMake, because Zydis is C code. The API signature databases come from two submodules of this repository. Generate them once, from the root of the repository:
+A build needs a stable Rust toolchain (edition 2024), a C compiler and CMake, because Zydis is C code. It also needs three submodules of this repository. `deps/open_sleigh` has the x86 processor specification, and the build stops with an error if it is missing. The API signature databases come from `deps/win32json` and `deps/phnt`. Check out the submodules and generate the databases once, from the root of the repository:
 
 ```console
-$ git submodule update --init --depth 1 deps/win32json deps/phnt
+$ git submodule update --init --depth 1 deps/open_sleigh deps/win32json deps/phnt
 $ python3 scripts/gen_win32_signatures.py
 $ python3 scripts/gen_phnt_signatures.py
 ```
@@ -43,4 +43,4 @@ The differences of the Python version from Windows that change most reports have
 
 ## Licences
 
-The code has the licence of Speakeasy. `deps/sleigh-x86` holds the x86 processor specification of Ghidra with corrections, under the Apache License 2.0 (see `LICENCE` and `NOTICE` there). icicle is available under the MIT licence or the Apache License 2.0.
+The code has the licence of Speakeasy. The submodule `deps/open_sleigh` is [Open SLEIGH](https://github.com/Garfield1002/open_sleigh), which collects corrections of the community for the processor specifications of [Ghidra](https://github.com/NationalSecurityAgency/ghidra). It is under the Apache License 2.0. The build compiles its x86 specification into the program file, so a distribution of the program file must include the files `LICENCE` and `NOTICE` of the submodule. icicle is available under the MIT licence or the Apache License 2.0.

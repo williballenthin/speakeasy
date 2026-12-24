@@ -3,10 +3,10 @@ name: rust
 on:
   push:
     branches: [master]
-    paths: ["rust/**", "speakeasy/resources/**", ".github/workflows/rust.yml"]
+    paths: ["rust/**", "deps/open_sleigh", "speakeasy/resources/**", ".github/workflows/rust.yml"]
   pull_request:
     branches: [master]
-    paths: ["rust/**", "speakeasy/resources/**", ".github/workflows/rust.yml"]
+    paths: ["rust/**", "deps/open_sleigh", "speakeasy/resources/**", ".github/workflows/rust.yml"]
 
 permissions: {}
 
@@ -20,8 +20,8 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Check out the signature submodules
-        run: git submodule update --init --depth 1 ../deps/win32json ../deps/phnt
+      - name: Check out the submodules
+        run: git submodule update --init --depth 1 ../deps/win32json ../deps/phnt ../deps/open_sleigh
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.13"

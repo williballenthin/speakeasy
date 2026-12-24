@@ -1,12 +1,36 @@
 //! The compilation of the x86 SLEIGH specifications with icicle's compiler. The build script and the tests use it.
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use sleigh_compile::ldef::LanguageDef;
-use sleigh_parse::FileLoader;
+use sleigh_parse::{FileLoader, Input};
 
 use super::sleigh_data::Language;
+
+/// The files with instructions that the engine does not have. They would make the compiled specification larger, and
+/// the start of the engine slower.
+const OMITTED_FILES: [&str; 10] = [
+    "adx.sinc",
+    "avx512.sinc",
+    "avx512_manual.sinc",
+    "cet.sinc",
+    "clwb.sinc",
+    "fma.sinc",
+    "mpx.sinc",
+    "sgx.sinc",
+    "sha.sinc",
+    "smx.sinc",
+];
+
+/// Gives the files of a specification to the parser. An omitted file is empty.
+struct Loader(FileLoader);
+
+impl Input for Loader {
+    fn open(&mut self, name: &str) -> io::Result<String> {
+        if OMITTED_FILES.contains(&name) { Ok(String::new()) } else { self.0.open(name) }
+    }
+}
 
 /// The parts of a processor specification (`.pspec`) that the engine uses.
 #[derive(Deserialize)]
@@ -64,7 +88,7 @@ pub fn compile(directory: &Path, is_64bit: bool) -> Result<Language> {
     let compiler: CompilerSpec =
         serde_xml_rs::from_str(&read(&compiler.spec)?).context("parse the compiler specification")?;
 
-    let mut parser = sleigh_parse::Parser::new(FileLoader::new(directory.to_owned()), &["ICICLE"]);
+    let mut parser = sleigh_parse::Parser::new(Loader(FileLoader::new(directory.to_owned())), &["ICICLE"]);
     let source = format!("{}.slaspec", language.slafile.trim_end_matches(".sla"));
     parser.include_file(source).map_err(|error| anyhow!("{}", parser.error_formatter(error)))?;
     let sleigh =

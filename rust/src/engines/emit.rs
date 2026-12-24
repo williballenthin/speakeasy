@@ -164,7 +164,7 @@ impl Emitter<'_> {
         let constant = |value: u64| Value::Const(value & u64::MAX >> (64 - 8 * size as u32), size);
         let mut displacement = operand.displacement as u64;
         if operand.rip_relative {
-            displacement = displacement.wrapping_add(self.address + self.decoded.length as u64);
+            displacement = displacement.wrapping_add(self.next_address());
         }
         let mut address: Option<Value> = None;
         for (register, scale) in [(operand.base, 1), (operand.index, operand.scale)] {
@@ -320,13 +320,18 @@ impl Emitter<'_> {
         result
     }
 
-    fn code_address(&self, address: u64) -> Value {
+    pub fn code_address(&self, address: u64) -> Value {
         Value::Const(address, self.pointer_size())
+    }
+
+    /// Get the address of the next instruction.
+    pub fn next_address(&self) -> u64 {
+        self.address + self.decoded.length as u64
     }
 
     /// Go to the next instruction if `condition` is not zero.
     pub fn skip_rest_if(&mut self, condition: VarNode) {
-        let next = self.code_address(self.address + self.decoded.length as u64);
+        let next = self.code_address(self.next_address());
         self.block.push((Op::Branch(BranchHint::Jump), (condition, next)));
     }
 
@@ -352,6 +357,6 @@ impl Emitter<'_> {
         let size = value.size() as i64;
         let address = self.stack_address(-size);
         self.store(address, value);
-        self.move_stack_pointer(-size);
+        self.copy(self.register(RSP, self.pointer_size()), address);
     }
 }

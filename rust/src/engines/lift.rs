@@ -231,6 +231,7 @@ impl Patcher {
             Source::Specification => {
                 remove_repeated_loads(emitter.block);
                 self.replace_segment_operation(&mut emitter);
+                emitter.complete_address();
                 emitter.complete_short_branch();
                 emitter.complete_flags();
             }

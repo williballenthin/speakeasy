@@ -807,6 +807,70 @@ fn ignores_the_operand_size_prefix_of_a_near_branch_in_64_bit_code() {
     }
 }
 
+/// The manual of Intel says that the stack segment, not the address size, selects ESP or SP.
+#[test]
+fn uses_the_whole_stack_pointer_with_an_address_size_prefix() {
+    for tier in TIERS {
+        // push 0x11223344; call 1f; hlt; 1: pop ecx; push dword [bx]; pop edx; pop ecx; mov esi, esp; leave; hlt
+        let code = "676844332211 67e801000000 f4 6759 67ff37 675a 6759 89e6 67c9 f4";
+        let mut guest = Guest::new(code, tier);
+        guest.set(arch::X86_REG_EBP, DATA + 0x800);
+        guest.engine.mem_map(0, 0x1000, PERM_MEM_RW).unwrap();
+        guest.engine.mem_write(0x100, &0x5566_7788_u32.to_le_bytes()).unwrap();
+        guest.set(arch::X86_REG_EBX, 0x100);
+        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+        assert_eq!(guest.get(arch::X86_REG_ECX), 0x1122_3344);
+        assert_eq!(guest.get(arch::X86_REG_EDX), 0x5566_7788);
+        assert_eq!(guest.get(arch::X86_REG_ESI), DATA + 0x1000);
+        assert_eq!(guest.get(arch::X86_REG_ESP), DATA + 0x804);
+    }
+}
+
+#[test]
+fn keeps_the_stack_pointer_if_a_push_fails() {
+    // push eax; push 1; push dword [ebx]; call to the next instruction; call; call ebx; push ax
+    for code in ["50", "6a01", "ff33", "e800000000", "e810000000", "ffd3", "6650"] {
+        for is_64bit in [false, true] {
+            for tier in TIERS {
+                let mut guest = Guest::with_mode(code, tier, is_64bit);
+                guest.set(arch::X86_REG_EBX, DATA);
+                guest.set(arch::X86_REG_ESP, DATA);
+                let exit = guest.engine.start(CODE, None, 0);
+                let is_write = matches!(exit, EngineExit::InvalidMemory { access: InvalidAccess::Write, .. });
+                assert!(is_write, "{code}: {exit:?}");
+                assert_eq!((guest.engine.pc(), guest.get(arch::X86_REG_ESP)), (CODE, DATA), "{code}");
+            }
+        }
+    }
+}
+
+/// The manual of Intel says that a 32-bit address in 64-bit code has zeros in the upper half.
+#[test]
+fn extends_a_32_bit_address_in_64_bit_code_with_zeros() {
+    const HIGH: u64 = 0x8765_0000;
+    const VALUE: u64 = 0x9000_0001;
+    const SIGNED: u64 = 0xFFFF_FFFF_9000_0001;
+    // The instruction with the operand [ebx], or [eip+13] in the last case, its code, and RAX after it.
+    let cases = [
+        ("mov eax, [ebx]", "678b03 f4", VALUE),
+        ("movsxd rax, dword [ebx]", "67486303 f4", SIGNED),
+        ("add [ebx], ecx; mov eax, edx", "67010b 89d0 f4", 0),
+        ("lea rax, [ebx]", "67488d03 f4", HIGH),
+        ("push qword [ebx]; pop rax", "67ff33 58 f4", VALUE),
+        ("movsxd rax, dword [eip+13]", "674863050d000000 f4 000000000000000000000000 01000090", SIGNED),
+    ];
+    for (name, code, expected) in cases {
+        for tier in TIERS {
+            let mut guest = Guest::new_64bit(code, tier);
+            guest.engine.mem_map(HIGH, 0x1000, PERM_MEM_RW).unwrap();
+            guest.engine.mem_write(HIGH, &VALUE.to_le_bytes()).unwrap();
+            guest.set(arch::AMD64_REG_RBX, HIGH);
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt, "{name}");
+            assert_eq!(guest.get(arch::AMD64_REG_RAX), expected, "{name}");
+        }
+    }
+}
+
 /// The expected results come from an Intel processor.
 #[test]
 fn keeps_the_register_that_cmpxchg_does_not_write() {

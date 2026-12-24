@@ -41,7 +41,9 @@ The counts of instructions, blocks and memory accesses need no hook. The engine 
 
 icicle supplies the lifter, the p-code interpreter and the JIT. `engines/vm.rs` has the code cache and the run loop. It runs a block in the interpreter first, and the JIT compiles the block when it is hot.
 
-The instruction semantics come from the SLEIGH specification of Ghidra in `deps/sleigh-x86`. The build script compiles the specification, and the binary contains the result. A specification for a decompiler does not need exact flags, faults or access orders, and malware and the report depend on them. So these modules correct it to the results of a processor. A flag that the manual of Intel leaves undefined gets the value that an Intel processor gives, because packers depend on it.
+The instruction semantics come from the x86 SLEIGH specification of Ghidra, with the corrections of the community that [Open SLEIGH](https://github.com/Garfield1002/open_sleigh) collects. The submodule `deps/open_sleigh` pins a commit of it. The specification files have no local changes, so that an update needs only another commit of the submodule. The build script compiles the specification, and the binary contains the result. `sleigh_compiler.rs` leaves out the files of the instruction set extensions that the engine does not have, for example AVX-512, because they make the compiled specification larger and the start slower.
+
+All corrections of the engine are in Rust. A specification for a decompiler does not need exact flags, faults or access orders, and malware and the report depend on them. So these modules correct it to the results of a processor. A flag that the manual of Intel leaves undefined gets the value that an Intel processor gives, because packers depend on it.
 
 - `decode.rs` finds the instructions that need a special path and the encodings that are invalid.
 - `integer.rs`, `lift.rs` and `emit.rs` replace p-code whose flags, order of accesses or address computation differ.

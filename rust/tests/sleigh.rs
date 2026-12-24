@@ -9,7 +9,7 @@ use sleigh_data::{Encoded, Language};
 
 #[test]
 fn embedded_specifications_are_those_of_the_compiler() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("deps").join("sleigh-x86");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deps/open_sleigh/src/x86");
     for is_64bit in [false, true] {
         let embedded = sleigh::get_language_data(is_64bit);
         let mut compiled = Vec::new();
