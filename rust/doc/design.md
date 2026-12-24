@@ -54,6 +54,19 @@ An instruction counts once when it runs. A write to code takes effect from the n
 
 `tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/reports` uses the Python version with the corrections of `tests/compare/corrected.py`. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The numbers of instructions and memory accesses, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
+## The GDB server
+
+`gdb.rs` runs on the thread of the emulator. While the target is stopped, this thread reads the socket itself. It polls for a short time before it sleeps, so a program that sends one command after the other does not wait for a thread to wake. While the target runs, a second thread reads the socket and stops the engine at Ctrl-C. The server collects its replies and sends them when no more commands wait, so a client can send many commands at once.
+
+No feature of the server adds work to each instruction or memory access:
+
+- A breakpoint marks the translated blocks that contain its address, and only these blocks run step by step. A new breakpoint removes the blocks at its address and no others.
+- A watchpoint removes the permission from its bytes, so only an access to these bytes leaves the compiled code.
+- A code range is one comparison for each block, in the run loop of `vm.rs`: the loop keeps the addresses around the current pc where the range does not change. If compiled blocks jump to each other without the loop, this comparison must move into the blocks.
+- New code is found when the VM translates it. The VM discards the blocks of a page when the guest writes to them, so changed code is always translated again, and the VM then compares the page with the bytes that it had at the last translation.
+
+`gdb/conditions.rs` evaluates the bytecode of the conditions.
+
 ## Known differences
 
 The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.

@@ -169,6 +169,22 @@ A `Z0` or `Z1` breakpoint of kind 0 stops at one instruction, as a breakpoint of
 
 The server sends an empty reply to an optional packet that it does not support, as RSP requires. The server does not implement non-stop mode, multiprocess mode, reverse execution or remote file I/O.
 
+## Packets for tools that drive the emulator
+
+The Rust version has more packets, for a program that uses the server to find something in a run, for example the original entry point of a packed file. They keep the decision "stop or continue" in the emulator, because a stop that goes to the client costs about 30 µs. The names that start with `QSpeakeasy` are experimental and can change.
+
+A condition can follow a breakpoint, as GDB sends it: `Z1,<address>,<kind>;X<length>,<bytecode>`. The server evaluates the [agent bytecode](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Agent-Expressions.html) at each hit and stops only if a condition is true or fails. The trace state variable 1 is the number of instructions that ran, and variable 2 is the address of the instruction before the current one.
+
+`QSpeakeasy.CodeRanges:<range>;<range>...` replaces the list of code ranges. A range is `<mode>[<group>],<address>,<size>`, with numbers in hex, and a condition can follow it. The mode `s` stops the target when it comes from a range of another group, and `r` only records such an entry. A range without a group is a group of its own. Code outside all ranges does not count, so the return from an API is no entry. The stop reply has `entered:<address>;`. The program runs at its usual speed in each range, so a range on a whole section has the effect of a removed execute permission without its faults.
+
+`qSpeakeasy.CodeRanges` gives the entries of each range, in the order of the addresses, with a `;` between the ranges and a `/` between the groups that the entries came from: `<group>,<count>,<address>,<from>,<time>`. The last three values are for the last entry: its first instruction, the instruction before it, and the number of instructions that ran.
+
+`QSpeakeasy.NewCode:<off|record|stop>` finds code that the program wrote. When the target is about to run code whose bytes differ from the bytes that the page had before, the server records the entry, or stops the target with `newcode:<address>;`. There is one entry for each page and change. `qSpeakeasy.NewCode` gives and clears the entries as `<address>,<from>,<time>` with a `;` between them. A write that puts back the same bytes is no change.
+
+`QSpeakeasy.CatchApi:1` stops the target at each API call before its handler runs, with `api:<dll>.<name>,<time>;`. The names of APIs can follow, for example `QSpeakeasy.CatchApi:1;GetProcAddress;kernel32.VirtualAlloc`. When the client continues, the handler runs. A client that sets the registers and the pc as after a return replaces the call. `QSpeakeasy.CatchApi:0` ends this. `QCatchSyscalls` does the same for the instructions `syscall` and `sysenter`, with the number of the system call in `syscall_entry`.
+
+`QPassSignals:b` passes the faults to the target. The target then runs as it does without a debugger: the emulator handles each fault, and also runs code in memory without execute permission. When a fault ends the last run, the server sends the final `T05` stop and then `X0b`.
+
 ## Limitations
 
 - One debugger client can connect to a Speakeasy instance.
