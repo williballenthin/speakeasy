@@ -24,7 +24,9 @@ use crate::{
         argparse::{Action, Argument, ArgumentParser, Exit, Match},
         json, parse_int, parse_int_with_prefix, posixpath, repr_str, shlex,
     },
-    speakeasy::{ConfigSource, DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions, describe_io_error},
+    speakeasy::{
+        ConfigSource, DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions, describe_errno, describe_io_error,
+    },
     version::VERSION,
     windows::winemu::ExitEvent,
 };
@@ -297,6 +299,20 @@ fn emulate_binary(job: Job, config: ConfigSource, exit_event: Option<ExitEvent>)
     (report, error)
 }
 
+/// Get an event that Ctrl-C sets, so that the emulation stops and the program writes the report. A second Ctrl-C ends
+/// the program.
+fn get_interrupt_event() -> ExitEvent {
+    let exit_event = ExitEvent::default();
+    let event = exit_event.clone();
+    let _ = ctrlc::set_handler(move || {
+        if event.is_set() {
+            std::process::exit(EXIT_INTERRUPTED);
+        }
+        event.set();
+    });
+    exit_event
+}
+
 fn save_dropped_files(speakeasy: &mut Speakeasy, path: &str) -> Result<(), String> {
     let data = speakeasy.create_file_archive().map_err(|error| describe_error(&error))?;
     if data.is_empty() {
@@ -304,7 +320,13 @@ fn save_dropped_files(speakeasy: &mut Speakeasy, path: &str) -> Result<(), Strin
         return Ok(());
     }
     log::info!("* Saving dropped files archive to {path}");
-    std::fs::write(path, data).map_err(|error| describe_io_error(&error, path))
+    write_file(path, &data)
+}
+
+/// Create or replace a file. The error is its message for the user.
+fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::File::create(path).map_err(|error| describe_io_error(&error, path))?;
+    file.write_all(data).map_err(|error| describe_errno(&error))
 }
 
 /// Check that the program can create or replace the file at `path`, so that a bad path fails before the emulation.
@@ -606,7 +628,9 @@ fn run_main(
         gdb_port,
     };
     let (report, mut error) = if is_in_process {
-        emulate_binary(job, config.into(), None)
+        // While the program waits for a GDB client, Ctrl-C ends it.
+        let exit_event = job.gdb_port.is_none().then(get_interrupt_event);
+        emulate_binary(job, config.into(), exit_event)
     } else {
         let result = EmulationProcess::start(&job).and_then(|process| process.wait(wall_limit));
         result.unwrap_or_else(|error| (None, Some(format!("cannot run the emulation process: {error}"))))
@@ -618,8 +642,7 @@ fn run_main(
             write_output(&format!("{report}\n")).map_err(RunError::Output)?;
         } else {
             log::info!("* Saving emulation report to {}", args.output);
-            if let Err(write_error) = std::fs::write(&args.output, report) {
-                let message = describe_io_error(&write_error, &args.output);
+            if let Err(message) = write_file(&args.output, report.as_bytes()) {
                 log::debug!("report write failed\n{message}");
                 error = Some(add_error(error, format!("failed to write the report: {message}")));
             }

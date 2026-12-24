@@ -160,3 +160,45 @@ fn the_time_limit_of_a_run_ends_an_endless_loop() {
         assert_eq!(report["runs"][0]["error"]["type"], "per_run_time_limit");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_interrupt_stops_the_emulation_and_the_program_writes_the_report() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let directory = Directory::new("interrupt");
+    let target = directory.write("loop.bin", b"\xeb\xfe");
+    for mode in [&[][..], &["--no-mp"]] {
+        let args = ["-t", &target, "--raw", "--arch", "x86", "--limits-per-run-time", "0"];
+        let mut process = Command::new(env!("CARGO_BIN_EXE_speakeasy"))
+            .args([&args, mode].concat())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(process.stderr.take().unwrap());
+        let mut line = String::new();
+        while line != "* exec: shellcode\n" {
+            line.clear();
+            assert_ne!(log.read_line(&mut line).unwrap(), 0);
+        }
+        let pid = rustix::process::Pid::from_child(&process);
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        std::io::copy(&mut log, &mut std::io::sink()).unwrap();
+        let mut report = Vec::new();
+        process.stdout.take().unwrap().read_to_end(&mut report).unwrap();
+        assert_eq!(process.wait().unwrap().code(), Some(0));
+        let report: Value = serde_json::from_slice(&report).unwrap();
+        assert_eq!(report["runs"][0]["type"], "shellcode");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_device_is_a_write_error() {
+    let directory = Directory::new("full");
+    let target = directory.write("sc.bin", b"\xc3");
+    let output = run(&["-t", &target, "--raw", "--arch", "x86", "-o", "/dev/full"]);
+    check_exit(&output, 1, "error: failed to write the report: [Errno 28] No space left on device\n");
+}

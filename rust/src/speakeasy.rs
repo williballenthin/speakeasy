@@ -185,13 +185,18 @@ fn validate_config(data: &Value) -> Result<SpeakeasyConfig> {
     })
 }
 
-/// Get the message of a host file error, with the number of the error and the path.
-pub(crate) fn describe_io_error(error: &std::io::Error, path: &str) -> String {
+/// Get the message of a host error, with the number of the error.
+pub(crate) fn describe_errno(error: &std::io::Error) -> String {
     let text = error.to_string();
     match (error.raw_os_error(), text.split_once(" (os error")) {
-        (Some(number), Some((message, _))) => format!("[Errno {number}] {message}: {}", repr_str(path)),
-        _ => format!("{text}: {}", repr_str(path)),
+        (Some(number), Some((message, _))) => format!("[Errno {number}] {message}"),
+        _ => text,
     }
+}
+
+/// Get the message of a host file error, with the number of the error and the path.
+pub(crate) fn describe_io_error(error: &std::io::Error, path: &str) -> String {
+    format!("{}: {}", describe_errno(error), repr_str(path))
 }
 
 fn read_start_of_file(path: &str) -> Result<Vec<u8>> {

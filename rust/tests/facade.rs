@@ -276,3 +276,131 @@ fn a_config_with_a_wrong_value_is_an_error() {
     let error = Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).err().unwrap();
     assert!(error.to_string().starts_with("Invalid config: "), "{error}");
 }
+
+fn get_error_type(se: &mut Speakeasy) -> Option<String> {
+    let report = se.get_report().unwrap();
+    report.runs[0].error.as_ref().map(|error| error.r#type.as_str().to_owned())
+}
+
+#[test]
+fn an_invalid_memory_hook_that_returns_false_stops_the_hooks_after_it_and_fails_the_access() {
+    for (result, calls, error) in [
+        (true, &[(1, 0x1000_0000), (2, 0x1000_0000)][..], "invalid_read"),
+        (false, &[(1, 0x1000_0000)], "internal_error"),
+    ] {
+        let mut se = make_speakeasy(&[]);
+        let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+        let seen = Calls::default();
+        for (hook, value) in [(1, result), (2, true)] {
+            let seen = seen.clone();
+            se.add_mem_invalid_hook(move |_, _, address, _, _| {
+                seen.borrow_mut().push((hook, address));
+                Ok(value)
+            });
+        }
+        run_code(&mut se, address, &decode_hex("a1000000109090c3"));
+        assert_eq!(*seen.borrow(), calls);
+        assert_eq!(get_error_type(&mut se).as_deref(), Some(error));
+    }
+}
+
+#[test]
+fn an_api_returns_the_value_of_the_last_hook_that_matches() {
+    let mut se = make_speakeasy(&[]);
+    let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    let calls = Calls::default();
+    for (module, name, value) in [("kernel32", "GetTick*", 5), ("*", "GetTickCount", 6), ("ntdll", "*", 7)] {
+        let calls = calls.clone();
+        let hook = move |emu: &mut _,
+                         _: &str,
+                         original: Option<speakeasy::hooks::OriginalApi<'_>>,
+                         args: &mut Vec<u64>| {
+            let ticks = original.unwrap()(emu, args)?;
+            calls.borrow_mut().push((value, u64::from(ticks.is_some())));
+            Ok(Some(value))
+        };
+        se.add_api_hook(hook, module, name, 0, None);
+    }
+    let code = get_tick_count_code(&mut se);
+    run_code(&mut se, address, &code);
+    assert_eq!(*calls.borrow(), [(5, 1), (6, 1)]);
+    assert_eq!(se.get_report().unwrap().runs[0].return_value, Some(6));
+}
+
+#[test]
+fn an_invalid_instruction_hook_can_continue_after_the_instruction() {
+    let mut se = make_speakeasy(&[]);
+    let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    se.add_invalid_instruction_hook(|emu| {
+        let pc = emu.get_pc();
+        emu.set_pc(pc + 2);
+        Ok(true)
+    });
+    run_code(&mut se, address, &decode_hex("0f0b40c3"));
+    assert_eq!(get_error_type(&mut se), None);
+    assert_eq!(se.get_report().unwrap().runs[0].return_value, Some(1));
+}
+
+#[test]
+fn a_memory_map_hook_gets_each_new_map() {
+    type Map = (u64, u64, Option<String>, u32, u32);
+    let mut se = make_speakeasy(&[]);
+    se.load_shellcode(None, "x86", Some(vec![0xC3]), None).unwrap();
+    let maps = Rc::<RefCell<Vec<Map>>>::default();
+    let seen = maps.clone();
+    se.add_mem_map_hook(
+        move |_, base, size, tag, perms, flags| {
+            seen.borrow_mut().push((base, size, tag.map(str::to_owned), perms, flags));
+            Ok(())
+        },
+        1,
+        0,
+    );
+    let base = se.mem_alloc(0x1800, Some(0x2000_0000), Some("x.y")).unwrap();
+    // The range at the base is not free now.
+    let next = se.mem_alloc(0x10, Some(base), None).unwrap();
+    assert_eq!((base, next), (0x2000_0000, 0x2000_2000));
+    let expected = [
+        (base, 0x2000, Some("x.y.0x20000000".to_owned()), 22, 0),
+        (next, 0x1000, Some("speakeasy.None.0x20002000".to_owned()), 22, 0),
+    ];
+    assert_eq!(*maps.borrow(), expected);
+}
+
+#[test]
+fn a_hook_stops_the_emulation_and_a_resume_continues_it() {
+    let mut se = make_speakeasy(&[]);
+    let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    let calls = Calls::default();
+    let seen = calls.clone();
+    se.add_code_hook(
+        move |emu, pc, size| {
+            seen.borrow_mut().push((pc - address, size.into()));
+            if pc == address + 2 {
+                emu.stop();
+            }
+            Ok(())
+        },
+        1,
+        0,
+    );
+    run_code(&mut se, address, &decode_hex("90909090c3"));
+    assert_eq!(calls.take(), [(0, 1), (1, 1), (2, 1)]);
+    assert_eq!(get_error_type(&mut se), None);
+    se.resume(address + 1, None).unwrap();
+    assert_eq!(calls.take(), [(1, 1), (2, 1)]);
+    assert_eq!(se.get_pc().unwrap(), address + 2);
+}
+
+#[test]
+fn a_call_runs_a_function_with_its_arguments_as_a_new_run() {
+    let mut se = make_speakeasy(&[]);
+    // mov eax, [esp + 4]; add eax, [esp + 8]; ret 8
+    let address = se.load_shellcode(None, "x86", Some(decode_hex("8b44240403442408c20800")), None).unwrap();
+    se.run_shellcode(address, DEFAULT_STACK_COMMIT, 0).unwrap();
+    se.call(address, &[0x30, 0x12]).unwrap();
+    let report = se.get_report().unwrap();
+    let run = &report.runs[1];
+    assert_eq!((run.r#type.as_str(), run.start_address, run.return_value), ("call", address, Some(0x42)));
+    assert_eq!(run.args, [0x30, 0x12]);
+}

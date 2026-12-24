@@ -381,7 +381,11 @@ fn validate_bool(value: &Value, state: &mut State) -> Option<Value> {
             "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
             _ => None,
         },
-        Value::Int(number) => number.to_u8().filter(|number| *number < 2).map(|number| number == 1),
+        Value::Int(number) if number.to_i64().is_some() => match number.to_u8() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
         Value::Float(1.0) => Some(true),
         Value::Float(0.0) => Some(false),
         Value::Float(number) if number.fract() == 0.0 && is_i64(*number) => None,

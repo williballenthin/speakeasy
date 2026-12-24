@@ -413,6 +413,89 @@ def use_protocol(client):
     client.read_byte()
 
 
+def stop_at_modules(client):
+    """Continue to the end, and read the modules after each stop."""
+    client.disable_acks()
+    while client.is_stopped(client.send("c")):
+        client.read_xfer("libraries")
+        client.get_pc()
+    client.read_byte()
+
+
+def break_at_threads(client):
+    """Break at the start of each thread. The first thread starts at the instruction whose fault ends the first run."""
+    client.disable_acks()
+    fault = client.get_pc() + 2 * 21
+    for offset in (0, 5):
+        client.send(f"Z0,{fault + offset:x},1")
+    run_after_stops(client)
+
+
+def run_after_stops(client):
+    # An API without a handler stops each continue again.
+    for _ in range(5):
+        if not client.is_stopped(client.send("c")):
+            break
+        client.send("g")
+    client.send("k")
+    client.read_byte()
+
+
+def leave_at_fault(client):
+    client.disable_acks()
+    client.send("c")
+    client.send("D")
+    client.read_byte()
+
+
+def kill_at_fault(client):
+    client.disable_acks()
+    client.send("c")
+    client.send("k")
+    client.read_byte()
+
+
+def resume_with_signal(client):
+    client.disable_acks()
+    client.send("c")
+    client.send("C0b")
+    client.send("g")
+    client.send("vCont;C0b:1")
+    run_after_stops(client)
+
+
+def redirect_unsupported_call(client):
+    """Continue to the API without a handler, and set the pc after its call."""
+    client.disable_acks()
+    pc = client.get_pc()
+    client.send("c")
+    client.get_pc()
+    client.send(f"P{client.pc_index:x}={struct.pack('<I', pc + 19).hex()}")
+    client.send("s")
+    run_after_stops(client)
+
+
+def patch_unsupported_call(client):
+    """Continue to the API without a handler, and replace its first instruction with inc eax; ret."""
+    client.disable_acks()
+    client.send("c")
+    client.send(f"M{client.get_pc():x},2:40c3")
+    client.send("s")
+    client.send("g")
+    run_after_stops(client)
+
+
+def watch_one_address(client):
+    """Set a watchpoint for each access and a watchpoint for writes at one address, and remove the first."""
+    client.disable_acks()
+    get_steps(client, 5)
+    address = client.get_sp()
+    for payload in ("Z4", "Z2", "c", "z4", "c", "c"):
+        client.send(payload if payload == "c" else f"{payload},{address:x},4")
+    client.send("k")
+    client.read_byte()
+
+
 def interrupt(client):
     client.disable_acks()
     client.send_raw(make_packet(b"c"))
@@ -448,11 +531,52 @@ LOOP_X64 = bytes.fromhex("6a00 50 488b0424 48ffc0 48890424 4801442408 58 483dc80
 # mov edi, esp; sub edi, 0x40; mov esi, esp; mov ecx, 5; cld; rep movsb; ret
 STRING_X86 = bytes.fromhex("89e7 83ef40 89e6 b905000000 fc f3a4 c3")
 FAULT_X86 = bytes.fromhex("31c0 40 a100000000 40 c3")
+# xor eax, eax; mov [rax], ecx; ret
+FAULT_X64 = bytes.fromhex("31c0 8908 c3")
+HALT = bytes.fromhex("90 f4 90 c3")
+# mov ecx, 5; int 0x29; ret
+FAST_FAIL = bytes.fromhex("b905000000 cd29 c3")
+# push 0x401; popfd; nop; ret
+TRAP_FLAG_X86 = bytes.fromhex("6801010000 9d 90 90 c3")
+# push 0xc3; push esp; ret, which goes to the stack
+X87_X86 = bytes.fromhex("dd0424 d9e8 dec1 d9ee dd1c24 0f281c24 c3")
+X87_X64 = bytes.fromhex("dd0424 d9e8 dec1 d9ee dd1c24 0f280c24 c3")
+# mov eax, [0xfeedf000]; ret
+RESERVED_X86 = bytes.fromhex("a100f0edfe c3")
+STACK_CODE_X86 = bytes.fromhex("68c3c3c3c3 54 c3")
 
 
 def make_api_calls(base, iat):
     call = b"\xff\x15" + struct.pack("<I", base + iat["kernel32.dll", "GetVersion"])
     return b"\x90" + call + b"\x90" + call + b"\xc3"
+
+
+def make_exit(base, iat):
+    r"""Get code that loads a DLL and then ends the process with the exit code 3."""
+    load, exit_process = (base + iat["kernel32.dll", name] for name in ("LoadLibraryA", "ExitProcess"))
+    code = b"\x68" + struct.pack("<I", base + 0x2000) + b"\xff\x15" + struct.pack("<I", load)
+    return code + b"\x6a\x03\xff\x15" + struct.pack("<I", exit_process) + b"\xc3"
+
+
+def make_threads(base, iat):
+    """Get code that creates a thread at its own fault and a thread at the code after it, and then faults."""
+    code = b""
+    size = 2 * 21
+    for start in (size, size + 5):
+        code += b"\x6a\x00" * 3 + b"\x68" + struct.pack("<I", base + 0x1000 + start) + b"\x6a\x00" * 2
+        code += b"\xff\x15" + struct.pack("<I", base + iat["kernel32.dll", "CreateThread"])
+    # mov eax, [0]; inc eax; ret 4
+    return code + b"\xa1\0\0\0\0\x40\xc2\x04\x00"
+
+
+def make_callback(base, iat):
+    """Get code that calls an API with a guest callback, and then an API without a handler."""
+    callback = base + 0x1000 + 22
+    code = b"\x6a\x07\x68" + struct.pack("<I", callback)
+    code += b"\xff\x15" + struct.pack("<I", base + iat["user32.dll", "EnumWindows"])
+    code += b"\xff\x15" + struct.pack("<I", base + iat["user32.dll", "NoSuchFunction"])
+    # inc eax; nop; ret; mov eax, [esp + 8]; ret 8
+    return code + b"\x40\x90\xc3" + b"\x8b\x44\x24\x08\xc2\x08\x00"
 
 
 def make_programs():
@@ -464,20 +588,72 @@ def make_programs():
         "fault_x86.exe": build_pe(text=FAULT_X86)[0],
         "spin_x86.exe": build_pe(text=b"\x90\xeb\xfd")[0],
         "api_x86.exe": api,
+        "fault_x64.exe": build_pe(64, text=FAULT_X64)[0],
+        "halt_x86.exe": build_pe(text=HALT)[0],
+        "halt_x64.exe": build_pe(64, text=HALT)[0],
+        "fast_fail_x86.exe": build_pe(text=FAST_FAIL)[0],
+        "trap_flag_x86.exe": build_pe(text=TRAP_FLAG_X86)[0],
+        "stack_code_x86.exe": build_pe(text=STACK_CODE_X86)[0],
+        "exit_x86.exe": build_pe(
+            text=make_exit, data=b"winhttp.dll\0", imports={"kernel32.dll": ["LoadLibraryA", "ExitProcess"]}
+        )[0],
+        "x87_x86.exe": build_pe(text=X87_X86)[0],
+        "x87_x64.exe": build_pe(64, text=X87_X64)[0],
+        "reserved_x86.exe": build_pe(text=RESERVED_X86)[0],
+        "threads_x86.exe": build_pe(text=make_threads, imports={"kernel32.dll": ["CreateThread"]})[0],
+        "callback_x86.exe": build_pe(text=make_callback, imports={"user32.dll": ["EnumWindows", "NoSuchFunction"]})[0],
+        "shellcode_x86.bin": LOOP_X86,
+        "shellcode_x64.bin": LOOP_X64,
     }
-    for name in ("dll_test_x86.dll", "dll_test_x64.dll", "wdm_test_x86.sys", "wdm_test_x64.sys"):
+    for name in (
+        "dll_test_x86.dll",
+        "dll_test_x64.dll",
+        "wdm_test_x86.sys",
+        "wdm_test_x64.sys",
+        "seh_test_x86.exe",
+        "seh_cases_x64.exe",
+        "thread_cases_x86.exe",
+        "parent_x86.exe",
+    ):
         programs[name] = lzma.decompress((ROOT / "tests/bins" / f"{name}.xz").read_bytes())
     return programs
 
 
 COMMON = [query, read_memory_map, access_registers, access_memory, step, run_to_end]
 SCRIPTS = {
-    "loop_x86.exe": [*COMMON, use_breakpoints, resume_at_address, watch, use_protocol, disconnect, kill_after_stop],
+    "loop_x86.exe": [
+        *COMMON,
+        use_breakpoints,
+        resume_at_address,
+        watch,
+        watch_one_address,
+        use_protocol,
+        disconnect,
+        kill_after_stop,
+    ],
     "loop_x64.exe": [*COMMON, use_breakpoints, resume_at_address, watch],
     "string_x86.exe": [step, watch, run_to_end],
     "fault_x86.exe": [step, run_to_end],
     "spin_x86.exe": [interrupt],
     "api_x86.exe": [step, run_to_end, use_breakpoints],
+    "fault_x64.exe": [step, run_to_end],
+    "halt_x86.exe": [step, run_to_end],
+    "halt_x64.exe": [step, run_to_end],
+    "fast_fail_x86.exe": [step, run_to_end],
+    "trap_flag_x86.exe": [step, run_to_end],
+    "stack_code_x86.exe": [step, run_to_end],
+    "exit_x86.exe": [query, step, run_to_end, stop_at_modules],
+    "x87_x86.exe": [step],
+    "x87_x64.exe": [step],
+    "reserved_x86.exe": [step, run_to_end],
+    "threads_x86.exe": [step, run_to_end, break_at_threads, leave_at_fault, kill_at_fault, resume_with_signal],
+    "callback_x86.exe": [step, run_to_end],
+    "shellcode_x86.bin": [*COMMON, use_breakpoints],
+    "shellcode_x64.bin": [*COMMON, use_breakpoints],
+    "seh_test_x86.exe": [run_to_end],
+    "seh_cases_x64.exe": [run_to_end],
+    "thread_cases_x86.exe": [run_to_end],
+    "parent_x86.exe": [run_to_end],
     "dll_test_x86.dll": [query, step, run_to_end, watch],
     "dll_test_x64.dll": [query, step, run_to_end],
     "wdm_test_x86.sys": COMMON,
@@ -492,6 +668,8 @@ class Server:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
+        if path.suffix == ".bin":
+            args = ["--raw", "--arch", "x64" if "x64" in path.name else "x86", *args]
         command = [program, "-t", path.name, "--gdb", "--gdb-port", str(self.port), *args]
         self.process = subprocess.Popen(
             command, cwd=path.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -588,6 +766,11 @@ def main():
         limited = Path(directory) / "loop_x86.exe"
         limits = ["--limits-instructions", "50"]
         cases.append(("loop_x86.exe limit", lambda p: run_script(p, limited, run_to_end, limits)))
+        cases.append(("loop_x86.exe limit, breakpoints", lambda p: run_script(p, limited, use_breakpoints, limits)))
+        unsupported = Path(directory) / "callback_x86.exe"
+        for script in (step, redirect_unsupported_call, patch_unsupported_call):
+            name = f"callback_x86.exe {script.__name__}, no stubs"
+            cases.append((name, lambda p, s=script: run_script(p, unsupported, s, ["--no-apis-stubs"])))
 
         different = 0
         cases = [(name, run) for name, run in cases if args.filter in name]

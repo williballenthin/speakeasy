@@ -2,8 +2,9 @@
 Run the command line of the Python version and of the Rust version, and print each difference.
 
 Each case runs in a new directory with the same input files. The script compares the exit code, the standard output, the
-standard error and the files that the program writes. It removes only the times, the paths of the signature files, and
-the Python tracebacks that ``--verbose`` adds. In a terminal, it compares the characters and the styles of the screen.
+standard error and the files that the program writes. It removes only the times, the paths of the signature files, the
+source line of a Python warning, and the Python tracebacks that ``--verbose`` adds. If the time ends the emulation, it
+also removes the instruction counts. In a terminal, it compares the characters and the styles of the screen.
 """
 
 import argparse
@@ -93,11 +94,22 @@ def make_files():
         "list.json": b"[]",
         "type.json": b'{"limits": {"per_run_time": "x"}, "unknown": 1}',
         "limits.json": b'{"limits": {"instructions": 100}}',
+        "myfile.txt": b"next to the input",
+        "groups.json": b'{"runs": {"exports": false}, "memory": {"accesses": false}, "system": {"hostname": "file"}}',
         "command.json": b'{"process": {"command_line": "a.exe b"}}',
     }
     offset = struct.unpack_from("<I", files["arm.exe"], 0x3C)[0]
     struct.pack_into("<H", files["arm.exe"], offset + 4, 0x1C0)
-    for path in ("dll_test_x86.dll", "wdm_test_x86.sys", "wdm_test_x64.sys", "argv_test_x86.exe"):
+    for path in (
+        "dll_test_x86.dll",
+        "dll_test_x64.dll",
+        "wdm_test_x86.sys",
+        "wdm_test_x64.sys",
+        "argv_test_x86.exe",
+        "file_access_test_x86.exe",
+        "parent_x86.exe",
+        "seh_test_x86.exe",
+    ):
         files[path] = lzma.decompress((ROOT / "tests/bins" / f"{path}.xz").read_bytes())
     return files
 
@@ -247,6 +259,17 @@ RUN_CASES = [
     ["-t", "dll_test_x86.dll", "--no-runs-exports"],
     ["-t", "wdm_test_x86.sys", "--no-runs-exports"],
     ["-t", "wdm_test_x64.sys", "--no-runs-exports"],
+    ["-t", "dll_test_x86.dll", "-c", "groups.json"],
+    ["-t", "dll_test_x86.dll", "-c", "groups.json", "--runs-exports", "--memory-accesses", "--system-hostname", "flag"],
+    ["-t", "dll_test_x64.dll", "-v"],
+    ["-t", "seh_test_x86.exe", "-v"],
+    ["-t", "parent_x86.exe"],
+    ["-t", "parent_x86.exe", "--no-runs-children"],
+    ["-t", "argv_test_x86.exe", "--argv", "a 'b c' \"d\\\\e\" ''"],
+    ["-t", "file_access_test_x86.exe", "--process-current-dir", "c:\\"],
+    ["-t", "file_access_test_x86.exe", "--process-current-dir", "c:\\", "--no-auto-mount"],
+    ["-t", "file_access_test_x86.exe", "--no-auto-mount", "-V", "text.txt:c:\\myfile.txt"],
+    ["-t", "ret.exe", "-o", "/dev/full"],
     ["-t", "ret.bin", "--raw", "--arch", "x86"],
     ["-t", "ret.bin", "--raw", "--arch", "AMD64", "--raw-offset", "2"],
     ["-t", "ret.bin", "--raw", "--arch", "x86", "--raw-offset", "-1"],
@@ -269,6 +292,7 @@ def normalize_error(text):
     """Remove the times and the tracebacks from the log."""
     lines = []
     is_traceback = False
+    text = re.sub(r"^/\S+:\d+: UserWarning: (.*)\n  .*", r"\1", text, flags=re.MULTILINE)
     for line in text.splitlines():
         # The chain of a traceback has empty lines, and other text at the start of a line.
         if line in (
@@ -296,6 +320,11 @@ def describe_archive(data):
         ]
 
 
+def remove_counts(report):
+    """Remove the instruction counts, which depend on the speed of the processor when the time ends the emulation."""
+    return re.sub(r'("(?:instruction_count|execs)": )\d+', r"\g<1>0", report)
+
+
 def get_output(data):
     text = data.decode()
     try:
@@ -308,6 +337,10 @@ def get_output(data):
         text = json.dumps(value, indent=1)
         return re.sub(r'("(?:tick|execution_elapsed|instr_count)": )[\d.]+', r"\g<1>0", text)
     return text
+
+
+def run_timed_case(program, args, action=None):
+    return {name: remove_counts(value) for name, value in run_case(program, args, None, action).items()}
 
 
 def run_case(program, args, columns=None, action=None):
@@ -427,6 +460,13 @@ def interrupt(process):
     process.send_signal(signal.SIGINT)
 
 
+def kill_child(process):
+    time.sleep(6)
+    children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
+    # The child process of the emulation starts last.
+    os.kill(int(children[-1]), signal.SIGKILL)
+
+
 def compare(name, run, programs, show_equal):
     """Print the differences of one case. Return whether both programs gave the same result."""
     try:
@@ -466,9 +506,10 @@ def main():
         add("help", columns, lambda program, columns=columns: run_case(program, ["--help"], columns))
         add("help", f"{columns} error", lambda program, columns=columns: run_case(program, ["-x"], columns))
     for case in RUN_CASES:
-        add("runs", case, lambda program, case=case: run_case(program, case))
+        run = run_timed_case if "0.5" in case else run_case
+        add("runs", case, lambda program, case=case, run=run: run(program, case))
         if "-o" not in case and "--gdb" not in case:
-            add("runs", [*case, "--no-mp"], lambda program, case=case: run_case(program, [*case, "--no-mp"]))
+            add("runs", [*case, "--no-mp"], lambda program, case=case, run=run: run(program, [*case, "--no-mp"]))
     for width in (0, 20, 45, 80, 200):
         for variables in ({}, {"NO_COLOR": "1"}, {"TERM": "dumb"}, {"FORCE_COLOR": ""}, {"COLUMNS": "50"}):
             for case in (["-t", "ret.exe", "-v"], ["-t", "text.txt"], ["-t", "fault.exe", "--process-env", "a=b\tc"]):
@@ -481,9 +522,14 @@ def main():
                 )
     loop = ["-t", "loop.bin", "--raw", "--arch", "x86", "--limits-per-run-time", "0"]
     limit = ["--limits-total-time", "4"]
-    add("signals", "timeout", lambda program: run_case(program, [*loop, *limit]))
-    add("signals", "timeout, no child", lambda program: run_case(program, [*loop, *limit, "--no-mp"]))
-    add("signals", "interrupt", lambda program: run_case(program, [*loop, "--limits-total-time", "0"], None, interrupt))
+    endless = [*loop, "--limits-total-time", "0"]
+    for name, command, action in (
+        ("timeout", [*loop, *limit], None),
+        ("timeout, no child", [*loop, *limit, "--no-mp"], None),
+        ("interrupt", endless, interrupt),
+        ("killed child", endless, kill_child),
+    ):
+        add("signals", name, lambda program, command=command, action=action: run_timed_case(program, command, action))
 
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as executor:
         programs = (args.python, args.rust)
