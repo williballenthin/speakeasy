@@ -1484,6 +1484,7 @@ dependencies = [
  "md-5",
  "num-bigint",
  "num-traits",
+ "object 0.40.0",
  "pcode",
  "regex",
  "rustc-hash",

@@ -4,11 +4,13 @@ use std::collections::{BTreeMap, HashSet};
 use indexmap::IndexMap;
 
 use crate::{
+    artifacts::get_sha256,
     bail,
     common::{PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE, RegionProtection, get_protection_regions},
+    pe::Pe,
     profiler::{InputMetadata, Run},
     pyutil::ntpath,
     report::{Arch, ErrorInfo, ErrorType, FileType},
@@ -17,17 +19,18 @@ use crate::{
         api_image::ApiModuleLoader,
         api_registry::{ApiEntry, SymbolRef, module_name},
         common::{
-            EMU_RESERVED, EMU_RESERVED_END, GDT_ACCESS_BITS, GDT_FLAGS, PeParser, START_TICK_COUNT,
-            TEB_ADDRESS_AMD64, TEB_ADDRESS_X86, get_dll_hosts, normalize_dll_name,
+            EMU_RESERVED, EMU_RESERVED_END, GDT_ACCESS_BITS, GDT_FLAGS, START_TICK_COUNT, TEB_ADDRESS_AMD64,
+            TEB_ADDRESS_X86, get_dll_hosts, normalize_dll_name,
         },
         export_manifest::get_ordinal_name,
         fileman::FileManager,
         loaders::{
-            ExportEntry, ExportKind, ImageSource, LoadedImage, ModuleType, PeLoader, RuntimeModule,
-            is_dep_enabled, relocate_image,
+            ExportEntry, ExportKind, ImageSource, LoadedImage, ModuleType, RuntimeModule, is_dep_enabled,
+            make_pe_image, relocate_image,
         },
         mapped_imports::get_import_slots,
         objman::{Process, Thread},
+        win32::read_host_file,
         winemu::WindowsEmulator,
     },
     winenv::{
@@ -371,21 +374,6 @@ impl WindowsEmulator {
 
     // Images
 
-    /// Parse a PE file or buffer without loading it into the emulator.
-    ///
-    /// # Errors
-    /// `Windows`: if there is no file at `path`, or if the data is not a PE file.
-    pub fn load_pe(path: Option<&str>, data: Option<Vec<u8>>) -> Result<PeParser> {
-        let data = data.filter(|data| !data.is_empty());
-        if data.is_none() {
-            let Some(path) = path else { bail!(Windows, "No PE data to parse") };
-            if !std::path::Path::new(path).exists() {
-                bail!(Windows, "File: {path} not found");
-            }
-        }
-        PeParser::new(path, data, "").map_err(|error| EmuError::Windows(format!("Invalid PE: {error}")))
-    }
-
     /// Bind the imports of a PE that the guest mapped itself, for example by process hollowing.
     ///
     /// Bind each valid IAT slot, and skip the invalid slots. If OriginalFirstThunk is zero, the IAT can have addresses that
@@ -441,28 +429,24 @@ impl WindowsEmulator {
     }
 
     /// Record the metadata of the input file in the report.
-    pub(crate) fn set_input_metadata(&mut self, pe: &mut PeParser) -> Result<()> {
-        let file_type = if pe.is_driver()? {
-            Some(FileType::Driver)
-        } else if pe.is_dll() {
-            Some(FileType::Dll)
-        } else if pe.is_exe()? {
-            Some(FileType::Exe)
-        } else {
-            None
-        };
+    pub(crate) fn set_input_metadata(&mut self, pe: &Pe, path: Option<&str>, data: &[u8]) {
+        let get_absolute_path =
+            |path: &str| std::path::absolute(path).map_or(path.into(), |path| path.to_string_lossy().into());
         let metadata = InputMetadata {
-            path: Some(pe.path.clone()).filter(|path| !path.is_empty()),
-            sha256: Some(pe.hash.clone()),
-            size: Some(pe.file_size as u64),
-            arch: get_report_arch(pe.arch),
-            file_type,
+            path: path.map(get_absolute_path),
+            sha256: Some(get_sha256(data)),
+            size: Some(data.len() as u64),
+            arch: get_report_arch(pe.headers.get_arch()),
+            file_type: Some(match pe.get_type() {
+                ModuleType::Driver => FileType::Driver,
+                ModuleType::Dll => FileType::Dll,
+                _ => FileType::Exe,
+            }),
             emu_version: self.get_emu_version().to_owned(),
             os_run: self.get_osver_string(),
             ..Default::default()
         };
         self.add_input_metadata(metadata);
-        Ok(())
     }
 
     pub(crate) fn add_input_metadata(&mut self, metadata: InputMetadata) {
@@ -817,10 +801,10 @@ impl WindowsEmulator {
         }
         winapi::init_api_module(self, &name)?;
 
-        let mut image = if data.is_some() {
-            PeLoader::new(None, data, &emu_path).make_image(None)?
+        let mut image = if let Some(data) = data {
+            make_pe_image(Pe::parse(&data)?)
         } else if let Some(path) = native_path {
-            PeLoader::new(Some(path.to_string_lossy().into_owned()), None, &emu_path).make_image(None)?
+            make_pe_image(Pe::parse(&read_host_file(&path.to_string_lossy())?)?)
         } else {
             let handler = winapi::get_api_module(&name).map(|module| module.names());
             let nt_handler =
@@ -837,6 +821,7 @@ impl WindowsEmulator {
             .make_image()?
         };
         image.name = name;
+        image.emu_path = emu_path.clone();
         image.module_type = get_module_type(&emu_path);
         let is_guest_pe = image.source == ImageSource::GuestPe;
         let module = self.load_image(image, base, false)?;

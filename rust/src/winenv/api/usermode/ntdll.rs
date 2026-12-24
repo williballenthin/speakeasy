@@ -5,7 +5,6 @@ use speakeasy_macros::api_handler;
 
 use super::kernel32;
 use crate::{
-    bail,
     common::InvalidAccess,
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
@@ -465,10 +464,7 @@ impl Ntdll {
         let Some(resource) = kernel32::find_resource(&pe.borrow(), &name, &r#type) else {
             return Ok(ddk::STATUS_RESOURCE_DATA_NOT_FOUND);
         };
-        let Some(entry_rva) = resource.entry_rva else {
-            bail!(Value, "unsupported operand type(s) for +: 'int' and 'NoneType'")
-        };
-        let address = pe.borrow().base.wrapping_add(entry_rva);
+        let address = pe.borrow().base.wrapping_add(resource.entry_rva);
         api::write_ptr(emu, ResourceDataEntry, address)?;
         Ok(ddk::STATUS_SUCCESS)
     }

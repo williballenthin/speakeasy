@@ -7,23 +7,22 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use speakeasy::{
     errors::{EmuError, Result},
-    pe::PeError,
+    pe::{Headers, Pe},
     profiler_events::ApiArgType,
     pyutil::datetime::DateTime,
     windows::{
         api_image::{ApiModuleLoader, HandlerNames, encode_api_stub, encode_jump},
         call_site::{CallSiteDecoder, GuestState, find_call_site},
         common::{
-            PeParser, THISCALL_MEMBER, get_datetime_from_filetime, get_dll_hosts, get_filetime,
-            normalize_dll_name,
+            THISCALL_MEMBER, get_datetime_from_filetime, get_dll_hosts, get_filetime, normalize_dll_name,
         },
         export_manifest::{
             ExportManifest, get_export_manifest, get_export_names, get_ordinal_name, get_ordinal_names,
             get_resource_names,
         },
         loaders::{
-            LoadedImage, PeLoader, ResourceId, RuntimeModule, ShellcodeLoader, get_prot_string,
-            is_dep_enabled, perms_from_section_chars, relocate_image, validate_forwarder,
+            ImportSource, LoadedImage, ResourceId, RuntimeModule, get_prot_string, is_dep_enabled,
+            make_pe_image, perms_from_section_chars, relocate_image, validate_forwarder,
         },
         mapped_imports::get_import_slots,
         unwind::{
@@ -42,6 +41,11 @@ use speakeasy::{
         defs::windows::windows::CONTEXT64,
     },
 };
+
+#[allow(dead_code)]
+#[path = "../common/fixtures.rs"]
+mod fixtures;
+use fixtures::read_program;
 
 thread_local! {
     /// The warnings of the current test.
@@ -147,15 +151,6 @@ impl Memory {
     }
 }
 
-fn describe_error(error: PeError) -> Value {
-    let kind = match error {
-        PeError::Format(_) => "format",
-        PeError::Value(_) => "value",
-        PeError::Other(_) => "other",
-    };
-    json!([kind, error.to_string()])
-}
-
 fn collect<T: Into<Value>>(values: impl IntoIterator<Item = T>) -> Value {
     values.into_iter().map(Into::into).collect()
 }
@@ -220,87 +215,186 @@ fn describe_image(image: &LoadedImage) -> Value {
     })
 }
 
-fn describe_parser(data: &[u8], result: &mut serde_json::Map<String, Value>) -> Result<(), PeError> {
-    let mut pe = PeParser::new(None, Some(data.to_vec()), "emu")?;
-    let imports = collect(pe.imports.iter().map(|(address, (dll, name))| json!([address, dll, name])));
-    let values = json!([
-        imports,
-        pe.file_size,
-        pe.base,
-        pe.hash,
-        pe.image_size,
-        get_digest(&pe.mapped_image),
-        pe.ep,
-        pe.stack_commit,
-        pe.arch,
-        pe.is_dotnet(),
-        pe.is_dll(),
-        pe.is_exe()?
-    ]);
-    result.insert("parser".to_owned(), values);
-    pe.rebase(pe.base + 0x20000)?;
-    result.insert("rebased".to_owned(), json!([pe.base, get_digest(&pe.mapped_image), pe.imports.len()]));
-    Ok(())
+fn load_image(data: &[u8]) -> LoadedImage {
+    make_pe_image(Pe::parse(data).unwrap())
 }
 
-fn describe_pe(data: &[u8]) -> Value {
-    take_messages();
-    let mut result = serde_json::Map::new();
-    match PeLoader::new(None, Some(data.to_vec()), "C:\\Windows\\Rich.X.dll").make_image(None) {
-        Err(error) => {
-            result.insert("image".to_owned(), describe_error(error));
-        }
-        Ok(image) => {
-            result.insert("image".to_owned(), describe_image(&image));
-            for base in [image.image_base + 0x20000, 0x10000] {
-                let value = match relocate_image(&image, base) {
-                    Err(error) => json!(error.to_string()),
-                    Ok(relocated) => {
-                        let module = RuntimeModule::new(relocated);
-                        let exports = module.get_exports();
-                        let exports =
-                            exports.iter().map(|export| json!([export.name.as_deref(), export.address]));
-                        json!([
-                            describe_image(&module.image),
-                            module.to_string(),
-                            module.get_ep(),
-                            module.file_stem,
-                            collect(exports)
-                        ])
-                    }
-                };
-                result.insert(format!("at_{base:x}"), value);
-            }
-        }
-    }
-    result.insert("log".to_owned(), json!(take_messages()));
-    if let Err(error) = describe_parser(data, &mut result) {
-        result.insert("parser_error".to_owned(), describe_error(error));
-    }
-    Value::Object(result)
+/// Replace a long value with its digest.
+fn shorten(value: Value) -> Value {
+    let text = value.to_string();
+    if text.chars().count() > 400 { json!(get_digest(text.as_bytes())) } else { value }
 }
 
 #[test]
-fn pe_files() {
-    let cases = load_cases("pe");
-    for case in get_list(&cases) {
-        let data = decode_hex(get_str(&case["file"]));
-        let arch = get_u64(&case["arch"]) as u32;
-        assert_same(&describe_pe(&data), &case["expected"], &format!("{arch}"));
-        let shellcode = ShellcodeLoader::new(data[0x400..0x440].to_vec(), arch).make_image();
-        assert_same(&describe_image(&shellcode), &case["shellcode"], "shellcode");
-        for mutation in get_list(&case["mutations"]) {
-            let mut mutated = data.clone();
-            for change in get_list(&mutation[0]) {
-                let bytes = decode_hex(get_str(&change[1]));
-                mutated[get_u64(&change[0]) as usize..][..bytes.len()].copy_from_slice(&bytes);
-            }
-            mutated.truncate(get_u64(&mutation[1]) as usize);
-            let description = describe_pe(&mutated);
-            let digest = get_digest(description.to_string().as_bytes());
-            assert_eq!(digest, get_str(&mutation[2]), "{arch} {}: {description}", mutation[0]);
+fn programs() {
+    for case in get_list(&load_cases("pe")) {
+        let name = get_str(&case["program"]);
+        let image = load_image(&read_program(name));
+        let Value::Object(mut description) = describe_image(&image) else { unreachable!() };
+        description.values_mut().for_each(|value| *value = shorten(value.take()));
+        assert_same(&Value::Object(description), &case["image"], name);
+        for (base, expected) in [image.image_base + 0x20000, 0x10000].iter().zip(get_list(&case["moved"])) {
+            let actual = match relocate_image(&image, *base) {
+                Err(error) => json!(error.to_string()),
+                Ok(relocated) => {
+                    let module = RuntimeModule::new(relocated);
+                    let exports = module.get_exports();
+                    let exports =
+                        exports.iter().map(|export| json!([export.name.as_deref(), export.address]));
+                    json!([
+                        shorten(describe_image(&module.image)),
+                        module.to_string(),
+                        module.get_ep(),
+                        shorten(collect(exports))
+                    ])
+                }
+            };
+            assert_same(&actual, expected, &format!("{name} at 0x{base:x}"));
         }
     }
+}
+
+/// The offsets of header fields in a file.
+struct Offsets {
+    file_header: usize,
+    optional_header: usize,
+    directories: usize,
+    sections: usize,
+}
+
+impl Offsets {
+    fn new(data: &[u8]) -> Self {
+        let file_header = read_u32(data, 0x3C) as usize + 4;
+        let optional_header = file_header + 20;
+        let is_pe32 = data[optional_header..].starts_with(&[0x0B, 0x01]);
+        Self {
+            file_header,
+            optional_header,
+            directories: optional_header + if is_pe32 { 96 } else { 112 },
+            sections: optional_header + if is_pe32 { 224 } else { 240 },
+        }
+    }
+}
+
+fn read_u32(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn write_u32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Get the offset in the file of the start of a data directory.
+fn get_directory_offset(data: &[u8], index: usize) -> usize {
+    let rva = read_u32(data, Offsets::new(data).directories + 8 * index);
+    Headers::parse(data).unwrap().get_file_offset(rva).unwrap() as usize
+}
+
+#[test]
+fn files_that_windows_cannot_load_are_rejected() {
+    let program = read_program("dll_test_x64.dll");
+    let offsets = Offsets::new(&program);
+    for (offset, value) in [
+        (0, 0),
+        (0x3C, 0xFFFF_FFF0),
+        (offsets.file_header - 4, 0),
+        (offsets.file_header, 0x014C),
+        (offsets.file_header, 0xAA64),
+        (offsets.optional_header, 0x0107),
+        // SizeOfImage, SizeOfHeaders and the virtual size of the first section
+        (offsets.optional_header + 56, 0x8000_0000),
+        (offsets.optional_header + 60, 0x10_0000),
+        (offsets.sections + 8, 0x10_0000),
+    ] {
+        let mut data = program.clone();
+        write_u32(&mut data, offset, value);
+        assert!(Pe::parse(&data).is_err(), "0x{offset:x}");
+    }
+}
+
+#[test]
+fn invalid_data_directories_do_not_change_the_other_tables() {
+    let program = read_program("0666577c844cc494f02d9c19545d952ad5022cf6a3637bf9835e2a6b3be5432e.dll");
+    let original = load_image(&program);
+    let directories = Offsets::new(&program).directories;
+    for index in 0..16 {
+        for rva in [1, 0x1003, original.image_size as u32 - 4, 0x7FFF_FFFF, 0xFFFF_FFFF] {
+            let mut data = program.clone();
+            write_u32(&mut data, directories + 8 * index, rva);
+            let image = load_image(&data);
+            assert_eq!(image.sections, original.sections);
+            let is_static = |image: &LoadedImage| {
+                image.imports.iter().filter(|import| import.source == ImportSource::Static).count()
+            };
+            assert!(index == 1 || is_static(&image) == is_static(&original), "{index}");
+            assert!(index == 0 || image.exports == original.exports, "{index}");
+            assert!(index == 5 || image.relocations == original.relocations, "{index}");
+            assert!(index == 9 || image.tls_callbacks == original.tls_callbacks, "{index}");
+            let get_resources = |image: &LoadedImage| image.pe_metadata.clone().unwrap().resources;
+            assert!(index == 2 || get_resources(&image) == get_resources(&original), "{index}");
+        }
+    }
+}
+
+/// Windows reads the names from the IAT when the import name table is missing or is in the headers.
+#[test]
+fn import_names_come_from_the_iat_without_a_name_table() {
+    let mut data = read_program("api_loop_x86.exe");
+    let original = load_image(&data).imports;
+    let descriptor = get_directory_offset(&data, 1);
+    for rva in [0, 0x10, 0xFFFF_0000] {
+        write_u32(&mut data, descriptor, rva);
+        assert_eq!(load_image(&data).imports, original);
+    }
+}
+
+#[test]
+fn an_invalid_import_name_does_not_move_the_other_slots() {
+    let mut data = read_program("bcrypt_cases_x86.exe");
+    let original = load_image(&data).imports;
+    let headers = Headers::parse(&data).unwrap();
+    let names = read_u32(&data, get_directory_offset(&data, 1));
+    let names = headers.get_file_offset(names).unwrap() as usize;
+    write_u32(&mut data, names + 4, 0x7FFF_0000);
+    let mut expected = original;
+    expected.remove(1);
+    assert_eq!(load_image(&data).imports, expected);
+}
+
+#[test]
+fn an_image_with_a_zeroed_relocation_table_cannot_move() {
+    let mut data = read_program("api_loop_x86.exe");
+    let image = load_image(&data);
+    let base = image.image_base + 0x20000;
+    assert!(relocate_image(&image, base).is_ok());
+    let table = get_directory_offset(&data, 5);
+    write_u32(&mut data, table, 0);
+    write_u32(&mut data, table + 4, 0);
+    let image = load_image(&data);
+    assert!(relocate_image(&image, image.image_base).is_ok());
+    assert!(relocate_image(&image, base).is_err());
+}
+
+#[test]
+fn a_truncated_file_loads_with_a_problem() {
+    let mut data = read_program("dll_test_x64.dll");
+    let original = load_image(&data);
+    assert!(original.problems.is_empty());
+    data.truncate(0x800);
+    let image = load_image(&data);
+    assert_eq!(image.image_size, original.image_size);
+    assert!(image.problems.iter().any(|problem| problem.contains("past the end of the file")));
+}
+
+#[test]
+fn a_resource_directory_can_contain_itself() {
+    let mut data = read_program("window_cases_x86.exe");
+    let root = get_directory_offset(&data, 2);
+    // The first entry of the root follows its 16-byte header. Its second field has the offset of a directory.
+    write_u32(&mut data, root + 20, 0x8000_0000);
+    load_image(&data);
+    write_u32(&mut data, root + 12, 0xFFFF_FFFF);
+    load_image(&data);
 }
 
 fn make_small_database(document: &Value) -> SignatureDatabase {

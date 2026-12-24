@@ -5,15 +5,15 @@ use crate::{
     emu_struct::EmuStruct,
     errors::Result,
     memmgr::{MapOptions, PAGE_SIZE},
+    pe::Pe,
     profiler::Run,
-    pyutil::{ntpath, posixpath},
     report::RunType,
     shared::Shared,
     windows::{
-        common::PeParser,
-        loaders::{PeLoader, RuntimeModule},
+        loaders::{RuntimeModule, make_pe_image},
         objman::{Device, Driver, FileObject, IDT, Irp, Object, Process, ProcessOptions},
         regman::RegData,
+        win32::get_input_names,
         winemu::{WindowsEmulator, get_export_aliases},
     },
     winenv::{
@@ -92,36 +92,19 @@ impl WindowsEmulator {
         self.setup_user_shared_data()
     }
 
-    /// Load the input driver. `pe` is the PE that the caller parsed from `path` or `data`.
+    /// Load the input driver. `pe` is the parsed `data`, and `path` is the host file of the data.
     pub(super) fn load_kernel_module(
         &mut self,
-        pe: &mut PeParser,
+        pe: Pe,
         path: Option<&str>,
-        data: Option<Vec<u8>>,
+        data: &[u8],
         filename: Option<&str>,
     ) -> Result<Shared<RuntimeModule>> {
-        let data = data.filter(|data| !data.is_empty());
-        let (file_name, mod_name) = match (filename.filter(|name| !name.is_empty()), &data) {
-            (Some(filename), _) => {
-                let file_name = ntpath::basename(filename).to_owned();
-                let mod_name = posixpath::splitext(&file_name).0.to_owned();
-                (file_name, mod_name)
-            }
-            (None, Some(data)) => {
-                let hash = crate::artifacts::get_sha256(data);
-                (format!("{hash}.sys"), hash)
-            }
-            (None, None) => {
-                let file_name = posixpath::basename(path.unwrap_or("")).to_owned();
-                let mod_name = posixpath::splitext(&file_name).0.to_owned();
-                (file_name, mod_name)
-            }
-        };
-        self.set_input_metadata(pe)?;
+        let (file_name, mod_name) = get_input_names(path, data, filename, "sys");
+        self.set_input_metadata(&pe, path, data);
 
         let emu_path = format!("{}system32\\drivers\\{file_name}", self.get_system_root());
-        let loader = PeLoader::new(path.map(str::to_owned), data, "");
-        let mut image = loader.make_image(Some(pe))?;
+        let mut image = make_pe_image(pe);
         image.name = mod_name;
         image.emu_path = emu_path;
         let module = self.load_image(image, None, true)?;

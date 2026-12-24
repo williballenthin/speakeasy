@@ -9,15 +9,16 @@ use crate::{
     common::InvalidAccess,
     errors::{EmuError, Result},
     memmgr::{MapOptions, MemMap},
+    pe::Pe,
     profiler::{InputMetadata, Run},
     pyutil::{ntpath, posixpath, subprocess::list2cmdline},
     report::{ErrorInfo, ErrorType, FileType, LoadedModule, MemoryRegion, RunType},
     shared::Shared,
     windows::{
-        common::{MACHINE_BASE, PeParser, THISCALL_MEMBER},
+        common::{MACHINE_BASE, THISCALL_MEMBER},
         loaders::{
-            DLL_PROCESS_ATTACH, ExportEntry, ImageSource, PeLoader, RuntimeModule, ShellcodeLoader,
-            get_prot_string,
+            DLL_PROCESS_ATTACH, ExportEntry, ImageSource, RuntimeModule, ShellcodeLoader, get_prot_string,
+            make_pe_image,
         },
         objman::{Device, Process, ProcessOptions, Thread},
         winemu::{WindowsEmulator, get_export_aliases, get_report_arch},
@@ -162,34 +163,28 @@ impl WindowsEmulator {
         Ok(())
     }
 
-    /// Load the input image. `pe` is the PE that the caller parsed from `path` or `data`.
+    /// Load the input image. `pe` is the parsed `data`, and `path` is the host file of the data.
     pub fn load_module(
         &mut self,
-        pe: &mut PeParser,
+        pe: Pe,
         path: Option<&str>,
-        data: Option<Vec<u8>>,
+        data: Vec<u8>,
         filename: Option<&str>,
     ) -> Result<Shared<RuntimeModule>> {
         if self.is_kernel_mode {
-            return self.load_kernel_module(pe, path, data, filename);
+            return self.load_kernel_module(pe, path, &data, filename);
         }
-        let data = data.filter(|data| !data.is_empty());
-        self.init_name(path, data.as_deref(), filename);
-        let data = match data {
-            Some(data) => data,
-            None => read_host_file(path)?,
-        };
+        self.init_name(path, &data, filename);
 
         let mut emu_path = self.get_cd();
         if !emu_path.ends_with('\\') {
             emu_path.push('\\');
         }
         emu_path.push_str(posixpath::basename(&self.win32.file_name));
-        self.fileman.add_existing_file(&emu_path, data.clone());
+        self.set_input_metadata(&pe, path, &data);
+        self.fileman.add_existing_file(&emu_path, data);
 
-        self.set_input_metadata(pe)?;
-
-        let mut image = PeLoader::new(path.map(str::to_owned), Some(data), "").make_image(Some(pe))?;
+        let mut image = make_pe_image(pe);
         image.name = self.win32.mod_name.clone();
         image.emu_path = emu_path;
         let module = self.load_image(image, None, true)?;
@@ -427,8 +422,8 @@ impl WindowsEmulator {
         self.init_crt_command_line()?;
 
         let path = child.borrow().path.clone();
-        let image = PeLoader::new(None, Some(data), "").make_image(None).map_err(EmuError::from);
-        let module = image.and_then(|mut image| {
+        let module = Pe::parse(&data).and_then(|pe| {
+            let mut image = make_pe_image(pe);
             image.name = posixpath::splitext(ntpath::basename(&path)).0.to_owned();
             image.emu_path = path.clone();
             self.load_image(image, None, false)
@@ -500,18 +495,8 @@ impl WindowsEmulator {
         addresses.into_iter().try_for_each(|address| self.mem_free(address))
     }
 
-    fn init_name(&mut self, path: Option<&str>, data: Option<&[u8]>, filename: Option<&str>) {
-        let file_name = match (filename.filter(|name| !name.is_empty()), data) {
-            (Some(filename), _) => ntpath::basename(filename).to_owned(),
-            (None, Some(data)) => {
-                self.win32.mod_name = get_sha256(data);
-                self.win32.file_name = format!("{}.exe", self.win32.mod_name);
-                return;
-            }
-            (None, None) => posixpath::basename(path.unwrap_or("")).to_owned(),
-        };
-        self.win32.mod_name = posixpath::splitext(&file_name).0.to_owned();
-        self.win32.file_name = file_name;
+    fn init_name(&mut self, path: Option<&str>, data: &[u8], filename: Option<&str>) {
+        (self.win32.file_name, self.win32.mod_name) = get_input_names(path, data, filename, "exe");
     }
 
     /// Load shellcode for the architecture `arch`. Return its address.
@@ -523,11 +508,11 @@ impl WindowsEmulator {
         filename: Option<&str>,
     ) -> Result<u64> {
         let filename = filename.filter(|name| !name.is_empty());
-        self.init_name(path, data.as_deref().filter(|data| !data.is_empty()), filename);
         let data = match data {
             Some(data) => data,
-            None => read_host_file(path)?,
+            None => read_host_file(path.unwrap_or(""))?,
         };
+        self.init_name(path, &data, filename);
         let hash = get_sha256(&data);
         let size = data.len() as u64;
 
@@ -977,7 +962,22 @@ impl WindowsEmulator {
     }
 }
 
-fn read_host_file(path: Option<&str>) -> Result<Vec<u8>> {
-    let path = path.unwrap_or("");
+/// Get the file name and the module name of the input. An input without a name gets its SHA-256 as its name.
+pub(super) fn get_input_names(
+    path: Option<&str>,
+    data: &[u8],
+    filename: Option<&str>,
+    extension: &str,
+) -> (String, String) {
+    let file_name = match (filename.filter(|name| !name.is_empty()), path) {
+        (Some(filename), _) => ntpath::basename(filename).to_owned(),
+        (None, Some(path)) => posixpath::basename(path).to_owned(),
+        (None, None) => format!("{}.{extension}", get_sha256(data)),
+    };
+    let mod_name = posixpath::splitext(&file_name).0.to_owned();
+    (file_name, mod_name)
+}
+
+pub(crate) fn read_host_file(path: &str) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|error| EmuError::Input(format!("cannot read {path}: {error}")))
 }

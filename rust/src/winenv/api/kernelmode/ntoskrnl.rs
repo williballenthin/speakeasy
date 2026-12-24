@@ -9,7 +9,7 @@ use crate::{
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
-    pe::{Pe, PeError},
+    pe::Headers,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
     pyutil::{datetime::DateTime, ntpath},
@@ -1805,23 +1805,13 @@ impl Ntoskrnl {
         let end = emu.get_address_map(BaseOfImage).map(|map| map.borrow().base + map.borrow().size);
         let Some(end) = end else { return Ok(0) };
         let data = emu.mem_read(BaseOfImage, (end - BaseOfImage).min(0x1000) as usize)?;
-        let pe = match Pe::new(data, true) {
-            Err(PeError::Format(_)) => return Ok(0),
-            pe => pe?,
-        };
-        let directory = pe.OPTIONAL_HEADER.DATA_DIRECTORY.get(DirectoryEntry as usize);
-        let Some(directory) = directory.filter(|directory| directory.VirtualAddress != 0) else {
-            return Ok(0);
-        };
-        let rva = directory.VirtualAddress;
-        api::write_dword(emu, Size, directory.Size)?;
-        if MappedAsImage != 0 || rva < pe.OPTIONAL_HEADER.SizeOfHeaders {
+        let Ok(headers) = Headers::parse(&data) else { return Ok(0) };
+        let Some((rva, size)) = headers.get_directory(DirectoryEntry as usize) else { return Ok(0) };
+        api::write_dword(emu, Size, size)?;
+        if MappedAsImage != 0 || rva < headers.headers_size {
             return Ok(BaseOfImage.wrapping_add(rva.into()));
         }
-        match pe.get_offset_from_rva(rva.into()) {
-            Err(PeError::Format(_)) => Ok(0),
-            offset => Ok(BaseOfImage.wrapping_add(offset?)),
-        }
+        Ok(headers.get_file_offset(rva).map_or(0, |offset| BaseOfImage.wrapping_add(offset.into())))
     }
 
     // PIMAGE_NT_HEADERS RtlImageNtHeader(PVOID BaseOfImage);

@@ -6,11 +6,12 @@ use speakeasy::{
     config::SpeakeasyConfig,
     errors::Result,
     memmgr::{MapOptions, MemMap},
+    pe::Pe,
     profiler::{GuestCallbackFrame, Run},
     shared::Shared,
     windows::{
-        common::PeParser,
         guest_callbacks::{self, HandlerFunctionCall, HandlerResult},
+        loaders::ModuleType,
         objman::Object,
         winemu::{EmulatorOptions, WindowsEmulator},
     },
@@ -42,13 +43,15 @@ impl Session {
     fn new(scenario: &Value, path: &str) -> Result<Self> {
         let config = scenario.get("config").cloned().unwrap_or_else(|| json!({}));
         let config = Rc::new(SpeakeasyConfig::from_json(config).expect("valid config"));
-        let mut pe = PeParser::new(Some(path), None, "")?;
-        let is_driver = pe.is_driver()?;
-        let mut emu = WindowsEmulator::new(config, pe.arch, is_driver, EmulatorOptions::default())?;
-        if !is_driver && !pe.is_exe()? {
+        let data = std::fs::read(path).expect("the sample exists");
+        let pe = Pe::parse(&data)?;
+        let (arch, module_type) = (pe.headers.get_arch(), pe.get_type());
+        let is_driver = module_type == ModuleType::Driver;
+        let mut emu = WindowsEmulator::new(config, arch, is_driver, EmulatorOptions::default())?;
+        if module_type == ModuleType::Dll {
             emu.load_container()?;
         }
-        let module = emu.load_module(&mut pe, Some(path), None, None)?;
+        let module = emu.load_module(pe, Some(path), data, None)?;
         if !is_driver {
             emu.prepare_main_process(&module, None)?;
             emu.curr_mod = Some(module.clone());

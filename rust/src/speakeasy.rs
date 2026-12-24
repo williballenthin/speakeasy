@@ -17,18 +17,18 @@ use crate::{
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{MapOptions, MemMap},
-    pe::{PeError, get_machine_name},
+    pe::Pe,
     pyutil::{ntpath, pathlib::PureWindowsPath, repr_str},
     report::{FileManifestEntry, Report},
     report_types::model_dump_json,
     shared::Shared,
     volumes::{apply_volumes, make_entry},
     windows::{
-        common::PeParser,
         fileman::File,
         loaders::{LoadedImage, ModuleType, RuntimeModule},
         objman::Process,
         regman::{RegKey, RegistryManager},
+        win32::read_host_file,
         winemu::{EmulatorOptions, ExitEvent, WindowsEmulator},
     },
     winenv::{
@@ -227,24 +227,14 @@ impl Speakeasy {
     /// Create the kernel mode emulator for a driver, else the user mode emulator.
     ///
     /// For a user mode input that is not an EXE, also load the container image.
-    fn init_pe_emulator(&mut self, pe: &mut PeParser) -> Result<()> {
-        let machine = pe.FILE_HEADER.Machine;
-        let name = get_machine_name(machine).map_or_else(|| format!("0x{machine:x}"), str::to_owned);
-        let name = name.rsplit('_').next().unwrap_or_default().to_lowercase();
-        if !["amd64", "i386"].contains(&name.as_str()) {
-            bail!(Input, "Unsupported architecture: {name}");
-        }
+    fn init_pe_emulator(&mut self, pe: &Pe) -> Result<()> {
         if pe.is_dotnet() {
             bail!(NotSupported, ".NET assemblies are not currently supported");
         }
-        if pe.is_driver()? {
-            self.init_emulator(pe.arch, true)?;
-        } else {
-            let is_exe = pe.is_exe()?;
-            let emu = self.init_emulator(pe.arch, false)?;
-            if !is_exe {
-                emu.load_container()?;
-            }
+        let (arch, module_type) = (pe.headers.get_arch(), pe.get_type());
+        let emu = self.init_emulator(arch, module_type == ModuleType::Driver)?;
+        if module_type == ModuleType::Dll {
+            emu.load_container()?;
         }
         Ok(())
     }
@@ -424,19 +414,16 @@ impl Speakeasy {
             self.auto_mount_target_directory(path)?;
         }
 
-        let to_input_error = |error: &dyn std::fmt::Display| {
-            EmuError::Input(format!("Target file is not a valid PE: {error}"))
+        let data = match (data, path) {
+            (None, Some(path)) => read_host_file(path)?,
+            (data, _) => data.unwrap_or_default(),
         };
-        let mut pe = PeParser::new(path, data.clone(), "").map_err(|error| match error {
-            PeError::Format(_) | PeError::Value(_) => to_input_error(&error),
-            PeError::Other(_) => error.into(),
+        let pe = Pe::parse(&data).map_err(|error| match error {
+            EmuError::Value(error) => EmuError::Input(format!("Target file is not a valid PE: {error}")),
+            error => error,
         })?;
-        self.init_pe_emulator(&mut pe)?;
-        self.emu()?.load_module(&mut pe, path, data, filename).map_err(|error| match error {
-            // The loader cannot map some files that the parser accepts.
-            EmuError::Value(_) => to_input_error(&error),
-            _ => error,
-        })
+        self.init_pe_emulator(&pe)?;
+        self.emu()?.load_module(pe, path, data, filename)
     }
 
     /// Load a `LoadedImage` into the emulator.

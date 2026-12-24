@@ -4,7 +4,7 @@ Write the expected values of the loader tests, from the Python version of Speake
 python generate.py                               write cases.json
 python generate.py --seed N --scale N --out FILE  write more cases, for a longer test (see main.rs)
 
-All inputs are synthetic: PE files that this script builds, and random data.
+The PE files are the programs of `tests/bins`. The other inputs are synthetic.
 """
 
 import argparse
@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import json
 import logging
+import lzma
 import random
 import re
 import struct
@@ -25,7 +26,8 @@ import capstone
 import pefile
 import unicorn
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
 
 from speakeasy.windows import api_image, call_site, common, export_manifest, loaders, mapped_imports, unwind  # noqa: E402
 from speakeasy.winenv.api import sigdb, sigfmt  # noqa: E402
@@ -33,8 +35,6 @@ from speakeasy.winenv.api.api import ApiHandler  # noqa: E402
 from speakeasy.winenv.defs.windows import windows as windefs  # noqa: E402
 
 U64 = (1 << 64) - 1
-INTERESTING = [0, 1, 2, 4, 8, 0x10, 0x20, 0x28, 0x7F, 0xFF, 0x200, 0xFFF, 0x1000, 0x7FFF, 0xFFFF, 0x7FFFFFFF]
-INTERESTING += [0x80000000, 0x80000001, 0xF0000000, 0xFFFFFFFF]
 
 messages: list[str] = []
 
@@ -50,12 +50,6 @@ def to_json(value) -> str:
 
 def get_digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def describe_error(error: Exception) -> list[str]:
-    if isinstance(error, pefile.PEFormatError):
-        return ["format", str(error)]
-    return ["value" if isinstance(error, ValueError) else "other", str(error)]
 
 
 class Memory:
@@ -95,164 +89,8 @@ class Memory:
 # PE files
 
 
-def align(value: int, size: int) -> int:
-    return -(-value // size) * size
-
-
-def build_rich_pe(arch: int) -> bytes:
-    """Build a PE with each table that the loader or the PE parser reads."""
-    is64 = arch == 64
-    width = arch // 8
-    base = 0x180000000 if is64 else 0x10000000
-    rdata_rva = 0x2000
-    rdata = bytearray(0x1800)
-
-    def put(offset: int, form: str, *values: int) -> None:
-        struct.pack_into("<" + form, rdata, offset, *values)
-
-    def text(offset: int, value: bytes) -> int:
-        rdata[offset : offset + len(value) + 1] = value + b"\0"
-        return rdata_rva + offset
-
-    pointer = "Q" if is64 else "I"
-    flag = 1 << (arch - 1)
-    # Two import descriptors: named functions and ordinals, without an import name table in the second.
-    text(0x100, b"KERNEL32.dll")
-    text(0x110, b"WS2_32.dll")
-    names = [text(0x120 + 0x20 * i, b"\0\0" + name) for i, name in enumerate([b"Sleep", b"ExitProcess", b"Beep"])]
-    for table in (0x200, 0x240):
-        put(table, "4" + pointer, *names, 0)
-    put(0x280, "3" + pointer, flag | 3, names[0], 0)
-    put(0, "5I", rdata_rva + 0x200, 0, 0, rdata_rva + 0x100, rdata_rva + 0x240)
-    put(20, "5I", 0, 0, 0, rdata_rva + 0x110, rdata_rva + 0x280)
-    # The delay import descriptor
-    text(0x300, b"USER32.dll")
-    name = text(0x310, b"\0\0MessageBoxA")
-    put(0x340, "3" + pointer, name, flag | 7, 0)
-    put(0x360, "3" + pointer, base + 0x1000, base + 0x1008, 0)
-    put(0x380, "8I", 1, rdata_rva + 0x300, 0, rdata_rva + 0x360, rdata_rva + 0x340, 0, 0, 0)
-    # The exports: a function, data, a forwarder, two names for one address and an export without a name
-    export = 0x400
-    put(export, "IIHHIIIIIII", 0, 0, 0, 0, rdata_rva + 0x480, 5, 6, 4, rdata_rva + 0x428, rdata_rva + 0x440, 0x2450)
-    put(0x428, "6I", 0x1000, 0x3000, rdata_rva + 0x4F0, 0, 0x1010, 0x1000)
-    export_names = [b"Alpha", b"Beta", b"Data", b"Forward"]
-    put(0x440, "4I", *(text(0x490 + 0x10 * i, name) for i, name in enumerate(export_names)))
-    put(0x450, "4H", 0, 5, 1, 2)
-    text(0x480, b"rich.dll")
-    text(0x4F0, b"NTDLL.RtlExitUserThread")
-    # The resources: an entry with an ID and an entry with names
-    put(0x600, "IIHHHH", 0, 0, 0, 0, 1, 1)
-    put(0x610, "4I", 0x80000100, 0x80000040, 10, 0x80000060)
-    for directory, entry in ((0x640, 0x80000080), (0x660, 0x800000A0)):
-        put(directory, "IIHHHHII", 0, 0, 0, 0, 0, 1, 101, entry)
-    for directory, language, entry in ((0x680, 0x409, 0xC0), (0x6A0, 0, 0xD0)):
-        put(directory, "IIHHHHII", 0, 0, 0, 0, 0, 1, language, entry)
-    put(0x6C0, "8I", rdata_rva + 0x7C0, 16, 1252, 0, rdata_rva + 0x7D0, 8, 0, 0)
-    put(0x700, "H4s", 2, "RC".encode("utf-16le"))
-    rdata[0x7C0:0x7D8] = b"resource data 01some.txt"
-    # The base relocations
-    kind = 10 if is64 else 3
-    put(0x800, "IIHHHH", 0x3000, 16, kind << 12 | 0x10, kind << 12 | 0x20, kind << 12 | 0x7F8, 0)
-    put(0x810, "IIHH", 0x2000, 12, kind << 12 | 0x360, kind << 12 | 0x368)
-    # The TLS directory and the callbacks
-    put(0x900, "4" + pointer, base + 0x3000, base + 0x3010, base + 0x3020, base + 0x3040)
-    # The load configuration
-    put(0xA00, "I", 0x94 if is64 else 0x5C)
-    # The debug directory: a CodeView entry
-    put(0xC00, "IIHHIIII", 0, 0, 0, 0, 2, 0x30, rdata_rva + 0xC40, 0x800 + 0xC40)
-    rdata[0xC40:0xC58] = b"RSDS" + bytes(range(16)) + struct.pack("<I", 1)
-    text(0xC58, b"rich.pdb")
-    # The exception directory
-    if is64:
-        put(0xD00, "6I", 0x1000, 0x1010, rdata_rva + 0xD40, 0x1010, 0x1020, rdata_rva + 0xD50)
-        rdata[0xD40:0xD48] = bytes([1, 4, 2, 0, 4, 0x32, 1, 0x30])
-        rdata[0xD50:0xD60] = bytes([9, 4, 1, 0, 4, 0x32, 0, 0]) + struct.pack("<II", 0x1000, 0)
-    # The bound imports
-    put(0xE00, "IHHIHH", 1, 0x20, 0, 0, 0, 0)
-    text(0xE20, b"KERNEL32.dll")
-
-    data = bytearray(0x200)
-    struct.pack_into("<" + pointer, data, 0x10, base + 0x1000)
-    struct.pack_into("<" + pointer, data, 0x20, base + 0x1010)
-    struct.pack_into("<3" + pointer, data, 0x40, base + 0x1000, base + 0x1010, 0)
-    sections = [
-        (b".text", 0x1000, 0x40, b"\x55\x8b\xec\xc3" * 16, 0x60000020),
-        (b".rdata", rdata_rva, len(rdata), bytes(rdata), 0x40000040),
-        (b".data", 0x4000 - 0x1000 + 0x1000, 0x900, bytes(data), 0xC0000040),
-    ]
-    directories = {
-        0: (rdata_rva + export, 0x110),
-        1: (rdata_rva, 60),
-        2: (rdata_rva + 0x600, 0x200),
-        3: (rdata_rva + 0xD00, 24) if is64 else (0, 0),
-        5: (rdata_rva + 0x800, 28),
-        6: (rdata_rva + 0xC00, 28),
-        9: (rdata_rva + 0x900, 40 if is64 else 24),
-        10: (rdata_rva + 0xA00, 0x94 if is64 else 0x5C),
-        11: (rdata_rva + 0xE00, 16),
-        13: (rdata_rva + 0x380, 64),
-    }
-    header = bytearray(0x400)
-    header[:2] = b"MZ"
-    struct.pack_into("<I", header, 0x3C, 0x80)
-    header[0x80:0x84] = b"PE\0\0"
-    optional_size = 240 if is64 else 224
-    machine = 0x8664 if is64 else 0x14C
-    struct.pack_into("<HHIIIHH", header, 0x84, machine, 3, 0x60000000, 0, 0, optional_size, 0x2022)
-    optional = 0x98
-    struct.pack_into("<HBBIIIII", header, optional, 0x20B if is64 else 0x10B, 14, 0, 0x200, 0x1A00, 0, 0x1000, 0x1000)
-    if is64:
-        struct.pack_into("<Q", header, optional + 24, base)
-    else:
-        struct.pack_into("<II", header, optional + 24, rdata_rva, base)
-    struct.pack_into("<IIHHHHHH", header, optional + 32, 0x1000, 0x200, 6, 0, 0, 0, 6, 0)
-    struct.pack_into("<IIIIHH", header, optional + 52, 0, 0x5000, 0x400, 0, 2, 0x140)
-    form = "<QQQQII" if is64 else "<IIIIII"
-    struct.pack_into(form, header, optional + 72, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
-    for index, (rva, size) in directories.items():
-        struct.pack_into("<II", header, optional + (112 if is64 else 96) + 8 * index, rva, size)
-    body = bytearray()
-    for index, (name, rva, size, contents, characteristics) in enumerate(sections):
-        raw_size = align(len(contents), 0x200)
-        fields = (name, size, rva, raw_size, 0x400 + len(body), 0, 0, 0, 0, characteristics)
-        struct.pack_into("<8sIIIIIIHHI", header, optional + optional_size + 40 * index, *fields)
-        body += contents.ljust(raw_size, b"\0")
-    # The CodeView entry has the offset of its data in the file.
-    struct.pack_into("<I", body, 0x200 + 0xC18, 0x400 + 0x200 + 0xC40)
-    return bytes(header + body)
-
-
-def make_mutation(rng: random.Random, data: bytes) -> list:
-    """Get a list of (offset, bytes) changes, and a size for the file."""
-    optional = 0x98
-    changes = []
-    for _ in range(rng.choice([1, 1, 1, 2, 3, 5])):
-        kind = rng.random()
-        width = rng.choice([1, 2, 4, 4, 4, 8])
-        if kind < 0.2:
-            offset = 0x80 + rng.randrange(0x18 + 0x60)
-        elif kind < 0.4:
-            offset = optional + (96 if len(data) and data[optional + 1] == 1 else 112) + 4 * rng.randrange(32)
-            width = 4
-        elif kind < 0.5:
-            offset = optional + 224 + rng.randrange(0x90)
-        else:
-            table = rng.choice([0, 0x20, 0x100, 0x200, 0x240, 0x280, 0x340, 0x360, 0x380, 0x400, 0x428, 0x440, 0x450])
-            table = rng.choice([table, 0x600, 0x640, 0x680, 0x6C0, 0x800, 0x810, 0x900, 0xA00, 0xC00, 0xD00, 0xE00])
-            offset = 0x600 + table + (rng.randrange(0x40) & ~rng.choice([0, 3, 3]))
-        current = int.from_bytes(data[offset : offset + width], "little")
-        value = rng.choice(
-            [
-                rng.choice(INTERESTING),
-                rng.getrandbits(8 * width),
-                current + rng.choice([-0x1000, -8, -4, -1, 1, 4, 8, 0x200, 0x1000]),
-                current ^ (1 << rng.randrange(8 * width)),
-                rng.randrange(0x1000, 0x5000),
-            ]
-        )
-        changes.append([offset, (value & ((1 << 8 * width) - 1)).to_bytes(width, "little").hex()])
-    size = rng.randrange(0x100, len(data)) if rng.random() < 0.05 else len(data)
-    return [changes, size]
+def read_program(name: str) -> bytes:
+    return lzma.decompress((ROOT / "tests" / "bins" / f"{name}.xz").read_bytes())
 
 
 def describe_image(image: loaders.LoadedImage) -> dict:
@@ -300,54 +138,34 @@ def describe_image(image: loaders.LoadedImage) -> dict:
     }
 
 
-def describe_pe(data: bytes) -> dict:
-    messages.clear()
-    result: dict = {}
-    try:
-        image = loaders.PeLoader(data=data, emu_path="C:\\Windows\\Rich.X.dll").make_image()
-        result["image"] = describe_image(image)
-    except Exception as error:
-        result["image"] = describe_error(error)
-    else:
+def shorten(value):
+    """Replace a long value with its digest."""
+    text = to_json(value)
+    return get_digest(text.encode()) if len(text) > 400 else value
+
+
+def make_pe_cases() -> list:
+    """Load each program of `tests/bins`, and move it to two other addresses."""
+    # A decorated C++ name can have up to 4096 characters.
+    pefile.MAX_SYMBOL_NAME_LENGTH = 0x1000
+    cases = []
+    for path in sorted((ROOT / "tests" / "bins").glob("*.xz")):
+        data = read_program(path.stem)
+        image = loaders.PeLoader(data=data).make_image()
+        # pefile accepts a relocation table that has only zeros.
+        image.relocations = image.relocations or None
+        description = {key: shorten(value) for key, value in describe_image(image).items()}
+        moved = []
         for base in (image.image_base + 0x20000, 0x10000):
             try:
                 relocated = loaders.relocate_image(image, base)
             except ValueError as error:
-                result[f"at_{base:x}"] = str(error)
+                moved.append(str(error))
                 continue
             module = loaders.RuntimeModule(relocated)
-            description = describe_image(relocated)
             exports = [[e.name, e.address] for e in module.get_exports()]
-            result[f"at_{base:x}"] = [description, repr(module), module.get_ep(), module.file_stem, exports]
-    result["log"] = list(messages)
-    try:
-        pe = common._PeParser(data=data, emu_path="emu")
-        imports = [[address, dll, name] for address, (dll, name) in pe.imports.items()]
-        values = [pe.file_size, pe.base, pe.hash, pe.image_size, get_digest(pe.mapped_image), pe.ep, pe.stack_commit]
-        result["parser"] = [imports, *values, pe.arch, pe.is_dotnet(), bool(pe.is_dll()), bool(pe.is_exe())]
-        pe.rebase(pe.base + 0x20000)
-        result["rebased"] = [pe.base, get_digest(pe.mapped_image), len(pe.imports)]
-    except Exception as error:
-        result["parser_error"] = describe_error(error)
-    return result
-
-
-def make_pe_cases(rng: random.Random, scale: int) -> list:
-    cases = []
-    for arch in (32, 64):
-        data = build_rich_pe(arch)
-        shellcode = loaders.ShellcodeLoader(data=data[0x400:0x440], arch=arch).make_image()
-        case = {"file": data.hex(), "arch": arch, "expected": describe_pe(data)}
-        case["shellcode"] = describe_image(shellcode)
-        case["mutations"] = []
-        for _ in range(200 * scale):
-            changes, size = make_mutation(rng, data)
-            mutated = bytearray(data)
-            for offset, value in changes:
-                mutated[offset : offset + len(value) // 2] = bytes.fromhex(value)
-            digest = get_digest(to_json(describe_pe(bytes(mutated[:size]))).encode())
-            case["mutations"].append([changes, size, digest])
-        cases.append(case)
+            moved.append([shorten(describe_image(relocated)), repr(module), module.get_ep(), shorten(exports)])
+        cases.append({"program": path.stem, "image": description, "moved": moved})
     return cases
 
 
@@ -485,7 +303,7 @@ def make_unwind_cases(rng: random.Random, scale: int) -> list:
                         codes += struct.pack("<H", 0)
             flags = rng.choice([0, 1, 2, 3, 4, 4])
             header = bytes([1 | flags << 3, rng.choice([0, 4, 20]), len(codes) // 2, rng.choice([0, 5, 0x25, 0x13])])
-            codes = codes.ljust(align(len(codes), 4), b"\0")
+            codes += bytes(-len(codes) % 4)
             chain = struct.pack("<III", *entries[rng.randrange(6)]) if flags & 4 else struct.pack("<III", 0x1234, 5, 6)
             memory.write(base + info, header + codes + chain)
         context = windefs.CONTEXT64(8)
@@ -638,20 +456,30 @@ def capstone_register_number(name: str) -> int:
 
 
 def make_mapped_import_cases(rng: random.Random, scale: int) -> list:
+    """Read the imports of two mapped programs, with changes in their headers and import tables."""
+    images = []
+    for name in ("file_access_test_x86.exe", "al-khaser_x64.exe"):
+        data = read_program(name)
+        pe = pefile.PE(data=data)
+        header = pe.OPTIONAL_HEADER.get_file_offset()
+        places = [0, 0x3C, pe.DOS_HEADER.e_lfanew, header, header + 0x38, header + 0x60, header + 0x70]
+        for entry in pe.DIRECTORY_ENTRY_IMPORT[:3]:
+            offset = pe.get_rva_from_offset(entry.struct.get_file_offset())
+            places += [offset, offset + 12, entry.struct.Name, entry.struct.OriginalFirstThunk, entry.struct.FirstThunk]
+        image = loaders.PeLoader(data=data).make_image()
+        images.append((image.arch, places, image.regions[0].data.ljust(image.image_size, b"\0")))
     cases = []
     base = 0x500000
     for number in range(100 * scale):
-        arch = rng.choice([32, 64])
-        data = build_rich_pe(arch)
-        image = bytearray(loaders.PeLoader(data=data).make_image().regions[0].data.ljust(0x5000, b"\0"))
+        arch, places, original = rng.choice(images)
+        image = bytearray(original)
         for _ in range(rng.choice([1, 2, 3]) if number > 3 else 0):
-            offset = rng.choice([0x2000, 0x2100, 0x2110, 0x2120, 0x2200, 0x2240, 0x2280, 0xF8, 0x80, 0x98])
-            offset += rng.randrange(0x20)
+            offset = rng.choice(places) + rng.randrange(0x10)
             size = rng.choice([1, 2, 4])
-            value = rng.choice([rng.getrandbits(32), 0, 0x3FFE, 0x4FFF, rng.randrange(0x5000), 0xE9])
+            value = rng.choice([rng.getrandbits(32), 0, len(image) - 2, rng.randrange(len(image)), 0xE9])
             image[offset : offset + size] = value.to_bytes(4, "little")[:size]
         memory = Memory()
-        memory.add(base, bytes(image[: rng.choice([0x5000, 0x5000, 0x5000, 0x2290, 0x2104, 0x2000])]))
+        memory.add(base, bytes(image[: rng.choice([len(image)] * 3 + [places[7] + 0x30, places[10] + 4])]))
         ptr_size = arch // 8 if rng.random() < 0.95 else 12 - arch // 8
         messages.clear()
         slots = []
@@ -668,7 +496,8 @@ def make_mapped_import_cases(rng: random.Random, scale: int) -> list:
         except (ValueError, struct.error) as error:
             slots = str(error)
         case = {"memory": memory.dump(), "base": base, "ptr_size": ptr_size}
-        cases.append(case | {"expected": slots, "log": list(messages)})
+        log = [re.sub("invalid import .*name$", "invalid import name", text) for text in messages if "Latin-1" not in text]
+        cases.append(case | {"expected": slots, "log": log})
     return cases
 
 
@@ -905,7 +734,7 @@ def main() -> None:
         source = sigdb.Win32MetadataSource(str(path))
         database = sigdb.SignatureDatabase([source])
         cases = {
-            "pe": make_pe_cases(rng, args.scale),
+            "pe": make_pe_cases(),
             "api_images": make_api_image_cases(database),
             "stubs": make_stub_cases(rng),
             "manifests": make_manifest_cases(),

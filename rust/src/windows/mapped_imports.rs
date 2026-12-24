@@ -2,8 +2,7 @@
 use crate::{
     bail,
     errors::Result,
-    pe::{is_valid_dos_filename, is_valid_function_name},
-    pyutil::repr_str,
+    pe::{decode_dll_name, decode_function_name},
 };
 
 /// Read guest memory: `read(address, size)`. The result is an error if the memory is not readable.
@@ -49,24 +48,8 @@ impl MappedImage {
                 name.push(byte);
                 continue;
             }
-            if name.is_empty() {
-                bail!(Value, "invalid import name");
-            }
-            let text: String = name.iter().map(|byte| char::from(*byte)).collect();
-            if !is_dll {
-                if !is_valid_function_name(&name) {
-                    bail!(Value, "invalid import function name");
-                }
-                return Ok(text);
-            }
-            let ascii_name: Vec<u8> =
-                name.iter().map(|byte| if byte.is_ascii() { *byte } else { b'x' }).collect();
-            if !is_valid_dos_filename(&ascii_name) {
-                bail!(Value, "invalid import DLL name");
-            }
-            if !name.is_ascii() {
-                log::warn!("non-ASCII injected import DLL name decoded as Latin-1: {}", repr_str(&text));
-            }
+            let text = if is_dll { decode_dll_name(&name) } else { decode_function_name(&name) };
+            let Some(text) = text else { bail!(Value, "invalid import name") };
             return Ok(text);
         }
         bail!(Value, "unterminated import name")

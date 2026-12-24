@@ -14,6 +14,7 @@ A Python module `speakeasy/x/y.py` is `src/x/y.rs`, and a class or a method has 
 | `config.py` | `config.rs`: `serde` structs, whose `deserialize_with` functions check single values |
 | `cli.py`, `cli_config.py` | the same names: `clap` parses the command line, and the JSON schema of the config structs (`schemars`) gives the config flags |
 | `struct.py` | `emu_struct.rs` and the macros of the `macros` crate |
+| the library pefile | `pe.rs`, on top of the crate `object` |
 | the standard library of Python | `pyutil/`, only the functions whose exact results the report or the guest sees, and `shlex` for `--argv` |
 
 Each emulated DLL has one module in `src/winenv/api`, with the handlers in the order of the Python class. The `#[apihook]` attributes keep the export name, the argument count and the calling convention of the Python decorator.
@@ -27,6 +28,14 @@ Unicorn calls the hooks of the emulator while guest code runs. The Rust engine c
 An API handler that calls guest code is a generator in Python. In Rust, the handler returns `HandlerResult::Call` with a function that uses a coroutine object to run the guest and to wait for its result. `windows/guest_callbacks.rs` keeps the frames as in Python.
 
 The counts of instructions, blocks and memory accesses need no hook. The engine adds p-code to each translated block that counts the runs of the block and appends the address of each memory access to a buffer.
+
+## PE files
+
+`pe.rs` reads each PE file. The crate `object` supplies the layout of the structures. `Pe::parse` checks the headers and maps the file to its image as the Windows loader does. The tables come from the mapped image and are found by RVA, because this is the memory that Windows and the guest see. A read past the data of a section gives zeros.
+
+`Pe::parse` rejects a file only if Windows cannot map it: a bad signature, an unsupported machine, or a section outside the image. A malformed table does not reject the file. A reader returns the entries that are usable, and an entry that is not usable does not move the others. Counts and lengths that come from the file have limits, so a crafted table cannot use much time or memory. A file that ends before its section data loads, and the report has a warning for it.
+
+`windows/loaders.rs` makes the loaded image from a `Pe`, and `windows/mapped_imports.rs` reads the imports of an image that is in guest memory.
 
 ## The CPU engine
 
@@ -59,4 +68,6 @@ The config takes a value only in its JSON type. Pydantic also converts some othe
 
 A hook callback that removes a hook calls `remove_hook` of the emulator that it gets, because the `Speakeasy` object is borrowed while the guest runs. The deprecated aliases `add_IN_instruction_hook` and `add_SYSCALL_instruction_hook` do not exist.
 
-Where the Python version has a defect that the report or the guest shows, the Rust version has the same behavior.
+pefile rejects some files with a malformed table and drops some export names that are long or have unusual characters. `pe.rs` accepts these files and keeps the names.
+
+Where the Python version has another defect that the report or the guest shows, the Rust version has the same behavior.

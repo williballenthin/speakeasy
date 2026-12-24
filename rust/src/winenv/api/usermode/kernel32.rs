@@ -12,6 +12,7 @@ use crate::{
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
+    pe::Pe,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
     pyutil::{datetime::DateTime, ntpath, parse_int, posixpath, repr_str, to_decimal},
@@ -966,17 +967,18 @@ fn map_view(emu: &mut WindowsEmulator, argv: &[u64], base_address: u64) -> Resul
 
         // SEC_IMAGE maps the file as an image, and not as the bytes of the file.
         if prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0 {
-            let pe = WindowsEmulator::load_pe(None, Some(data))?;
-            let (base, view_size) = get_view_range(emu, pe.image_size, base_address)?;
+            let pe = Pe::parse(&data)?;
+            let image_size = pe.headers.image_size;
+            let (base, view_size) = get_view_range(emu, image_size, base_address)?;
             if base == 0 {
                 fail!(emu, ERROR_INVALID_ADDRESS, 0);
             }
             let tag = format!("{TAG_PREFIX}.{fname}.0x{base:x}");
             let options =
                 MapOptions { base: Some(base), perms: view_perms, tag: Some(&tag), ..Default::default() };
-            emu.mem_map(pe.image_size, options)?;
+            emu.mem_map(image_size, options)?;
             mapping.borrow_mut().add_view(base, full_offset, view_size, access as u32);
-            api::mem_write(emu, base, &pe.mapped_image)?;
+            api::mem_write(emu, base, &pe.mapped)?;
             (buf, size) = (base, view_size);
         } else {
             let (base, view_size) = get_view_range(emu, data.len() as u64, base_address)?;
@@ -1207,10 +1209,7 @@ fn find_resource_entry(
     let r#type = api::read_res_identifier(emu, ctx, "lpType", cw, lpType)?;
     let pe = pe.borrow();
     let Some(res) = find_resource(&pe, &name, &r#type) else { return Ok(0) };
-    let Some(entry_rva) = res.entry_rva else {
-        bail!(Value, "unsupported operand type(s) for +: 'int' and 'NoneType'");
-    };
-    Ok(pe.base + entry_rva)
+    Ok(pe.base + res.entry_rva)
 }
 
 /// Return the base and the resources of a module that match the type, name and language, or `None` with the last error
@@ -3525,7 +3524,7 @@ impl Kernel32 {
         }
         if let Some(file) = file.filter(|_| flProtect & u64::from(PAGE_PROTECTION_FLAGS::SEC_IMAGE) != 0) {
             let data = file.borrow_mut().get_contents()?;
-            if let Err(EmuError::Windows(_)) = WindowsEmulator::load_pe(None, Some(data)) {
+            if Pe::parse(&data).is_err() {
                 fail!(emu, ERROR_BAD_EXE_FORMAT, Some(0));
             }
         }

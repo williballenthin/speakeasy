@@ -5,9 +5,8 @@
 use speakeasy_macros::api_handler;
 
 use crate::{
-    bail,
     errors::Result,
-    pe::{Pe, PeError},
+    pe::Pe,
     pyutil::ntpath,
     windows::{fileman::FileManager, loaders::ResourceId, winemu::WindowsEmulator},
     winenv::{
@@ -19,7 +18,6 @@ use crate::{
 
 const RT_VERSION: u32 = 16;
 const VS_VERSION_SIGNATURE: &[u8] = b"FE2X";
-const IMAGE_DIRECTORY_ENTRY_RESOURCE: usize = 2;
 
 fn align4(offset: usize) -> usize {
     (offset + 3) & !3
@@ -114,29 +112,14 @@ fn get_module_resource(emu: &mut WindowsEmulator, path: &str) -> Result<Option<V
 fn get_file_resource(emu: &mut WindowsEmulator, path: &str) -> Result<Option<Vec<u8>>> {
     let Some(file) = FileManager::get_file_from_path(emu, path) else { return Ok(None) };
     let data = file.borrow_mut().get_contents()?;
-    let parsed = Pe::new(data, true).and_then(|mut pe| {
-        pe.parse_data_directories(Some(&[IMAGE_DIRECTORY_ENTRY_RESOURCE]))?;
-        Ok(pe)
-    });
-    let pe = match parsed {
-        Err(PeError::Format(_)) => return Ok(None),
-        parsed => parsed?,
-    };
-    let types = pe.DIRECTORY_ENTRY_RESOURCE.iter().flat_map(|directory| &directory.entries);
-    for resource_type in types.filter(|entry| entry.id == Some(RT_VERSION)) {
-        let Some(directory) = &resource_type.directory else { continue };
-        for resource in &directory.entries {
-            let Some(language) = resource.directory.as_ref().and_then(|languages| languages.entries.first())
-            else {
-                continue;
-            };
-            let Some(data) = &language.data else {
-                bail!(Value, "'ResourceDirEntryData' object has no attribute 'data'")
-            };
-            return Ok(Some(pe.get_data(data.OffsetToData.into(), data.Size.into())?.to_vec()));
-        }
-    }
-    Ok(None)
+    let Ok(pe) = Pe::parse(&data) else { return Ok(None) };
+    let resources = pe.read_resources();
+    let resource = resources.iter().find(|resource| resource.type_id == ResourceId::Id(RT_VERSION));
+    Ok(resource.map(|resource| {
+        let start = (resource.data_rva as usize).min(pe.mapped.len());
+        let end = start.saturating_add(resource.size as usize).min(pe.mapped.len());
+        pe.mapped[start..end].to_vec()
+    }))
 }
 
 /// Get the RT_VERSION resource of the file with the name at `filename`, or return `None` and set the last error.
