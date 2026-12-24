@@ -535,7 +535,7 @@ impl WindowsEmulator {
     }
 
     /// Read the characters of a string up to and with its null character. `max_chars` of 0 sets no limit.
-    fn read_mem_chars(&mut self, address: u64, width: usize, max_chars: usize) -> Result<Vec<u8>> {
+    pub(crate) fn read_mem_chars(&mut self, address: u64, width: usize, max_chars: usize) -> Result<Vec<u8>> {
         if width != 1 && width != 2 {
             crate::bail!(Value, "Invalid string encoding");
         }

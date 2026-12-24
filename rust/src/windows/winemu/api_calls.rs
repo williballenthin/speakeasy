@@ -111,7 +111,6 @@ impl WindowsEmulator {
         run: Option<&Shared<Run>>,
         return_address: Option<u64>,
     ) {
-        let value = value.map(|value| self.get_machine_word(value));
         if log::log_enabled!(log::Level::Info) {
             let text: Vec<String> = args.iter().map(format_api_arg).collect();
             log::info!(
@@ -339,6 +338,7 @@ impl WindowsEmulator {
             self.set_last_error(0)?;
         }
         let return_address = self.get_ret_address()?;
+        let value = value.map(|value| self.get_machine_word(value));
         self.log_api(call.call_pc, &api_name, value, args, None, Some(return_address));
         self.do_call_return(argc, Some(return_address), value, Some(conv));
         Ok(())
@@ -537,6 +537,9 @@ impl WindowsEmulator {
             self.fire_dyn_code_hooks(return_address)?;
         }
 
+        // The bits of a double use the full 64 bits on x86 too
+        let value =
+            if conv == CALL_CONV_FLOAT { value } else { value.map(|value| self.get_machine_word(value)) };
         let args = ctx.args.get_report_args();
         self.log_api(call.call_pc, &api_name, value, args, call.run.as_ref(), Some(call.return_address));
 
@@ -546,8 +549,6 @@ impl WindowsEmulator {
             && pc == call.pc
             && self.get_stack_ptr() == call.sp
         {
-            let value =
-                if conv == CALL_CONV_FLOAT { value } else { value.map(|value| self.get_machine_word(value)) };
             self.do_call_return(argc, Some(return_address), value, Some(conv));
         }
         Ok(true)
@@ -650,6 +651,7 @@ impl WindowsEmulator {
         call.frame.borrow_mut().result = value;
         let return_address = self.get_ret_address()?;
         let args = sigfmt::get_slot_args(&argv);
+        let value = value.map(|value| self.get_machine_word(value));
         self.log_api(call.call_pc, &api_name, value, args, call.run.as_ref(), Some(call.return_address));
         if self.curr_run == call.run
             && self.get_pc() == call.pc
