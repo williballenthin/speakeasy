@@ -165,7 +165,7 @@ def main() -> int:
     args = parser.parse_args()
     scenarios = json.loads(args.scenarios.read_text())
     process = subprocess.run([args.binary, args.scenarios], capture_output=True, text=True)
-    lines = process.stdout.splitlines()
+    lines = process.stdout.split("\n")[:-1]
     failures = 0
     for index, scenario in enumerate(scenarios):
         session = Session(scenario)

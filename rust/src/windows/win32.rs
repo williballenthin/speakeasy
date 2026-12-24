@@ -98,7 +98,11 @@ impl WindowsEmulator {
     }
 
     /// Write the arguments of a ServiceMain to memory. Return `argc` and the address of `argv`.
-    fn build_service_main_args(&mut self, service_name: &str, char_width: usize) -> Result<(u64, u64)> {
+    pub(crate) fn build_service_main_args(
+        &mut self,
+        service_name: &str,
+        char_width: usize,
+    ) -> Result<(u64, u64)> {
         let ptr_size = self.ptr_size as u64;
         let text = format!("{service_name}\0");
         let name = if char_width == 1 { encode_ansi(&text) } else { encode_utf16(&text) };

@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use speakeasy::windows::cryptman::{
-    CryptoApiError, CryptoApiKey, HashAlgorithm, Hasher, KeyImport, ProviderType,
+    CryptoApiError, CryptoApiKey, HashAlgorithm, Hasher, KeyImport, ProviderType, decrypt_gcm, encrypt_gcm,
 };
 use speakeasy::windows::winemu::WindowsEmulator;
 
@@ -102,4 +102,16 @@ impl State {
             }
         })
     }
+}
+
+#[test]
+fn aes_gcm_authenticates_the_cipher_text() {
+    let key: [u8; 16] = std::array::from_fn(|index| index as u8);
+    let nonce: [u8; 12] = std::array::from_fn(|index| index as u8);
+    let (text, tag) = encrypt_gcm(&key, &nonce, b"header", b"seventeen bytes!!").unwrap();
+    // The expected values come from PyCryptodome.
+    assert_eq!(to_hex(&text), "e009d1ab086f923125f203f342c6032992");
+    assert_eq!(to_hex(&tag), "8284ca05f2970ba6103e664d1bbb63a2");
+    assert_eq!(decrypt_gcm(&key, &nonce, b"header", &text, &tag[..12]).unwrap(), b"seventeen bytes!!");
+    assert_eq!(decrypt_gcm(&key, &nonce, b"other", &text, &tag), None);
 }

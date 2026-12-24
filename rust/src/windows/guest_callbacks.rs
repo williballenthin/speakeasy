@@ -99,6 +99,34 @@ impl Coroutine {
     }
 }
 
+/// Guest memory that a coroutine handler uses for its guest calls.
+///
+/// A drop of the value frees the memory. This happens at the end of the handler, and also when the guest leaves the guest
+/// call without a return.
+pub struct CallbackMemory {
+    exchange: Rc<Exchange>,
+    addresses: Vec<u64>,
+}
+
+impl Coroutine {
+    pub fn free_on_exit(&self, addresses: &[u64]) -> CallbackMemory {
+        CallbackMemory { exchange: self.0.clone(), addresses: addresses.to_vec() }
+    }
+}
+
+impl Drop for CallbackMemory {
+    fn drop(&mut self) {
+        let Some(mut emu) = self.exchange.emu.get() else { return };
+        for address in &self.addresses {
+            // SAFETY: `step` and `abandon` give their exclusive reference to the handler while they poll or drop the
+            // future. The handler holds no reference from `Coroutine::emu` when it drops this value.
+            if let Err(error) = unsafe { emu.as_mut() }.mem_free(*address) {
+                log::debug!("failed to free the memory of a guest call: {error}");
+            }
+        }
+    }
+}
+
 /// The error of a coroutine handler that failed. The run ends with an error of type `kind` at `address`.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{} at 0x{address:x}", kind.as_str())]
@@ -326,7 +354,23 @@ pub fn drop_abandoned(emu: &mut WindowsEmulator, sp: u64) -> Result<()> {
     {
         dropped.push(frame);
     }
+    abandon(emu, dropped);
     Ok(())
+}
+
+/// End the coroutine handlers of frames that are no longer in the run.
+pub fn abandon(emu: &mut WindowsEmulator, frames: Vec<Shared<GuestCallbackFrame>>) {
+    for frame in frames {
+        let handler = {
+            let mut frame = frame.borrow_mut();
+            frame.handler.as_mut().and_then(|state| Some((state.exchange.clone(), state.future.take()?)))
+        };
+        if let Some((exchange, future)) = handler {
+            exchange.emu.set(Some(NonNull::from(&mut *emu)));
+            drop(future);
+            exchange.emu.set(None);
+        }
+    }
 }
 
 /// Get the frame of the running coroutine handler.

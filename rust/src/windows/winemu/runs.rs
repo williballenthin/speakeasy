@@ -16,6 +16,7 @@ use crate::{
         call_site::{GuestState, find_call_site},
         common::{EMU_RESERVED, EMU_RESERVED_END, GUEST_CALLBACK_RETURN_ADDR},
         cpu_exceptions::CpuException,
+        guest_callbacks,
         loaders::LoadState,
         module_loader::{cancel_initializers, finish_initializer},
         objman::Thread,
@@ -454,9 +455,10 @@ impl WindowsEmulator {
     /// startup initializers of the module from the queue.
     fn finish_run_initializers(&mut self, run: &Shared<Run>) -> Result<()> {
         let frames = std::mem::take(&mut run.borrow_mut().guest_callbacks);
-        for frame in frames {
-            self.rollback_guest_load(&frame)?;
+        for frame in &frames {
+            self.rollback_guest_load(frame)?;
         }
+        guest_callbacks::abandon(self, frames);
         let (routine, is_faulted) = {
             let run = run.borrow();
             (run.guest_initialization.clone(), run.error.is_some())
@@ -1289,9 +1291,9 @@ impl WindowsEmulator {
             }
             dropped.extend(run.guest_callbacks.pop());
         };
-        drop(dropped);
+        guest_callbacks::abandon(self, dropped);
         if frame.borrow().handler.is_some() {
-            return crate::windows::guest_callbacks::resume(self, &frame);
+            return guest_callbacks::resume(self, &frame);
         }
         let routine = {
             let frame = frame.borrow();

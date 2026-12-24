@@ -38,6 +38,7 @@ md-5 = "0.10"
 hmac = { version = "0.12", features = ["reset"] }
 digest = "0.10"
 aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 unicode-normalization = "0.1"

@@ -2,6 +2,9 @@
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
+use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aes::cipher::consts::U12;
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use digest::DynDigest;
 use hmac::Hmac;
 use indexmap::IndexSet;
@@ -13,7 +16,9 @@ use crate::windows::handles::{HANDLE_MASK, HandleTable};
 use crate::windows::objman::HandleAllocator;
 use crate::winenv::defs::windows::advapi32 as adv32defs;
 
-const AES_BLOCK_LEN: usize = 16;
+pub const AES_BLOCK_LEN: usize = 16;
+const GCM_NONCE_LEN: usize = 12;
+const GCM_TAG_LEN: usize = 16;
 
 pub const CIPHER_MODES: &[u32] =
     &[adv32defs::CRYPT_MODE_CBC, adv32defs::CRYPT_MODE_ECB, adv32defs::CRYPT_MODE_CFB];
@@ -238,6 +243,41 @@ impl AesCipher {
         }
         out
     }
+}
+
+/// Encrypt data with AES-GCM. Returns the cipher text and the tag, or None if the key does not have 16, 24 or 32 bytes.
+pub fn encrypt_gcm(
+    key: &[u8],
+    nonce: &[u8; GCM_NONCE_LEN],
+    aad: &[u8],
+    data: &[u8],
+) -> Option<(Vec<u8>, [u8; GCM_TAG_LEN])> {
+    let mut out = data.to_vec();
+    let nonce = GenericArray::from_slice(nonce);
+    let tag = match key.len() {
+        16 => Aes128Gcm::new(GenericArray::from_slice(key)).encrypt_in_place_detached(nonce, aad, &mut out),
+        24 => AesGcm::<Aes192, U12>::new(GenericArray::from_slice(key))
+            .encrypt_in_place_detached(nonce, aad, &mut out),
+        32 => Aes256Gcm::new(GenericArray::from_slice(key)).encrypt_in_place_detached(nonce, aad, &mut out),
+        _ => return None,
+    };
+    Some((out, tag.ok()?.into()))
+}
+
+/// Decrypt data with AES-GCM. The tag can be shorter than 16 bytes. Returns None if the tag is not correct or if the key
+/// does not have 16, 24 or 32 bytes.
+pub fn decrypt_gcm(
+    key: &[u8],
+    nonce: &[u8; GCM_NONCE_LEN],
+    aad: &[u8],
+    data: &[u8],
+    tag: &[u8],
+) -> Option<Vec<u8>> {
+    // The cipher is a stream cipher, so encryption also decrypts. The tag is over the cipher text, and a short tag is the
+    // start of the full tag.
+    let (text, _) = encrypt_gcm(key, nonce, aad, data)?;
+    let (_, expected) = encrypt_gcm(key, nonce, aad, &text)?;
+    expected.starts_with(tag).then_some(text)
 }
 
 fn xor_block(block: &mut [u8; AES_BLOCK_LEN], other: &[u8; AES_BLOCK_LEN]) {

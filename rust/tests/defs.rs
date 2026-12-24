@@ -176,3 +176,12 @@ fn header_queries_get_the_recorded_text() {
         assert_eq!(wininet::get_header_text(header_id, &lines), expected, "{header_id} {lines:?}");
     }
 }
+
+#[test]
+fn decode_utf16_replaces_invalid_units() {
+    // The expected values come from the UTF-16 decoder of CPython with the "replace" error handler.
+    assert_eq!(codepage::decode_utf16(b"a\0\x00\xd8b\0"), "a\u{fffd}b");
+    assert_eq!(codepage::decode_utf16(b"a\0\x3d\xd8\x00\xde"), "a\u{1f600}");
+    assert_eq!(codepage::decode_utf16(b"a\0b"), "a\u{fffd}");
+    assert_eq!(codepage::decode_utf16(b"a\0\x00\xd8b"), "a\u{fffd}");
+}
