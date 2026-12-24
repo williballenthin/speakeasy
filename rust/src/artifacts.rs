@@ -1,11 +1,11 @@
 //! The payloads of the report, keyed by the SHA-256 of their data.
 use std::{
     collections::{HashMap, HashSet},
-    io::Read,
+    io::{Read, Write},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compress, Compression, FlushCompress, Status, read::ZlibDecoder};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
 
@@ -31,13 +31,24 @@ impl ArtifactStore {
 
     /// Store `data` and return its key.
     pub fn put_bytes(&mut self, data: &[u8]) -> String {
-        let digest = get_sha256(data);
+        self.put_chunks(|| std::iter::once(data))
+    }
+
+    /// Store the data that the chunks make together, and return its key. `get_chunks` can be called twice.
+    pub fn put_chunks<'a, I: Iterator<Item = &'a [u8]>>(&mut self, get_chunks: impl Fn() -> I) -> String {
+        let mut hasher = Sha256::new();
+        let mut size = 0;
+        for chunk in get_chunks() {
+            hasher.update(chunk);
+            size += chunk.len() as u64;
+        }
+        let digest = to_hex(&hasher.finalize());
         if !self.artifacts.contains_key(&digest) {
             let artifact = DataArtifact {
                 compression: ArtifactCompression::Zlib,
                 encoding: ArtifactEncoding::Base64,
-                size: data.len() as u64,
-                data: STANDARD.encode(compress(data)),
+                size,
+                data: STANDARD.encode(compress(get_chunks())),
             };
             self.artifacts.insert(digest.clone(), artifact);
         }
@@ -65,21 +76,19 @@ impl ArtifactStore {
 
 /// Get the SHA-256 of `data` as lowercase hex digits.
 pub fn get_sha256(data: &[u8]) -> String {
+    to_hex(&Sha256::digest(data))
+}
+
+fn to_hex(digest: &[u8]) -> String {
     let digits = b"0123456789abcdef";
-    let digest = Sha256::digest(data);
     digest.iter().flat_map(|byte| [byte >> 4, byte & 0xF]).map(|n| digits[n as usize] as char).collect()
 }
 
-/// Compress `data` to a zlib stream with the default level of zlib.
-pub fn compress(data: &[u8]) -> Vec<u8> {
-    let mut compressor = Compress::new(Compression::default(), true);
-    let mut out = Vec::with_capacity(data.len() / 4 + 64);
-    loop {
-        let rest = &data[compressor.total_in() as usize..];
-        let status = compressor.compress_vec(rest, &mut out, FlushCompress::Finish);
-        match status.expect("the stream state of a new compressor is valid") {
-            Status::StreamEnd => return out,
-            Status::Ok | Status::BufError => out.reserve(out.capacity()),
-        }
+/// Compress the data that `chunks` make together to a zlib stream with the default level of zlib.
+fn compress<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    for chunk in chunks {
+        encoder.write_all(chunk).expect("a vector accepts all data");
     }
+    encoder.finish().expect("a vector accepts all data")
 }

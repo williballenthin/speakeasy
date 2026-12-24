@@ -426,6 +426,23 @@ impl EmuEngine {
         self.vm.is_mapped(address, end).then(|| self.vm.written_pages(address, end))
     }
 
+    /// Get the data of a mapped range in pieces, so that a large range needs no copy.
+    pub fn mem_chunks(&self, address: u64, size: u64) -> impl Iterator<Item = &[u8]> {
+        static ZEROS: [u8; 0x10000] = [0; 0x10000];
+        let end = address + size;
+        let mut next = address;
+        let mut pages = self.written_pages(address, size).into_iter().flatten().peekable();
+        std::iter::from_fn(move || {
+            let gap = pages.peek().map_or(end, |(start, _)| *start) - next;
+            let chunk = match gap {
+                0 => pages.next()?.1,
+                gap => &ZEROS[..gap.min(ZEROS.len() as u64) as usize],
+            };
+            next += chunk.len() as u64;
+            Some(chunk)
+        })
+    }
+
     // Registers
 
     pub(super) fn read_varnode(&self, register: VarNode) -> u128 {

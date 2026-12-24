@@ -932,21 +932,21 @@ impl WindowsEmulator {
             if is_free && !keeps_freed {
                 continue;
             }
-            let mut data = None;
             let is_guest = is_guest && self.emu_eng.written_pages(base, size).is_some();
             for part in self.get_region_parts(&shared) {
                 let start = (part.base - base).min(size);
                 let end = start.saturating_add(part.size).min(size);
                 let content = is_guest.then(|| self.hash_memory_content(base + start, end - start));
-                let data_ref = content.map(|content| match self.profiler.artifact_store.memory_refs.get(&content) {
-                    Some(data_ref) => data_ref.clone(),
-                    None => {
-                        let data = data.get_or_insert_with(|| self.mem_read(base, size as usize).unwrap_or_default());
-                        let data_ref = self.profiler.artifact_store.put_bytes(&data[start as usize..end as usize]);
-                        self.profiler.artifact_store.memory_refs.insert(content, data_ref.clone());
-                        data_ref
-                    }
-                });
+                let data_ref =
+                    content.map(|content| match self.profiler.artifact_store.memory_refs.get(&content) {
+                        Some(data_ref) => data_ref.clone(),
+                        None => {
+                            let get_chunks = || self.emu_eng.mem_chunks(base + start, end - start);
+                            let data_ref = self.profiler.artifact_store.put_chunks(get_chunks);
+                            self.profiler.artifact_store.memory_refs.insert(content, data_ref.clone());
+                            data_ref
+                        }
+                    });
                 regions.push(MemoryRegion {
                     base: part.base,
                     size: part.size,
