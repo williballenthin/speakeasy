@@ -7,7 +7,7 @@ use std::{
 use common::{decode_hex, get_config};
 use speakeasy::{
     common::HookId,
-    speakeasy::{ConfigSource, DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
+    speakeasy::{DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
     windows::winemu::ExitEvent,
 };
 
@@ -271,14 +271,6 @@ fn an_object_takes_one_input_of_a_supported_kind() {
     se.load_shellcode(None, "AMD64", Some(vec![0xC3]), None).unwrap();
     let error = se.load_shellcode(None, "x86", Some(vec![0xC3]), None).unwrap_err();
     assert_eq!(error.to_string(), "An input is already loaded; use a new Speakeasy object for each input");
-}
-
-#[test]
-fn a_config_with_a_wrong_value_is_an_error() {
-    let config =
-        ConfigSource::Dict(speakeasy::pyutil::json::loads(r#"{"limits": {"api_calls": "x"}}"#).unwrap());
-    let error = Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).err().unwrap();
-    assert!(error.to_string().starts_with("Invalid config: "), "{error}");
 }
 
 fn get_error_type(se: &mut Speakeasy) -> Option<String> {

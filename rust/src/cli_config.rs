@@ -1,342 +1,183 @@
 //! The command line flags of the config fields.
-use indexmap::IndexMap;
+//!
+//! The JSON schema of the config gives the flags, so that a new field gets its flag without more code.
+use std::sync::LazyLock;
 
-use crate::config::schema::{Kind, Model};
-use crate::config::{SpeakeasyConfig, ValidationError, get_default_config_dict};
-use crate::errors::EmuError;
-use crate::pyutil::{Value, json, parse_float, parse_int, repr_str};
-use crate::volumes::apply_volumes;
+use clap::{Arg, ArgAction, ArgMatches};
+use schemars::generate::SchemaSettings;
+use serde_json::{Map, Value};
 
-const EXCLUDED_CLI_PATHS: &[&str] = &["config_version", "emu_engine", "system.os_ver.name"];
-
-const EXCLUDED_CLI_PREFIXES: &[&str] = &[
-    "system.symlinks",
-    "system.drives",
-    "filesystem.files",
-    "registry.keys",
-    "network.dns.txt",
-    "network.http.responses",
-    "network.winsock.responses",
-    "network.adapters",
-    "processes",
-    "modules.user",
-    "modules.system",
-];
-
-const CLI_SHORT_OPTIONS: &[(&str, &str)] = &[("runs.children", "-k")];
-
-const CLI_METAVARS: &[(&str, &str)] = &[
-    ("limits.per_run_time", "SECONDS"),
-    ("limits.total_time", "SECONDS"),
-    ("limits.api_calls", "COUNT"),
-    ("limits.api_loop_calls", "COUNT"),
-    ("limits.instructions", "COUNT"),
-    ("runs.stack_size", "SIZE"),
-    ("memory.dynamic_code_contents.limit", "COUNT"),
-    ("modules.directory_x86", "DIR"),
-    ("modules.directory_x64", "DIR"),
-    ("system.start_time", "TIME"),
-    ("system.random_seed", "SEED"),
-    ("process.current_dir", "DIR"),
-];
+use crate::{config::SpeakeasyConfig, errors::Result, report_types::WideInt};
 
 /// The type of the value of a flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CliKind {
+enum Kind {
     /// A flag without a value, with a `--no-` form.
     Bool,
     Int,
     Float,
     Str,
     /// A flag that can repeat. Each use adds an entry KEY=VALUE.
-    DictStrStr,
+    Map,
 }
 
-/// The flag of one config field.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConfigCliFieldSpec {
-    pub path: String,
-    pub option: String,
-    pub short_option: Option<&'static str>,
-    pub dest: String,
-    pub kind: CliKind,
-    pub description: &'static str,
-    pub default: Value,
+/// A config field that has a flag.
+struct Field {
+    /// The keys to the field with a dot between them, such as `limits.api_calls`.
+    path: String,
+    kind: Kind,
+    description: String,
 }
 
-/// The definition of a flag for an argument parser.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConfigCliArgument {
-    /// The forms of the flag. A Bool flag has the short form, the long form and the `--no-` form.
-    pub option_strings: Vec<String>,
-    pub dest: String,
-    /// The name of the value in the help. None for a flag without a value.
-    pub metavar: Option<String>,
-    /// The help text, in which `%%` is a percent sign.
-    pub help: String,
-}
+static FIELDS: LazyLock<Vec<Field>> = LazyLock::new(|| {
+    let settings = SchemaSettings::draft2020_12().with(|settings| settings.inline_subschemas = true);
+    let schema = settings.into_generator().into_root_schema_for::<SpeakeasyConfig>();
+    let mut fields = Vec::new();
+    collect_fields(schema.as_value(), "", &mut fields);
+    fields
+});
 
-/// The values of the config flags on the command line, by `ConfigCliFieldSpec::dest`.
-pub type ConfigCliArgs = IndexMap<String, Value>;
-
-/// The reason why a CLI run has no config.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum ActiveConfigError {
-    #[error(transparent)]
-    Validation(#[from] ValidationError),
-    /// The specification of a volume is not valid, or its host path does not exist.
-    #[error(transparent)]
-    Volume(#[from] EmuError),
-}
-
-/// Build the config of a CLI run from the config file data, the volumes and the config flags.
-///
-/// The file data gets the same validation as a config of the library: a key that the file leaves out gets its
-/// default. The volumes and the flags then change this config.
-pub fn get_active_config(
-    data: &Value,
-    volumes: &[String],
-    args: &ConfigCliArgs,
-    specs: &[ConfigCliFieldSpec],
-) -> Result<SpeakeasyConfig, ActiveConfigError> {
-    let mut config = SpeakeasyConfig::model_validate(data)?.model_dump();
-    apply_volumes(&mut config, volumes)?;
-    apply_config_cli_overrides(&mut config, args, specs);
-    Ok(SpeakeasyConfig::model_validate(&config)?)
-}
-
-/// Get the definitions of the config flags for an argument parser.
-pub fn get_config_cli_arguments(specs: &[ConfigCliFieldSpec]) -> Vec<ConfigCliArgument> {
-    let make = |spec: &ConfigCliFieldSpec| {
-        let mut option_strings: Vec<String> = spec.short_option.iter().map(ToString::to_string).collect();
-        option_strings.push(spec.option.clone());
-        if spec.kind == CliKind::Bool {
-            option_strings.push(format!("--no-{}", &spec.option[2..]));
+fn collect_fields(schema: &Value, path: &str, fields: &mut Vec<Field>) {
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            let separator = if path.is_empty() { "" } else { "." };
+            collect_fields(property, &format!("{path}{separator}{name}"), fields);
         }
-        let metavar = (spec.kind != CliKind::Bool).then(|| get_cli_metavar(spec));
-        ConfigCliArgument { option_strings, dest: spec.dest.clone(), metavar, help: render_cli_help(spec) }
+        return;
+    }
+    // The type of an optional field is a list, such as ["string", "null"].
+    let kind = match schema["type"].as_str().or(schema["type"][0].as_str()) {
+        Some("boolean") => Kind::Bool,
+        Some("integer") => Kind::Int,
+        Some("number") => Kind::Float,
+        Some("string") => Kind::Str,
+        Some("object") => Kind::Map,
+        _ => panic!("the config field {path} has no type for a flag: {schema}"),
     };
-    specs.iter().map(make).collect()
+    let description = schema["description"].as_str().unwrap_or_default().replace('\n', " ");
+    fields.push(Field { path: path.to_owned(), kind, description });
 }
 
-/// Add the value of a flag to the values of the command line. For a Bool flag, `raw` is None and `enable` is false
-/// for the `--no-` form. The error is the message of the argument parser about the value.
-pub fn add_cli_value(
-    args: &mut ConfigCliArgs,
-    spec: &ConfigCliFieldSpec,
-    raw: Option<&str>,
-    enable: bool,
-) -> Result<(), String> {
-    let raw = raw.unwrap_or_default();
-    let value = match spec.kind {
-        CliKind::Bool => enable.into(),
-        CliKind::Int => parse_cli_int(raw)?,
-        CliKind::Float => {
-            parse_float(raw).map_err(|_| format!("invalid float value: {}", repr_str(raw)))?.into()
+impl Field {
+    /// Get the name of the flag. The field `enabled` gives the flag of its group: `memory.dynamic_code_contents.enabled`
+    /// has the flag `--memory-dynamic-code-contents`.
+    fn get_option(&self) -> String {
+        self.path.strip_suffix(".enabled").unwrap_or(&self.path).replace(['.', '_'], "-")
+    }
+
+    fn get_pointer(&self) -> String {
+        format!("/{}", self.path.replace('.', "/"))
+    }
+
+    fn get_help(&self, defaults: &Value) -> String {
+        match defaults.pointer(&self.get_pointer()) {
+            None | Some(Value::Null | Value::Object(_)) => self.description.clone(),
+            Some(default) => format!("{} [default: {}]", self.description, render_value(default)),
         }
-        CliKind::Str => raw.into(),
-        CliKind::DictStrStr => {
-            let (key, value) = parse_cli_mapping_entry(raw)?;
-            let entry = vec![key, value].into();
-            let mut entries = args.shift_remove(&spec.dest).unwrap_or(Value::List(Vec::new()));
-            if let Some(entries) = entries.as_list_mut() {
-                entries.push(entry);
+    }
+}
+
+/// Get the flags of the config fields. The ID of each flag is the path of its field.
+pub fn get_config_args() -> Vec<Arg> {
+    let defaults = to_json(&SpeakeasyConfig::default());
+    let mut args = Vec::new();
+    for field in FIELDS.iter() {
+        let option = field.get_option();
+        let arg = Arg::new(&field.path).long(&option).help(field.get_help(&defaults));
+        let arg = if field.path == "runs.children" { arg.short('k') } else { arg };
+        let name = field.path.rsplit('.').next().unwrap_or_default().to_uppercase();
+        let arg = arg.value_name(name).allow_hyphen_values(field.kind != Kind::Bool);
+        args.push(match field.kind {
+            Kind::Bool => arg.action(ArgAction::SetTrue).overrides_with(get_negative_id(field)),
+            Kind::Int => arg.value_parser(parse_int),
+            Kind::Float => arg.value_parser(parse_float),
+            Kind::Str => arg.value_parser(|text: &str| Ok::<_, String>(Value::from(text))),
+            Kind::Map => {
+                arg.action(ArgAction::Append).value_name("KEY=VALUE").value_parser(parse_mapping_entry)
             }
-            entries
-        }
-    };
-    args.insert(spec.dest.clone(), value);
-    Ok(())
-}
-
-pub fn apply_config_cli_overrides(config: &mut Value, args: &ConfigCliArgs, specs: &[ConfigCliFieldSpec]) {
-    for spec in specs {
-        let Some(value) = args.get(&spec.dest) else { continue };
-        let path: Vec<&str> = spec.path.split('.').collect();
-        if let (CliKind::DictStrStr, Value::List(entries)) = (spec.kind, value) {
-            update_config_mapping_keys(config, &path, entries);
-        } else {
-            set_config_path_value(config, &path, value.clone());
-        }
-    }
-}
-
-/// Get the flags of the config fields, with the defaults of `default_config` or else of the schema.
-pub fn get_config_cli_field_specs(default_config: Option<&Value>) -> Vec<ConfigCliFieldSpec> {
-    let defaults = default_config
-        .filter(|config| config.as_dict().is_some_and(|items| !items.is_empty()))
-        .cloned()
-        .unwrap_or_else(get_default_config_dict);
-    let mut specs = Vec::new();
-    for leaf in get_model_leaf_fields(&SpeakeasyConfig::MODEL, "") {
-        if EXCLUDED_CLI_PATHS.contains(&leaf.path.as_str())
-            || EXCLUDED_CLI_PREFIXES.iter().any(|prefix| leaf.path.starts_with(prefix))
-        {
-            continue;
-        }
-        let Some(kind) = get_cli_kind(leaf.kind) else { continue };
-        let path: Vec<&str> = leaf.path.split('.').collect();
-        specs.push(ConfigCliFieldSpec {
-            option: get_option_name_for_path(&leaf.path),
-            short_option: CLI_SHORT_OPTIONS
-                .iter()
-                .find(|(path, _)| *path == leaf.path)
-                .map(|(_, option)| *option),
-            dest: get_dest_name_for_path(&leaf.path),
-            kind,
-            description: leaf.description,
-            default: get_path_value(&defaults, &path).cloned().unwrap_or(leaf.model_default),
-            path: leaf.path,
         });
+        if field.kind == Kind::Bool {
+            let negative = Arg::new(get_negative_id(field)).long(format!("no-{option}"));
+            let negative = negative.action(ArgAction::SetTrue).overrides_with(&field.path);
+            args.push(negative.help(format!("Turn off --{option}")));
+        }
     }
-    specs
+    args
 }
 
-/// Get the path and the value of each config field that is not a group. An address in a list is a hex string.
-pub fn get_config_value_items(config: &SpeakeasyConfig) -> Vec<(String, Value)> {
-    let dump = config.model_dump_json();
-    let get_value = |leaf: LeafField| {
-        let path: Vec<&str> = leaf.path.split('.').collect();
-        let value = get_path_value(&dump, &path)?.clone();
-        Some((leaf.path, value))
-    };
-    get_model_leaf_fields(&SpeakeasyConfig::MODEL, "").into_iter().filter_map(get_value).collect()
-}
-
-pub fn output_active_config(config: &SpeakeasyConfig) {
-    log::info!("* Active Speakeasy configuration");
-    for (path, value) in get_config_value_items(config) {
-        log::info!("  {path} = {}", render_config_value(&value));
-    }
-}
-
-/// Get the flag of a config path, such as --code-coverage for code.coverage.
-///
-/// The enabled key of a group gives the flag of the group, so that memory.dynamic_code_contents.enabled gives
-/// --memory-dynamic-code-contents.
-pub fn get_option_name_for_path(path: &str) -> String {
-    let path = path.strip_suffix(".enabled").unwrap_or(path);
-    format!("--{}", path.replace(['.', '_'], "-"))
-}
-
-pub fn get_dest_name_for_path(path: &str) -> String {
-    format!("cfg_{}", path.replace('.', "__"))
-}
-
-pub fn get_cli_metavar(spec: &ConfigCliFieldSpec) -> String {
-    if spec.kind == CliKind::DictStrStr {
-        return "KEY=VALUE".to_string();
-    }
-    match CLI_METAVARS.iter().find(|(path, _)| *path == spec.path) {
-        Some((_, metavar)) => metavar.to_string(),
-        None => spec.path.rsplit('.').next().unwrap_or_default().to_uppercase(),
-    }
-}
-
-fn get_path_value<'a>(data: &'a Value, path: &[&str]) -> Option<&'a Value> {
-    path.iter().try_fold(data, |cursor, part| cursor.as_dict()?.get(*part))
-}
-
-/// Get the dictionary at a path. A missing item, or an item that is not a dictionary, becomes an empty dictionary.
-fn get_config_dict_mut<'a>(data: &'a mut Value, path: &[&str]) -> &'a mut IndexMap<String, Value> {
-    if !matches!(data, Value::Dict(_)) {
-        *data = Value::Dict(IndexMap::new());
-    }
-    let Value::Dict(items) = data else { unreachable!("the value is a dictionary") };
-    match path {
-        [] => items,
-        [part, rest @ ..] => get_config_dict_mut(items.entry(part.to_string()).or_insert(Value::None), rest),
-    }
-}
-
-fn set_config_path_value(data: &mut Value, path: &[&str], value: Value) {
-    if let Some((name, parents)) = path.split_last() {
-        get_config_dict_mut(data, parents).insert(name.to_string(), value);
-    }
-}
-
-fn update_config_mapping_keys(data: &mut Value, path: &[&str], entries: &[Value]) {
-    let target = get_config_dict_mut(data, path);
-    for entry in entries {
-        let Value::List(entry) = entry else { continue };
-        let [Value::Str(key), value] = entry.as_slice() else { continue };
-        // Move the key to the end, so that it wins over a config file key that differs only in case.
-        target.shift_remove(key);
-        target.insert(key.clone(), value.clone());
-    }
+fn get_negative_id(field: &Field) -> String {
+    format!("no-{}", field.path)
 }
 
 /// Parse a decimal integer, or a hex integer that starts with 0x.
-fn parse_cli_int(raw: &str) -> Result<Value, String> {
-    let base = if raw.to_lowercase().starts_with("0x") { 16 } else { 10 };
-    parse_int(raw, base).map(Value::Int).map_err(|_| format!("invalid int value: {}", repr_str(raw)))
+fn parse_int(text: &str) -> Result<Value, String> {
+    let (sign, digits) = text.strip_prefix('-').map_or((1, text), |digits| (-1, digits));
+    let number = WideInt::parse(digits).and_then(|number| number.to_u64()).ok_or("not a 64-bit integer")?;
+    serde_json::to_value(sign * i128::from(number)).map_err(|error| error.to_string())
 }
 
-fn parse_cli_mapping_entry(raw: &str) -> Result<(String, String), String> {
-    match raw.split_once('=') {
-        None => Err(format!("Invalid mapping {}; expected KEY=VALUE", repr_str(raw))),
-        Some(("", _)) => Err(format!("Invalid mapping {}; key is empty", repr_str(raw))),
-        Some((key, value)) => Ok((key.to_string(), value.to_string())),
+fn parse_float(text: &str) -> Result<Value, String> {
+    let number: f64 = text.parse().map_err(|_| "not a number")?;
+    serde_json::Number::from_f64(number).map(Value::Number).ok_or("not a finite number".to_owned())
+}
+
+fn parse_mapping_entry(text: &str) -> Result<Value, String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok(Map::from_iter([(key.to_owned(), value.into())]).into()),
+        _ => Err("expected KEY=VALUE".to_owned()),
     }
 }
 
-pub fn render_cli_help(spec: &ConfigCliFieldSpec) -> String {
-    if spec.default == Value::None {
-        return spec.description.to_string();
-    }
-    let default = render_cli_default(&spec.default).replace('%', "%%");
-    format!("{} (default: {default})", spec.description)
-}
-
-fn render_cli_default(value: &Value) -> String {
-    match value {
-        Value::Bool(value) => if *value { "on" } else { "off" }.to_string(),
-        Value::Dict(items) => format!("{} entries", items.len()),
-        Value::List(items) => format!("{} items", items.len()),
-        Value::Str(text) => text.clone(),
-        _ => value.to_string(),
-    }
-}
-
-pub fn render_config_value(value: &Value) -> String {
-    match value {
-        Value::Str(text) => text.clone(),
-        _ => json::dumps(value, None, true),
-    }
-}
-
-/// A config field that is not a group.
-struct LeafField {
-    path: String,
-    kind: &'static Kind,
-    description: &'static str,
-    model_default: Value,
-}
-
-fn get_model_leaf_fields(model: &'static Model, prefix: &str) -> Vec<LeafField> {
-    let mut leaves = Vec::new();
-    for field in model.fields {
-        let path = format!("{prefix}{}", field.name);
-        match field.kind.unwrap_optional() {
-            Kind::Model(model) => leaves.extend(get_model_leaf_fields(model, &format!("{path}."))),
-            kind => leaves.push(LeafField {
-                path,
-                kind,
-                description: field.description,
-                model_default: field.get_default().unwrap_or(Value::None),
-            }),
+/// Change the config fields whose flags are on the command line.
+///
+/// # Errors
+/// `EmuError::Config` if a field does not accept the value of its flag.
+pub fn apply_config_args(config: &SpeakeasyConfig, matches: &ArgMatches) -> Result<SpeakeasyConfig> {
+    let mut data = to_json(config);
+    for field in FIELDS.iter() {
+        let target = data.pointer_mut(&field.get_pointer()).expect("the JSON form has each field");
+        if field.kind == Kind::Bool {
+            if matches.get_flag(&field.path) || matches.get_flag(&get_negative_id(field)) {
+                *target = matches.get_flag(&field.path).into();
+            }
+            continue;
+        }
+        for value in matches.get_many::<Value>(&field.path).into_iter().flatten() {
+            match (&mut *target, value) {
+                (Value::Object(items), Value::Object(entry)) => {
+                    for (key, value) in entry {
+                        // Move the key to the end, so that it wins over a config file key that differs only in case.
+                        items.shift_remove(key);
+                        items.insert(key.clone(), value.clone());
+                    }
+                }
+                _ => *target = value.clone(),
+            }
         }
     }
-    leaves
+    SpeakeasyConfig::from_json(data)
 }
 
-fn get_cli_kind(kind: &Kind) -> Option<CliKind> {
-    match kind {
-        Kind::Bool => Some(CliKind::Bool),
-        Kind::Int { .. } => Some(CliKind::Int),
-        Kind::Float => Some(CliKind::Float),
-        Kind::Str => Some(CliKind::Str),
-        Kind::StrMap => Some(CliKind::DictStrStr),
-        _ => None,
+fn to_json(config: &SpeakeasyConfig) -> Value {
+    serde_json::to_value(config).expect("a config has a JSON form")
+}
+
+fn render_value(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+}
+
+pub fn log_active_config(config: &SpeakeasyConfig) {
+    log::info!("* Active Speakeasy configuration");
+    log_values(&to_json(config), "");
+}
+
+fn log_values(value: &Value, path: &str) {
+    let is_map = || FIELDS.iter().any(|field| field.path == path);
+    match value {
+        Value::Object(items) if !is_map() => {
+            let separator = if path.is_empty() { "" } else { "." };
+            items.iter().for_each(|(name, value)| log_values(value, &format!("{path}{separator}{name}")));
+        }
+        _ => log::info!("  {path} = {}", render_value(value)),
     }
 }

@@ -11,9 +11,10 @@ A Python module `speakeasy/x/y.py` is `src/x/y.rs`, and a class or a method has 
 | `windows/winemu.py` | `windows/winemu.rs` and `windows/winemu/{runs,faults,api_calls,machine,regions}.rs` |
 | `profiler.py`, `profiler_events.py` | the same names; the counts of memory accesses are in `engines/access_counts.rs` |
 | `engines/unicorn_eng.py` | `engines/icicle_eng.rs`, on top of the other modules of `engines` |
-| `config.py` | `config.rs` and `config/schema.rs`, which validates values and writes the messages of Pydantic |
+| `config.py` | `config.rs`: `serde` structs, whose `deserialize_with` functions check single values |
+| `cli.py`, `cli_config.py` | the same names: `clap` parses the command line, and the JSON schema of the config structs (`schemars`) gives the config flags |
 | `struct.py` | `emu_struct.rs` and the macros of the `macros` crate |
-| the standard library of Python | `pyutil/`, only the functions whose exact results the report or the guest sees |
+| the standard library of Python | `pyutil/`, only the functions whose exact results the report or the guest sees, and `shlex` for `--argv` |
 
 Each emulated DLL has one module in `src/winenv/api`, with the handlers in the order of the Python class. The `#[apihook]` attributes keep the export name, the argument count and the calling convention of the Python decorator.
 
@@ -52,7 +53,9 @@ A run that Ctrl-C or the time limit of the parent process stops has a `per_run_t
 
 Unicorn translates a whole block before it runs the block. When straight-line code runs into unmapped memory, Python therefore faults before the last instructions of the block, and the engine here runs them. The `cvtps2pd` instruction with a memory operand reads 8 bytes, and Unicorn reads 16.
 
-Numbers in the config and on the command line must fit in 64 bits. Paths on the host must be UTF-8. A Python string can hold half of a UTF-16 surrogate pair, and a Rust string shows U+FFFD in its place.
+The text of the help, of the errors of the command line and of the errors of the config comes from `clap`, `serde` and `serde_json`. The exit codes are the same as in Python. An error of the config gives the path of the first wrong field, and the log has no colors and no line wrapping.
+
+The config takes a value only in its JSON type. Pydantic also converts some others, for example `"100"` to a number and `"yes"` or `1` to a boolean. An address and `stack_size` can also be a hex string, and an integer can be a number such as `1e6`. `--raw-offset` and `--entry-point` take no negative number, and `--gdb-port` takes only a port from 0 to 65535. Numbers in the config and on the command line must fit in 64 bits. Paths on the host must be UTF-8. A Python string can hold half of a UTF-16 surrogate pair, and a Rust string shows U+FFFD in its place.
 
 A hook callback that removes a hook calls `remove_hook` of the emulator that it gets, because the `Speakeasy` object is borrowed while the guest runs. The deprecated aliases `add_IN_instruction_hook` and `add_SYSCALL_instruction_hook` do not exist.
 

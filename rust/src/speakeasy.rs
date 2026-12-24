@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use crate::{
     archive::ZipWriter,
     bail,
-    cli_config::output_active_config,
+    cli_config::log_active_config,
     common::{ApiHook, HookId, HookKind, InstructionCallback, MemAccessKind, OriginalApi},
     config::SpeakeasyConfig,
     disasm::Instruction,
@@ -18,11 +18,11 @@ use crate::{
     errors::{EmuError, Result},
     memmgr::{MapOptions, MemMap},
     pe::{PeError, get_machine_name},
-    pyutil::{Value, ntpath, pathlib::PureWindowsPath, repr_str},
+    pyutil::{ntpath, pathlib::PureWindowsPath, repr_str},
     report::{FileManifestEntry, Report},
     report_types::model_dump_json,
     shared::Shared,
-    volumes::apply_volumes,
+    volumes::{apply_volumes, make_entry},
     windows::{
         common::PeParser,
         fileman::File,
@@ -41,33 +41,10 @@ const DEFAULT_GDB_HOST: &str = "127.0.0.1";
 /// The stack size of shellcode, if `runs.stack_size` of the config is 0.
 pub const DEFAULT_STACK_COMMIT: u64 = 0x4000;
 
-/// The configuration of a `Speakeasy` object.
-#[derive(Clone, Debug, Default)]
-pub enum ConfigSource {
-    /// The default configuration.
-    #[default]
-    Default,
-    /// A configuration that `Speakeasy::new` validates. A key that is left out gets its default.
-    Dict(Value),
-    Config(Box<SpeakeasyConfig>),
-}
-
-impl From<Value> for ConfigSource {
-    fn from(data: Value) -> Self {
-        Self::Dict(data)
-    }
-}
-
-impl From<SpeakeasyConfig> for ConfigSource {
-    fn from(config: SpeakeasyConfig) -> Self {
-        Self::Config(Box::new(config))
-    }
-}
-
 /// The parameters of `Speakeasy::new`.
 #[derive(Clone, Debug)]
 pub struct SpeakeasyOptions {
-    pub config: ConfigSource,
+    pub config: SpeakeasyConfig,
     /// The command line arguments of the emulated program.
     pub argv: Vec<String>,
     /// Log each instruction and the general-purpose registers at the debug level.
@@ -87,7 +64,7 @@ pub struct SpeakeasyOptions {
 impl Default for SpeakeasyOptions {
     fn default() -> Self {
         Self {
-            config: ConfigSource::Default,
+            config: SpeakeasyConfig::default(),
             argv: Vec::new(),
             debug: false,
             exit_event: None,
@@ -176,13 +153,6 @@ pub struct Speakeasy {
     pub loaded_bins: Vec<Option<String>>,
 }
 
-fn validate_config(data: &Value) -> Result<SpeakeasyConfig> {
-    SpeakeasyConfig::model_validate(data).map_err(|error| {
-        log::error!("Invalid config: {error}");
-        EmuError::Config(format!("Invalid config: {error}"))
-    })
-}
-
 /// Get the message of a host error, with the number of the error.
 pub(crate) fn describe_errno(error: &std::io::Error) -> String {
     let text = error.to_string();
@@ -208,32 +178,16 @@ fn read_start_of_file(path: &str) -> Result<Vec<u8>> {
 }
 
 impl Speakeasy {
-    /// Validate the configuration. The emulator does not exist until a load creates it.
+    /// Store the parameters. The emulator does not exist until a load creates it.
     ///
     /// # Errors
-    /// `Config`: if `volumes` is not empty and `config` is a `SpeakeasyConfig`, if a volume is malformed or its host path
-    /// does not exist, if the configuration is not valid, or if `argv` and `process.command_line` are both set.
+    /// `Config`: if a volume is malformed or its host path does not exist, or if `argv` and `process.command_line` are both
+    /// set.
     pub fn new(options: SpeakeasyOptions) -> Result<Self> {
-        let SpeakeasyOptions { config, argv, debug, exit_event, gdb_port, volumes, gdb_host, auto_mount } =
+        let SpeakeasyOptions { mut config, argv, debug, exit_event, gdb_port, volumes, gdb_host, auto_mount } =
             options;
-        let mut config = match config {
-            ConfigSource::Config(_) if !volumes.is_empty() => {
-                bail!(
-                    Config,
-                    "Cannot apply --volume to an already-validated SpeakeasyConfig; pass a raw dict or None instead"
-                )
-            }
-            ConfigSource::Config(config) => *config,
-            ConfigSource::Dict(data) => validate_config(&data)?,
-            ConfigSource::Default => validate_config(&Value::Dict(IndexMap::new()))?,
-        };
-        if !volumes.is_empty() {
-            // Mount the volumes on the validated config, so that a partial dict keeps the default files.
-            let mut data = config.model_dump();
-            apply_volumes(&mut data, &volumes)
-                .map_err(|error| EmuError::Config(format!("Invalid volume: {error}")))?;
-            config = validate_config(&data)?;
-        }
+        apply_volumes(&mut config, &volumes)
+            .map_err(|error| EmuError::Config(format!("Invalid volume: {error}")))?;
         if !argv.is_empty() && config.process.command_line.is_some() {
             bail!(Config, "argv conflicts with process.command_line: set only one");
         }
@@ -415,40 +369,21 @@ impl Speakeasy {
             .collect::<Result<_, _>>()
             .map_err(|error| to_error(error, target_dir))?;
         children.sort();
-        let mut files = Vec::new();
-        for child in children.iter().filter(|child| child.is_file()) {
-            let name = child.file_name().unwrap_or_default().to_string_lossy();
-            files.push((guest_cd.join(&name).to_string(), child.to_string_lossy().into_owned()));
-        }
-        if files.is_empty() {
+        children.retain(|child| child.is_file());
+        if children.is_empty() {
             return Ok(());
         }
-
-        let mut config = self.config.model_dump();
-        let entries = config
-            .as_dict_mut()
-            .and_then(|config| config.get_mut("filesystem")?.as_dict_mut()?.get_mut("files")?.as_list_mut());
-        if let Some(entries) = entries {
-            let make_entry = |(emu_path, path): &(String, String)| {
-                Value::from([
-                    ("mode", "full_path".into()),
-                    ("emu_path", emu_path.as_str().into()),
-                    ("path", path.as_str().into()),
-                ])
-            };
-            entries.splice(..0, files.iter().map(make_entry));
-        }
-        let config = SpeakeasyConfig::model_validate(&config);
-        self.config = Rc::new(config.map_err(|error| EmuError::Config(error.to_string()))?);
-
         log::info!(
             "Auto-mounted {} file(s) from target directory {} into {guest_cd}",
-            files.len(),
+            children.len(),
             target_dir.display()
         );
-        for (emu_path, path) in &files {
-            log::debug!("  {emu_path} -> {path}");
-        }
+        let entries = children.iter().map(|child| {
+            let emu_path = guest_cd.join(&child.file_name().unwrap_or_default().to_string_lossy());
+            log::debug!("  {emu_path} -> {}", child.display());
+            make_entry(&emu_path, child)
+        });
+        Rc::make_mut(&mut self.config).filesystem.files.splice(..0, entries);
         Ok(())
     }
 
@@ -532,7 +467,7 @@ impl Speakeasy {
     pub fn run_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
         let config = self.config.clone();
         self.emu()?.with_execution_budget(|emu| {
-            output_active_config(&config);
+            log_active_config(&config);
             emu.run_module(module, entry_point)
         })
     }
@@ -577,7 +512,7 @@ impl Speakeasy {
             bail!(Windows, "Shellcode runs only in the user mode emulator");
         }
         emu.with_execution_budget(|emu| {
-            output_active_config(&config);
+            log_active_config(&config);
             emu.run_shellcode(address, stack_commit, offset)
         })
     }
@@ -631,7 +566,7 @@ impl Speakeasy {
     pub fn resume(&mut self, address: u64, count: Option<u64>) -> Result<()> {
         let config = self.config.clone();
         self.emu()?.with_execution_budget(|emu| {
-            output_active_config(&config);
+            log_active_config(&config);
             emu.resume(address, count.unwrap_or(0))
         })
     }
@@ -659,7 +594,7 @@ impl Speakeasy {
     pub fn call(&mut self, address: u64, args: &[u64]) -> Result<()> {
         let config = self.config.clone();
         self.emu()?.with_execution_budget(|emu| {
-            output_active_config(&config);
+            log_active_config(&config);
             emu.call(address, args)
         })
     }

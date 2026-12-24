@@ -84,7 +84,7 @@ fn make_emulator(
 
 /// Run one scenario and return the operations with another result.
 fn run_scenario(run: &Value) -> Vec<String> {
-    let config = SpeakeasyConfig::model_validate(&run["config"].clone().into()).unwrap();
+    let config = SpeakeasyConfig::from_json(run["config"].clone()).unwrap();
     let mut emu = match make_emulator(config, run["arch"].as_u64().unwrap() as u32, run["process"].as_str()) {
         Ok(emu) => emu,
         Err(error) if error.to_string() == run["error"] => return Vec::new(),

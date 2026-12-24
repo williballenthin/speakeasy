@@ -56,8 +56,8 @@ fn a_wrong_argument_is_a_usage_error() {
     let bad_json = directory.write("bad.json", b"{\"limits\": {\n");
     let bad_text = directory.write("bad.txt", b"\x81");
     let directory_path = directory.get_path("");
-    let cases: [(&[&str], String); 12] = [
-        (&["--raw"], "--raw needs --arch".into()),
+    let cases: [(&[&str], String); 14] = [
+        (&["--raw"], "--arch".into()),
         (&["-V", "/nonexistent:c:\\x"], "Volume host path does not exist: /nonexistent".into()),
         (
             &["-o", "/nonexistent/r.json"],
@@ -72,12 +72,14 @@ fn a_wrong_argument_is_a_usage_error() {
             "--argv conflicts with process.command_line".into(),
         ),
         (&["--argv", "unterminated 'quote"], "Invalid --argv: No closing quotation".into()),
-        (&["-c", &bad_json], format!("Config file is not valid JSON: {bad_json}: line 2 column 1:")),
-        (&["-c", &bad_text], format!("Cannot read config file: {bad_text}:")),
-        (&["-c", &directory_path], format!("Config file is a directory: {directory_path}")),
-        (&["--emulate-children"], "unrecognized arguments: --emulate-children".into()),
-        (&["--raw-offset", "z"], "argument --raw-offset: invalid".into()),
-        (&["--arch"], "argument --arch: expected one argument".into()),
+        (&["-c", &bad_json], format!("Config file is not valid JSON: {bad_json}:")),
+        (&["-c", &bad_text], format!("Config file is not valid JSON: {bad_text}:")),
+        (&["-c", &directory_path], format!("Cannot read config file: {directory_path}:")),
+        (&["--emulate-children"], "--emulate-children".into()),
+        (&["--raw-offset", "z"], "--raw-offset".into()),
+        (&["--arch"], "--arch".into()),
+        (&["--arch", "arm"], "--arch".into()),
+        (&["--limits-api-calls", "-1"], "limits.api_calls".into()),
     ];
     for (args, message) in cases {
         for mode in [&[][..], &["--no-mp"]] {
@@ -95,6 +97,29 @@ fn the_default_config_is_a_valid_config_file() {
     let target = directory.write("sc.bin", b"\xc3");
     let output = run(&["-t", &target, "--raw", "--arch", "x86", "-c", &config]);
     check_exit(&output, 0, "");
+}
+
+#[test]
+fn a_flag_changes_a_value_of_the_config_file() {
+    let directory = Directory::new("flag");
+    let target = directory.write("loop.bin", b"\xeb\xfe");
+    let config = directory.write("config.json", br#"{"limits": {"instructions": 100}}"#);
+    let args = ["-t", &target, "--raw", "--arch", "X86", "-c", &config];
+    for (flags, count) in [(&[][..], 100), (&["--limits-instructions", "50"], 50)] {
+        let output = run(&[&args, flags].concat());
+        check_exit(&output, 0, "");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["runs"][0]["instruction_count"], count);
+    }
+}
+
+#[test]
+fn the_help_and_the_version_go_to_the_standard_output() {
+    for args in [["--help"], ["-h"], ["--version"]] {
+        let output = run(&args);
+        check_exit(&output, 0, "");
+        assert!(output.stderr.is_empty() && !output.stdout.is_empty(), "{args:?}");
+    }
 }
 
 /// The report goes to the standard output, also when a run failed.
@@ -200,5 +225,5 @@ fn a_full_device_is_a_write_error() {
     let directory = Directory::new("full");
     let target = directory.write("sc.bin", b"\xc3");
     let output = run(&["-t", &target, "--raw", "--arch", "x86", "-o", "/dev/full"]);
-    check_exit(&output, 1, "error: failed to write the report: [Errno 28] No space left on device\n");
+    check_exit(&output, 1, "error: failed to write the report: No space left on device");
 }

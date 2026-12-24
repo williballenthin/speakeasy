@@ -6,7 +6,6 @@ use speakeasy::{
         self,
         datetime::DateTime,
         fnmatch::fnmatch,
-        json::{dumps, loads},
         ntpath,
         pathlib::PureWindowsPath,
         posixpath, shlex,
@@ -58,7 +57,7 @@ fn call(name: &str, args: &[Value]) -> Result<Value> {
             0 => json!(pyutil::parse_int_with_prefix(text(0))?.to_string()),
             base => json!(pyutil::parse_int(text(0), base as u32)?.to_string()),
         },
-        "float" => json!(pyutil::repr_float(pyutil::parse_float(text(0))?)),
+        "repr_float" => json!(pyutil::repr_float(text(0).parse().unwrap())),
         "repr_str" => json!(pyutil::repr_str(text(0))),
         "fromisoformat" => {
             let time = DateTime::fromisoformat(text(0))?;
@@ -87,10 +86,6 @@ fn call(name: &str, args: &[Value]) -> Result<Value> {
             )?;
             json!(time.strftime(text(1)))
         }
-        "json" => match loads(text(0)) {
-            Ok(value) => json!([dumps(&value, None, false), dumps(&value, Some(4), true), value.to_string()]),
-            Err(error) => return Err(speakeasy::errors::EmuError::Value(error.to_string())),
-        },
         _ => panic!("no function {name}"),
     })
 }

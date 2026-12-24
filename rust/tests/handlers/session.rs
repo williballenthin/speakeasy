@@ -41,7 +41,7 @@ impl Session {
     /// Start the emulator with the sample file at `path` and the configuration of the scenario.
     fn new(scenario: &Value, path: &str) -> Result<Self> {
         let config = scenario.get("config").cloned().unwrap_or_else(|| json!({}));
-        let config = Rc::new(SpeakeasyConfig::model_validate(&config.into()).expect("valid config"));
+        let config = Rc::new(SpeakeasyConfig::from_json(config).expect("valid config"));
         let mut pe = PeParser::new(Some(path), None, "")?;
         let is_driver = pe.is_driver()?;
         let mut emu = WindowsEmulator::new(config, pe.arch, is_driver, EmulatorOptions::default())?;

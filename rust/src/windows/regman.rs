@@ -341,7 +341,7 @@ impl RegistryManager {
         let mut key = RegKey::new(path);
         for value in &entry.values {
             let mut members = REG_VALUE_TYPE::TABLE.members.iter();
-            let Some((_, val_type)) = members.find(|(name, _)| *name == value.r#type) else {
+            let Some((_, val_type)) = members.find(|(name, _)| *name == value.r#type.as_str()) else {
                 bail!(Registry, "Unknown registry value type {}", value.r#type);
             };
             key.create_value(&value.name, *val_type, RegData::Str(value.data.clone()))?;

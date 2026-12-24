@@ -47,12 +47,13 @@ rustc-hash = "2"
 base64 = "0.22"
 target-lexicon = "0.13"
 
-# the command line
+# the config and the command line
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ctrlc = "3"
-fancy-regex = "0.14"
-terminal_size = "0.4"
-unicode-width = "0.2"
+clap = { version = "4", features = ["derive", "string"] }
+schemars = { version = "1", features = ["indexmap2", "preserve_order"] }
+serde_path_to_error = "0.1"
+smart-default = "0.7"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

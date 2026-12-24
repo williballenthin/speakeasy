@@ -1,139 +1,139 @@
 //! Compare the config, its flags and the volumes with `fixtures.json`, which `generate.py` writes with the Python
 //! version.
-use std::fmt::Display;
+use std::collections::BTreeSet;
 
-use serde_json::{Value as Json, json};
-use speakeasy::cli_config::{
-    ConfigCliArgs, add_cli_value, get_active_config, get_config_cli_arguments, get_config_cli_field_specs,
-    get_config_value_items, render_config_value,
+use clap::Command;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use speakeasy::{
+    cli_config::{apply_config_args, get_config_args},
+    config::SpeakeasyConfig,
+    volumes::apply_volumes,
 };
-use speakeasy::config::{
-    SpeakeasyConfig, get_default_config, get_default_config_dict, render_default_config,
-};
-use speakeasy::pyutil::{Value, json::dumps, json::loads};
-use speakeasy::volumes::apply_volumes;
 
-fn read_fixtures() -> Json {
+#[derive(Deserialize)]
+struct Fixtures {
+    default: Map<String, Value>,
+    /// Config data, and the groups of the config that are not the default.
+    valid: Vec<(Value, Map<String, Value>)>,
+    /// Config data, and the path of the wrong field.
+    invalid: Vec<(Value, String)>,
+    flags: BTreeSet<String>,
+    valid_flags: Vec<(Value, Vec<String>, Map<String, Value>)>,
+    invalid_flags: Vec<Vec<String>>,
+    files: Vec<String>,
+    /// Volumes, and the paths in the guest and on the host of the file entries, if the volumes are valid.
+    volumes: Vec<(Vec<String>, Option<Vec<(String, String)>>)>,
+}
+
+fn read_fixtures() -> Fixtures {
     serde_json::from_str(include_str!("fixtures.json")).unwrap()
 }
 
-fn get_items(config: &SpeakeasyConfig) -> Vec<Json> {
-    let items = get_config_value_items(config);
-    items.iter().map(|(path, value)| json!([path, render_config_value(value)])).collect()
+/// Compare JSON data. A number such as 60 is equal to 60.0.
+fn is_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && is_equal(a.1, b.1))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| is_equal(a, b))
+        }
+        (Value::Number(a), Value::Number(b)) => a == b || a.as_f64() == b.as_f64(),
+        _ => a == b,
+    }
 }
 
-/// Describe the error, or the values that are not the default.
-fn describe<E: Display>(result: Result<SpeakeasyConfig, E>) -> Json {
-    let config = match result {
-        Err(error) => return json!({"error": error.to_string()}),
-        Ok(config) => config,
+#[track_caller]
+fn check_config(config: &SpeakeasyConfig, changes: &Map<String, Value>, case: &Value) {
+    let mut expected = read_fixtures().default;
+    expected.extend(changes.clone());
+    for (name, value) in serde_json::to_value(config).unwrap().as_object().unwrap() {
+        assert!(is_equal(value, &expected[name]), "{case}\n{name} is {value}, not {}", expected[name]);
+    }
+}
+
+fn parse_flags(config: &SpeakeasyConfig, flags: &[String]) -> Result<SpeakeasyConfig, String> {
+    let command = Command::new("test").no_binary_name(true).args_override_self(true).args(get_config_args());
+    let matches = command.try_get_matches_from(flags).map_err(|error| error.to_string())?;
+    apply_config_args(config, &matches).map_err(|error| error.to_string())
+}
+
+#[test]
+fn the_default_config_is_the_config_of_no_data() {
+    let expected = Value::Object(read_fixtures().default);
+    let actual = serde_json::to_value(SpeakeasyConfig::default()).unwrap();
+    assert!(is_equal(&actual, &expected), "{actual}\n{expected}");
+    assert_eq!(SpeakeasyConfig::from_json(json!({})).unwrap(), SpeakeasyConfig::default());
+    assert_eq!(SpeakeasyConfig::from_json(expected).unwrap(), SpeakeasyConfig::default());
+}
+
+#[test]
+fn a_valid_config_gives_the_values_of_the_python_version() {
+    for (data, changes) in read_fixtures().valid {
+        let config =
+            SpeakeasyConfig::from_json(data.clone()).unwrap_or_else(|error| panic!("{data}: {error}"));
+        check_config(&config, &changes, &data);
+    }
+}
+
+#[test]
+fn the_error_of_an_invalid_config_has_the_path_of_the_field() {
+    for (data, path) in read_fixtures().invalid {
+        let Err(error) = SpeakeasyConfig::from_json(data.clone()) else { panic!("{data} is valid") };
+        let error = error.to_string();
+        assert!(error.starts_with(&format!("Invalid config: {path}")), "{data}: {error}");
+    }
+}
+
+#[test]
+fn each_config_field_has_the_flags_of_the_python_version() {
+    let get_names = |arg: &clap::Arg| {
+        let long = arg.get_long().map(|name| format!("--{name}"));
+        long.into_iter().chain(arg.get_short().map(|name| format!("-{name}"))).collect::<Vec<_>>()
     };
-    let default_items = get_items(&get_default_config());
-    let items: Vec<_> = get_items(&config).into_iter().filter(|item| !default_items.contains(item)).collect();
-    let (mut changed, defaults) = (config.model_dump_json(), get_default_config().model_dump_json());
-    changed.as_dict_mut().unwrap().retain(|key, value| *value != defaults.as_dict().unwrap()[key]);
-    json!({"ok": dumps(&changed, None, false), "items": items})
-}
-
-fn compare(differences: Vec<String>, count: usize) {
-    let first: Vec<_> = differences.iter().take(20).cloned().collect();
-    assert!(differences.is_empty(), "{} of {count}:\n{}", differences.len(), first.join("\n\n"));
+    let names: BTreeSet<_> = get_config_args().iter().flat_map(get_names).collect();
+    assert_eq!(names, read_fixtures().flags);
 }
 
 #[test]
-fn default_config_has_the_same_text() {
-    let fixtures = read_fixtures();
-    assert_eq!(render_default_config(), fixtures["default_dump"].as_str().unwrap());
-    assert_eq!(get_default_config_dict().to_string(), fixtures["default_dict"].as_str().unwrap());
-    let validated = SpeakeasyConfig::model_validate(&get_default_config_dict()).unwrap();
-    assert_eq!(validated, get_default_config());
-}
-
-#[test]
-fn validation_gives_the_same_configs_and_errors() {
-    let fixtures = read_fixtures();
-    let cases = fixtures["configs"].as_array().unwrap();
-    let mut differences = Vec::new();
-    for case in cases {
-        let input = loads(case[0].as_str().unwrap()).unwrap();
-        let actual = describe(SpeakeasyConfig::model_validate(&input));
-        let expected = &case[1];
-        if actual != *expected {
-            differences.push(format!("{}\n  expected {expected}\n  actual   {actual}", case[0]));
-        }
+fn flags_change_the_config_as_in_the_python_version() {
+    for (data, flags, changes) in read_fixtures().valid_flags {
+        let case = json!([data, flags]);
+        let config = parse_flags(&SpeakeasyConfig::from_json(data).unwrap(), &flags);
+        check_config(&config.unwrap_or_else(|error| panic!("{case}: {error}")), &changes, &case);
     }
-    compare(differences, cases.len());
 }
 
 #[test]
-fn flags_have_the_same_definitions() {
-    let arguments: Vec<_> = get_config_cli_arguments(&get_config_cli_field_specs(None))
-        .into_iter()
-        .map(|argument| json!([argument.option_strings, argument.dest, argument.metavar, argument.help]))
-        .collect();
-    assert_eq!(json!(arguments), read_fixtures()["arguments"]);
-}
-
-#[test]
-fn flags_change_the_config_in_the_same_way() {
-    let fixtures = read_fixtures();
-    let specs = get_config_cli_field_specs(None);
-    let cases = fixtures["cli"].as_array().unwrap();
-    let mut differences = Vec::new();
-    for case in cases {
-        let data = loads(case[0].as_str().unwrap()).unwrap();
-        let mut args = ConfigCliArgs::new();
-        let parsed = case[1].as_array().unwrap().iter().try_for_each(|argument| {
-            let spec = specs.iter().find(|spec| argument[0] == spec.dest).unwrap();
-            let enable = argument[1].as_bool().unwrap_or_default();
-            add_cli_value(&mut args, spec, argument[1].as_str(), enable)
-                .map_err(|error| format!("argument {}: {error}", spec.option))
-        });
-        let actual = match parsed {
-            Err(error) => json!({"error": error}),
-            Ok(()) => describe(get_active_config(&data, &[], &args, &specs)),
-        };
-        if actual != case[2] {
-            differences.push(format!("{case}\n  actual {actual}"));
-        }
+fn a_wrong_flag_is_an_error() {
+    for flags in read_fixtures().invalid_flags {
+        assert!(parse_flags(&SpeakeasyConfig::default(), &flags).is_err(), "{flags:?}");
     }
-    compare(differences, cases.len());
 }
 
 #[test]
-fn volumes_give_the_same_file_entries() {
+fn volumes_give_the_file_entries_of_the_python_version() {
     let fixtures = read_fixtures();
     let directory = std::env::temp_dir().join(format!("speakeasy-volumes-{}", std::process::id()));
-    for name in fixtures["files"].as_array().unwrap() {
-        let path = directory.join(name.as_str().unwrap());
+    for name in fixtures.files {
+        let path = directory.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"").unwrap();
     }
-    let working_directory = std::env::current_dir().unwrap().display().to_string();
     let root = directory.canonicalize().unwrap().display().to_string();
     let mut results = Vec::new();
-    for case in fixtures["volumes"].as_array().unwrap() {
-        let specs: Vec<_> = case[0]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|spec| spec.as_str().unwrap().replace("$DIR", &root))
-            .collect();
-        let mut config = Value::from(json!({"filesystem": {"files": ["last"]}}));
-        let result = match apply_volumes(&mut config, &specs) {
-            Ok(()) => {
-                let config: Json = serde_json::from_str(&dumps(&config, None, false)).unwrap();
-                json!({"ok": config["filesystem"]["files"]})
-            }
-            Err(error) => json!({"error": error.to_string()}),
-        };
-        results.push((
-            case.clone(),
-            result.to_string().replace(&root, "$DIR").replace(&working_directory, "$CWD"),
-        ));
+    for (specs, expected) in fixtures.volumes {
+        let mut config = SpeakeasyConfig::from_json(json!({"filesystem": {"files": []}})).unwrap();
+        let specs: Vec<_> = specs.iter().map(|spec| spec.replace("$DIR", &root)).collect();
+        let is_valid = apply_volumes(&mut config, &specs).is_ok();
+        let files = serde_json::to_value(&config.filesystem.files).unwrap();
+        let get = |file: &Value, name: &str| file[name].as_str().unwrap().replace(&root, "$DIR");
+        let files = files.as_array().unwrap().iter().map(|file| (get(file, "emu_path"), get(file, "path")));
+        results.push((specs, is_valid.then(|| files.collect::<Vec<_>>()), expected));
     }
     std::fs::remove_dir_all(&directory).unwrap();
-    for (case, result) in results {
-        assert_eq!(serde_json::from_str::<Json>(&result).unwrap(), case[1], "{case}");
+    for (specs, actual, expected) in results {
+        assert_eq!(actual, expected, "{specs:?}");
     }
 }

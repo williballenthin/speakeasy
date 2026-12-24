@@ -110,19 +110,3 @@ fn parse_with_message(text: &str, base: u32) -> Result<BigInt> {
     }
     Ok(value)
 }
-
-/// Parse a float: `float(text)`.
-///
-/// # Errors
-/// `EmuError::Value` if the text is not a number.
-pub fn parse_float(text: &str) -> Result<f64> {
-    let ascii: String = text
-        .trim()
-        .chars()
-        .map(|c| to_decimal(c).and_then(|digit| char::from_digit(digit, 10)).unwrap_or(c))
-        .collect();
-    match remove_underscores(&ascii, |c| c.is_ascii_digit()).and_then(|text| text.parse().ok()) {
-        Some(value) => Ok(value),
-        None => bail!(Value, "could not convert string to float: {}", repr_str(text)),
-    }
-}

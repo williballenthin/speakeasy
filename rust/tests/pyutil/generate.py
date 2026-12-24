@@ -46,10 +46,6 @@ def format_time(fields, text):
     return datetime.datetime(*fields).strftime(text)
 
 
-def dump(value):
-    return [json.dumps(value), json.dumps(value, indent=4, sort_keys=True), repr(value)]
-
-
 FUNCTIONS = {
     "isabs": ntpath.isabs,
     "join": ntpath.join,
@@ -66,12 +62,11 @@ FUNCTIONS = {
     "urlsplit": lambda url: get_url(urllib.parse.urlsplit, url),
     "urljoin": urllib.parse.urljoin,
     "int": lambda text, base: str(int(text, base)),
-    "float": lambda text: repr(float(text)),
+    "repr_float": lambda text: repr(float(text)),
     "repr_str": repr,
     "fromisoformat": parse_time,
     "from_unix_micros": get_fields,
     "strftime": format_time,
-    "json": lambda text: dump(json.loads(text)),
 }
 
 PATH_PARTS = [
@@ -122,10 +117,6 @@ TIME_PARTS = [
     "00",
     "\u00e9",
 ]
-JSON_PARTS = [
-    "{", "}", "[", "]", ",", ":", '"a"', '"', "1", "-", "0", "1.5", "e5", "E-3", "null", "true", "NaN", "-Infinity",
-    " ", "\n", "\\", "\\n", "\\u00e9", "\\ud83d\\ude00", "\\q", "x", "\x01", "123456789012345678901234567890", ".",
-]  # fmt: skip
 TIMES = [
     "2026-10-31T15:15:00Z", "2026-10-31", "20261031T151500+0200", "2026-W44-6T12:00:00-05:30", "2026W446T12",
     "2026W44", "2026-W44", "2026-W53-1", "2020-W53-1", "2026-10-31T24:00:00Z", "2026-12-31T24:00Z", "9999-12-31T24:00",
@@ -162,8 +153,7 @@ def get_cases(rng, count):
                 rng.choice([0, 10, 16]),
             ],
         )
-        yield "float", [join(["1", ".", "e", "5", "-", "_", " ", "inf", "nan", "+", "e400", "0", "\u0663"], 6)]
-        yield "float", [repr(rng.choice([rng.random(), rng.getrandbits(70), rng.lognormvariate(0, 40)]))]
+        yield "repr_float", [str(rng.choice([rng.random(), float(rng.getrandbits(70)), rng.lognormvariate(0, 40)]))]
         yield (
             "repr_str",
             [
@@ -190,16 +180,12 @@ def get_cases(rng, count):
         time = list(rng.choice(TIMES))
         time[rng.randrange(len(time))] = rng.choice("0123456789-:TZW+.")
         yield "fromisoformat", ["".join(time)]
-        yield "json", [join(JSON_PARTS, 9)]
-        yield "json", ['{"a": [' + join(JSON_PARTS, 5)]
         yield "from_unix_micros", [rng.randint(-62135596800000000, 253402300799999999)]
     for micros in [0, -1, -62135596800000000, -62135596800000001, 253402300799999999, 253402300800000000]:
         yield "from_unix_micros", [micros]
     for time in TIMES:
         yield "fromisoformat", [time]
     yield from get_strftime_cases(random.Random(0), count)
-    for text in ['{"a": 1,}', "[1,]", "[1 2]", '{"a" 1}', '{a: 1}', '{"b":{},"a":[],"b":[1.0,1e16,1e-5,{"z":0,"y":"\\u00e9"}]}', "\ufeff1", ""]:  # fmt: skip
-        yield "json", [text]
 
 
 def get_strftime_cases(rng, count):

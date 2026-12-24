@@ -6,8 +6,8 @@ use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use speakeasy::{
-    pyutil::json,
-    speakeasy::{ConfigSource, Speakeasy, SpeakeasyOptions},
+    config::SpeakeasyConfig,
+    speakeasy::{Speakeasy, SpeakeasyOptions},
 };
 
 #[path = "../common/fixtures.rs"]
@@ -44,7 +44,7 @@ fn normalize(value: &mut Value) {
 }
 
 fn get_report(program: &str, config: &Value) -> Value {
-    let config = ConfigSource::Dict(json::loads(&config.to_string()).unwrap());
+    let config = SpeakeasyConfig::from_json(config.clone()).unwrap();
     let mut se = Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).unwrap();
     let data = Some(fixtures::read_program(program));
     if program.ends_with(".bin") {

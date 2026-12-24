@@ -1,5 +1,5 @@
 //! The drives of the emulated system.
-use crate::config::DriveConfig;
+use crate::config::{DriveConfig, DriveType};
 use crate::winenv::defs::enums::DRIVE_TYPE;
 
 /// The drives of the config. Each drive has one volume.
@@ -34,7 +34,7 @@ impl DriveManager {
     /// Get the value that GetDriveType returns for a root path.
     pub fn get_drive_type(&self, root_path: &str) -> u32 {
         let Some(drive) = self.get_drive(root_path, "") else { return DRIVE_TYPE::DRIVE_NO_ROOT_DIR };
-        let name = drive.drive_type.as_deref();
+        let name = drive.drive_type.map(DriveType::as_str);
         let member = DRIVE_TYPE::TABLE.members.iter().find(|(member, _)| Some(*member) == name);
         member.map_or(DRIVE_TYPE::DRIVE_UNKNOWN, |(_, value)| *value)
     }

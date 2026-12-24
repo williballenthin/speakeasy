@@ -1,33 +1,28 @@
 """
-Run the command line of the Python version and of the Rust version, and print each difference.
+Run the command line of the Python version and of the Rust version, and print each difference in behavior.
 
-Each case runs in a new directory with the same input files. The script compares the exit code, the standard output, the
-standard error and the files that the program writes. It removes only the times, the paths of the signature files, the
-source line of a Python warning, and the Python tracebacks that ``--verbose`` adds. If the time ends the emulation, it
-also removes the instruction counts. In a terminal, it compares the characters and the styles of the screen.
+Each case runs in a new directory with the same input files. The script compares the exit code, the reports, the dumped
+config, the files that the program writes, and which of the standard streams have output. It does not compare the text
+of the help and of the errors. If the exit code is 0, it also compares the log messages. It removes only the times, the
+paths of the signature files, the source line of a Python warning, and the disassembly. If the time ends the emulation,
+it also removes the instruction counts.
 """
 
 import argparse
 import concurrent.futures
-import contextlib
 import difflib
-import fcntl
 import io
 import json
 import lzma
 import os
-import pty
 import re
-import shutil
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 import zipfile
-import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -237,7 +232,6 @@ RUN_CASES = [
     ["-t", "ret.exe", "--argv", "a 'b c'"],
     ["-t", "ret.exe", "--entry-point", "0x1000"],
     ["-t", "ret.exe", "--entry-point", "0"],
-    ["-t", "ret.exe", "--entry-point", "-1"],
     ["-t", "ret.exe", "-V", ".:c:\\guest", "-v"],
     ["-t", "ret.exe", "-o", LONG_NAME],
     ["-t", "ret.exe", "--dropped-files-path", "d.zip"],
@@ -272,7 +266,6 @@ RUN_CASES = [
     ["-t", "ret.exe", "-o", "/dev/full"],
     ["-t", "ret.bin", "--raw", "--arch", "x86"],
     ["-t", "ret.bin", "--raw", "--arch", "AMD64", "--raw-offset", "2"],
-    ["-t", "ret.bin", "--raw", "--arch", "x86", "--raw-offset", "-1"],
     ["-t", "ret.bin", "--raw", "--arch", "x86", "--raw-offset", "0x1000000"],
     ["-t", "invalid.bin", "--raw", "--arch", "x86"],
     ["-t", "empty.bin", "--raw", "--arch", "x86"],
@@ -288,25 +281,19 @@ def normalize_report(report):
     return report
 
 
-def normalize_error(text):
-    """Remove the times and the tracebacks from the log."""
-    lines = []
-    is_traceback = False
+def normalize_log(text):
+    """Remove the paths of the signature files and the disassembly, and write the config values in one form."""
     text = re.sub(r"^/\S+:\d+: UserWarning: (.*)\n  .*", r"\1", text, flags=re.MULTILINE)
+    lines = []
     for line in text.splitlines():
-        # The chain of a traceback has empty lines, and other text at the start of a line.
-        if line in (
-            "emulation failed",
-            "report generation failed",
-            "dropped files archive failed",
-            "report write failed",
-        ):
-            is_traceback = True
-            lines.append(line)
-            continue
-        is_traceback = is_traceback and not line.startswith(("*", "error: "))
-        if not is_traceback:
-            lines.append(re.sub(r"^(Loaded \d+ API signatures .*) from .*", r"\1", line))
+        line = re.sub(r"^(Loaded \d+ API signatures .*) from .*", r"\1", line)
+        line = re.sub(r"^(exec: 0x\w+ |  instr: |.* instr=).*", r"\1", line)
+        if match := re.match(r"(  [\w.]+ = )(.*)", line):
+            try:
+                line = match[1] + json.dumps(json.loads(match[2], parse_int=float), sort_keys=True)
+            except ValueError:
+                pass
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -330,33 +317,30 @@ def get_output(data):
     try:
         value = json.loads(text)
     except ValueError:
-        return text
+        return "text" if text else ""
     if isinstance(value, dict) and "emulation_total_runtime" in value:
         value = normalize_report(value)
         # An event has a time.
         text = json.dumps(value, indent=1)
+        text = re.sub(r'("instruction": )".*"', r'\1""', text)
         return re.sub(r'("(?:tick|execution_elapsed|instr_count)": )[\d.]+', r"\g<1>0", text)
-    return text
+    return json.dumps(value, indent=1)
 
 
 def run_timed_case(program, args, action=None):
-    return {name: remove_counts(value) for name, value in run_case(program, args, None, action).items()}
+    return {name: remove_counts(value) for name, value in run_case(program, args, action).items()}
 
 
-def run_case(program, args, columns=None, action=None):
+def run_case(program, args, action=None):
     with tempfile.TemporaryDirectory(prefix="cli_diff_") as directory:
         # The paths in the output must have the same length in both versions.
         work = Path(directory) / "work"
         work.mkdir()
         for name, data in FILES.items():
             (work / name).write_bytes(data)
-        environment = {name: value for name, value in os.environ.items() if name != "COLUMNS"}
-        if columns is not None:
-            environment["COLUMNS"] = str(columns)
         process = subprocess.Popen(
             [program, *args],
             cwd=work,
-            env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -372,87 +356,16 @@ def run_case(program, args, columns=None, action=None):
         result = {
             "exit code": process.returncode,
             "stdout": get_output(output),
-            "stderr": normalize_error(error.decode()),
+            "stderr": "text" if error else "",
         }
+        if process.returncode == 0:
+            result["log"] = normalize_log(error.decode())
         for path in sorted(work.iterdir()):
             if path.name not in FILES:
                 data = path.read_bytes()
                 is_archive = data.startswith(b"PK")
                 result[path.name] = json.dumps(describe_archive(data), indent=1) if is_archive else get_output(data)
         return {name: str(value).replace(directory, "<directory>") for name, value in result.items()}
-
-
-STYLE = re.compile(r"\x1b\[([\d;]*)m")
-
-
-def parse_screen(text):
-    """Get the characters of a terminal with their styles."""
-    lines = []
-    styles = frozenset()
-    for line in text.replace("\r\n", "\n").split("\n"):
-        cells = []
-        position = 0
-        while position < len(line):
-            if match := STYLE.match(line, position):
-                codes = [code for code in match[1].split(";") if code]
-                styles = frozenset() if codes in ([], ["0"]) else styles | set(codes)
-                position = match.end()
-                continue
-            cells.append(line[position] + ("" if not styles else f"<{','.join(sorted(styles))}>"))
-            position += 1
-        lines.append("".join(cells))
-    return "\n".join(lines)
-
-
-@contextlib.contextmanager
-def make_directory(key):
-    """Make a temporary directory that has the same path in both programs, because a path wraps at the same columns."""
-    directory = Path(tempfile.gettempdir()) / f"cli_diff_{zlib.crc32(repr(key).encode()):08x}"
-    directory.mkdir()
-    try:
-        yield str(directory)
-    finally:
-        shutil.rmtree(directory)
-
-
-def remove_resource_paths(screen):
-    """Remove the messages about the signature files, because only Python has these files."""
-    lines = []
-    is_removed = False
-    for line in screen.splitlines():
-        is_removed = line.startswith("Loaded ") or (is_removed and not line.startswith("* "))
-        if not is_removed:
-            lines.append(line)
-    return "\n".join(lines)
-
-
-def run_in_terminal(program, args, width, variables):
-    """Run a program with a terminal as its standard error, and get the screen."""
-    with make_directory((args, width, variables)) as directory:
-        for name, data in FILES.items():
-            (Path(directory) / name).write_bytes(data)
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("4H", 40, width, 0, 0))
-        environment = {**os.environ, "TERM": "xterm-256color", **variables}
-        process = subprocess.Popen(
-            [program, *args], cwd=directory, env=environment, stdin=slave, stdout=subprocess.PIPE, stderr=slave
-        )
-        os.close(slave)
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            output = executor.submit(process.stdout.read)
-            data = b""
-            while True:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            output.result()
-        os.close(master)
-        code = process.wait()
-        return {"exit code": str(code), "screen": remove_resource_paths(parse_screen(data.decode()))}
 
 
 def interrupt(process):
@@ -477,6 +390,7 @@ def compare(name, run, programs, show_equal):
     for key in sorted(results[0].keys() | results[1].keys()):
         expected, actual = (result.get(key, "<missing>").splitlines() for result in results)
         lines += difflib.unified_diff(expected, actual, f"python {key}", f"rust {key}", lineterm="", n=1)
+    lines = [line[:300] for line in lines]
     if lines or show_equal:
         sys.stdout.write("\n".join([f"{'DIFFERENT' if lines else 'equal'}: {name}", *lines[:60], ""]))
         sys.stdout.flush()
@@ -487,7 +401,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust", type=Path, help="Path of the Rust program. Its name must be speakeasy.")
     parser.add_argument("--python", type=Path, default=Path(sys.executable).with_name("speakeasy"))
-    parser.add_argument("--groups", default="arguments,help,runs,terminal,signals")
+    parser.add_argument("--groups", default="arguments,runs,signals")
     parser.add_argument("--filter", default="", help="Run only the cases that have this text.")
     parser.add_argument("-j", "--jobs", type=int, default=2)
     parser.add_argument("-v", "--verbose", action="store_true", help="Print also the cases without a difference.")
@@ -502,24 +416,11 @@ def main():
 
     for case in ARGUMENT_CASES:
         add("arguments", case, lambda program, case=case: run_case(program, case))
-    for columns in ("", "0", "x", *map(str, (1, 13, 20, 24, 30, 41, 57, 64, 79, 81, 100, 133, 200, 1000, 100000))):
-        add("help", columns, lambda program, columns=columns: run_case(program, ["--help"], columns))
-        add("help", f"{columns} error", lambda program, columns=columns: run_case(program, ["-x"], columns))
     for case in RUN_CASES:
         run = run_timed_case if "0.5" in case else run_case
         add("runs", case, lambda program, case=case, run=run: run(program, case))
         if "-o" not in case and "--gdb" not in case:
             add("runs", [*case, "--no-mp"], lambda program, case=case, run=run: run(program, [*case, "--no-mp"]))
-    for width in (0, 20, 45, 80, 200):
-        for variables in ({}, {"NO_COLOR": "1"}, {"TERM": "dumb"}, {"FORCE_COLOR": ""}, {"COLUMNS": "50"}):
-            for case in (["-t", "ret.exe", "-v"], ["-t", "text.txt"], ["-t", "fault.exe", "--process-env", "a=b\tc"]):
-                add(
-                    "terminal",
-                    (width, variables, case),
-                    lambda program, case=case, width=width, variables=variables: run_in_terminal(
-                        program, case, width, variables
-                    ),
-                )
     loop = ["-t", "loop.bin", "--raw", "--arch", "x86", "--limits-per-run-time", "0"]
     limit = ["--limits-total-time", "4"]
     endless = [*loop, "--limits-total-time", "0"]

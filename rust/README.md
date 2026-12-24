@@ -1,6 +1,6 @@
 # Speakeasy in Rust
 
-This directory holds the Rust version of Speakeasy. It runs guest code with [icicle](https://github.com/icicle-emu/icicle-emu) where the Python version uses Unicorn. The command line, the config file, the JSON report and the GDB server are the same as in the Python version, so the pages in [`../doc`](../doc/index.md) apply to both.
+This directory holds the Rust version of Speakeasy. It runs guest code with [icicle](https://github.com/icicle-emu/icicle-emu) where the Python version uses Unicorn. The options of the command line, the config file, the JSON report and the GDB server are the same as in the Python version, so the pages in [`../doc`](../doc/index.md) apply to both.
 
 The result is one program file. The CPU specifications, the export lists, the API signatures and the emulated files are inside it, and it needs no Python, Unicorn or capstone installation.
 
@@ -35,7 +35,7 @@ $ python tests/compare/baseline.py --corpus samples --out baseline
 $ python tests/compare/compare.py --corpus samples --baseline baseline --command target/release/speakeasy
 ```
 
-`handler_diff.py` calls single API handlers in both versions, `cli_diff.py` compares command lines with their output and exit codes, and `gdb_diff.py` compares GDB sessions packet by packet. Each script has a `--help` page.
+`handler_diff.py` calls single API handlers in both versions, `cli_diff.py` compares the exit codes and the reports of command lines, and `gdb_diff.py` compares GDB sessions packet by packet. Each script has a `--help` page.
 
 [doc/design.md](doc/design.md) describes how the code follows the Python version and where the two are different.
 

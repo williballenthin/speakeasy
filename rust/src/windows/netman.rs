@@ -2,7 +2,7 @@
 use std::rc::Rc;
 
 use crate::bail;
-use crate::config::{FileEntry, NetworkConfig};
+use crate::config::{FileEntry, HttpVerb, NetworkConfig};
 use crate::errors::Result;
 use crate::profiler_events::{NetTrafficProtocol, NetTrafficType};
 use crate::pyutil::urllib::{ParseResult, urlparse};
@@ -286,7 +286,7 @@ impl WininetRequest {
         let mut data = None;
         let mut default_path = None;
         for response in &config.http.responses {
-            if response.verb.as_deref().unwrap_or_default().to_lowercase() != self.verb
+            if response.verb.map_or("", HttpVerb::as_str).to_lowercase() != self.verb
                 || response.files.is_empty()
             {
                 continue;

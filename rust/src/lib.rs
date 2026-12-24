@@ -12,7 +12,6 @@ pub mod engines;
 pub mod errors;
 pub mod gdb;
 pub mod hooks;
-pub mod log_render;
 pub mod memmgr;
 pub mod pe;
 pub mod profiler;

@@ -687,7 +687,6 @@ impl FileManager {
         // Configured modules exist on disk, without content.
         if self.get_module_paths().iter().any(|module_path| get_path_key(module_path) == key) {
             return Some(FileEntry::FullPath(FileEntryFullPath {
-                mode: "full_path".to_string(),
                 emu_path: path,
                 path: None,
                 byte_fill: Some(ByteFillConfig { byte: "0x00".to_string(), size: 0 }),

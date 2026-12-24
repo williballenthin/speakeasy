@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use speakeasy::{
     artifacts,
-    config::{CodeConfig, DynamicCodeContentsConfig, MemoryConfig, get_default_config},
+    config::{CodeConfig, DynamicCodeContentsConfig, MemoryConfig, SpeakeasyConfig},
     profiler::{
         AccessDetails, AccessKind, ApiLoopTracker, ExceptionDetails, InputMetadata, ProcessEventDetails,
         Profiler, Run,
@@ -195,7 +195,7 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     let mut profiler = Profiler::new(memory, code);
     profiler.start_time = 1700000000.75;
     profiler.runtime = 1.0625;
-    let config = Rc::new(get_default_config());
+    let config = Rc::new(SpeakeasyConfig::default());
     let mut emu = WindowsEmulator::new(config, ARCH_X86, false, EmulatorOptions::default()).unwrap();
     let explorer = make_process(&mut emu, 2, "C:\\Windows\\explorer.exe", "");
     let sample = make_process(&mut emu, 3, "C:\\sample.exe", "sample.exe -x");

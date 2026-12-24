@@ -1,19 +1,22 @@
 //! The configuration of the emulator.
+//!
+//! The JSON schema of [`SpeakeasyConfig`] gives the command line flags of the fields (see `cli_config`). The comment of a
+//! field is the help text of its flag, and a field with `schemars(skip)` has no flag.
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
-use serde_json::json;
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned, de::Error as _};
+use serde_json::{Value, json};
+use smart_default::SmartDefault;
 
-use crate::config_model;
-use crate::errors::Result;
-use crate::pyutil::datetime::DateTime;
-use crate::pyutil::{Value, parse_int_with_prefix, repr_str};
-
-pub mod schema;
-
-use schema::{ADDRESS, BIG_INT, COUNT, INT, Kind, SIZE, UINT};
-pub use schema::{ConfigValue, ValidationError};
+use crate::{
+    errors::{EmuError, Result},
+    pyutil::{datetime::DateTime, parse_int_with_prefix, repr_str},
+    report_types::hex_int,
+    string_enum,
+};
 
 const DEFAULT_ENV: &[(&str, &str)] = &[
     ("comspec", "C:\\Windows\\system32\\cmd.exe"),
@@ -134,8 +137,8 @@ const DEFAULT_USER_MODULES: &[(&str, u64, &str)] = &[
     ("version", 0x60100000, "C:\\Windows\\system32\\version.dll"),
 ];
 
-fn get_default_symlinks() -> Value {
-    json!([
+fn get_default_symlinks() -> Vec<SymlinkConfig> {
+    parse_default(json!([
         {
             "name": "\\??\\C:",
             "target": "\\Device\\HarddiskVolume1"
@@ -144,12 +147,11 @@ fn get_default_symlinks() -> Value {
             "name": "\\??\\PhysicalDrive0",
             "target": "\\Device\\Harddisk0\\DR0"
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_drives() -> Value {
-    json!([
+fn get_default_drives() -> Vec<DriveConfig> {
+    parse_default(json!([
         {
             "root_path": "C:\\",
             "drive_type": "DRIVE_FIXED",
@@ -170,12 +172,11 @@ fn get_default_drives() -> Value {
             "drive_type": "DRIVE_REMOVABLE",
             "volume_guid_path": "\\\\?\\Volume{bb1d6623-5e53-11ea-a949-100000000004}\\"
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_files() -> Value {
-    json!([
+fn get_default_files() -> Vec<FileEntry> {
+    parse_default(json!([
         {
             "mode": "full_path",
             "emu_path": "c:\\programdata\\mydir\\myfile.bin",
@@ -209,12 +210,11 @@ fn get_default_files() -> Value {
             "emu_path": "\\\\.\\pipe*",
             "path": "$ROOT$/resources/web/stager.bin"
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_registry_keys() -> Value {
-    json!([
+fn get_default_registry_keys() -> Vec<RegistryKeyConfig> {
+    parse_default(json!([
         {
             "path": "HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\usbsamp",
             "values": [
@@ -289,31 +289,29 @@ fn get_default_registry_keys() -> Value {
             "path": "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
             "values": []
         }
-    ]).into()
+    ]))
 }
 
-fn get_default_dns_names() -> Value {
-    json!({
+fn get_default_dns_names() -> IndexMap<String, String> {
+    parse_default(json!({
         "speakeasy_host": "127.0.0.1",
         "default": "10.1.2.3",
         "google.com": "8.8.8.8",
         "localhost": "127.0.0.1"
-    })
-    .into()
+    }))
 }
 
-fn get_default_dns_txt() -> Value {
-    json!([
+fn get_default_dns_txt() -> Vec<DnsTxtConfig> {
+    parse_default(json!([
         {
             "name": "default",
             "path": "$ROOT$/resources/web/default.bin"
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_http_responses() -> Value {
-    json!([
+fn get_default_http_responses() -> Vec<HttpResponseConfig> {
+    parse_default(json!([
         {
             "verb": "GET",
             "files": [
@@ -333,22 +331,20 @@ fn get_default_http_responses() -> Value {
                 }
             ]
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_winsock_responses() -> Value {
-    json!([
+fn get_default_winsock_responses() -> Vec<FileEntry> {
+    parse_default(json!([
         {
             "mode": "default",
             "path": "$ROOT$/resources/web/stager.bin"
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_adapters() -> Value {
-    json!([
+fn get_default_adapters() -> Vec<NetworkAdapterConfig> {
+    parse_default(json!([
         {
             "name": "{00000000-0000-0000-0000-000000000000}",
             "description": "Intel(R) PRO/1000 MT Network Connection",
@@ -358,53 +354,53 @@ fn get_default_adapters() -> Value {
             "subnet_mask": "255.0.0.0",
             "dhcp_enabled": true
         }
-    ])
-    .into()
+    ]))
 }
 
-fn get_default_env() -> Value {
-    Value::Dict(DEFAULT_ENV.iter().map(|(name, value)| (name.to_string(), Value::from(*value))).collect())
+fn get_default_env() -> IndexMap<String, String> {
+    DEFAULT_ENV.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
 }
 
-fn get_default_processes() -> Value {
-    let mut processes = vec![Value::from([
-        ("name", "System".into()),
-        ("base_addr", 0x80000000_u64.into()),
-        ("pid", 4.into()),
-        ("path", "[System Process]".into()),
-    ])];
-    processes.extend(DEFAULT_PROCESSES.iter().map(make_module));
-    processes.push(Value::from([
-        ("name", "main".into()),
-        ("base_addr", 0x00400000.into()),
-        ("path", "C:\\Windows\\system32\\svchost.exe".into()),
-        ("is_main_exe", true.into()),
-        ("session", 1.into()),
-    ]));
-    processes.into()
-}
-
-fn get_default_system_modules() -> Value {
-    let make = |(name, base_addr, path, driver): &SystemModule| {
-        let driver = driver.map(|(name, device)| {
-            let devices = vec![Value::from([("name", device.into())])];
-            Value::from([("name", name.into()), ("devices", devices.into())])
-        });
-        let mut module = make_module(&(name, *base_addr, path));
-        if let Some(items) = module.as_dict_mut() {
-            items.insert("driver".to_string(), driver.into());
-        }
-        module
+fn get_default_processes() -> Vec<ProcessConfig> {
+    let make = |&(name, base_addr, path): &(&str, u64, &str)| ProcessConfig {
+        name: name.to_owned(),
+        base_addr,
+        path: path.to_owned(),
+        ..Default::default()
     };
-    DEFAULT_SYSTEM_MODULES.iter().map(make).collect::<Vec<_>>().into()
+    let system = ProcessConfig { pid: Some(4), ..make(&("System", 0x80000000, "[System Process]")) };
+    let main = ProcessConfig {
+        is_main_exe: Some(true),
+        session: Some(1),
+        ..make(&("main", 0x00400000, "C:\\Windows\\system32\\svchost.exe"))
+    };
+    [system].into_iter().chain(DEFAULT_PROCESSES.iter().map(make)).chain([main]).collect()
 }
 
-fn get_default_user_modules() -> Value {
-    DEFAULT_USER_MODULES.iter().map(make_module).collect::<Vec<_>>().into()
+fn get_default_system_modules() -> Vec<SystemModuleConfig> {
+    let make = |&(name, base_addr, path, driver): &SystemModule| SystemModuleConfig {
+        name: name.to_owned(),
+        base_addr,
+        path: path.to_owned(),
+        driver: driver.map(|(name, device)| DriverConfig {
+            name: name.to_owned(),
+            devices: vec![DeviceConfig { name: device.to_owned() }],
+        }),
+    };
+    DEFAULT_SYSTEM_MODULES.iter().map(make).collect()
 }
 
-fn make_module((name, base_addr, path): &(&str, u64, &str)) -> Value {
-    [("name", (*name).into()), ("base_addr", (*base_addr).into()), ("path", (*path).into())].into()
+fn get_default_user_modules() -> Vec<UserModuleConfig> {
+    let make = |&(name, base_addr, path): &(&str, u64, &str)| UserModuleConfig {
+        name: name.to_owned(),
+        base_addr,
+        path: path.to_owned(),
+    };
+    DEFAULT_USER_MODULES.iter().map(make).collect()
+}
+
+fn parse_default<T: DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).expect("the default is valid")
 }
 
 /// Parse an ISO 8601 time with a time zone, such as 2026-10-31T15:15:00Z.
@@ -419,179 +415,223 @@ pub fn parse_start_time(text: &str) -> Result<DateTime> {
     Ok(when)
 }
 
-/// Check that a file entry gives its data from exactly one source.
-fn validate_one_data_source(entry: &IndexMap<String, Value>) -> Result<(), String> {
-    match (entry["path"] != Value::None, entry["byte_fill"] != Value::None) {
-        (false, false) => Err("a file entry needs path or byte_fill".to_string()),
-        (true, true) => Err("a file entry takes path or byte_fill, not both".to_string()),
-        _ => Ok(()),
-    }
+fn read_start_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_start_time(&text).map_err(D::Error::custom)?;
+    Ok(text)
 }
 
-fn validate_byte(value: Value) -> Result<Value, String> {
+fn read_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    let seconds = f64::deserialize(deserializer)?;
+    if seconds < 0.0 {
+        return Err(D::Error::custom("the number of seconds is negative"));
+    }
+    Ok(seconds)
+}
+
+fn read_snapshot_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let limit = u64::deserialize(deserializer)?;
+    if limit == 0 {
+        return Err(D::Error::custom("the limit is 0, but the first snapshot counts too"));
+    }
+    Ok(limit)
+}
+
+/// Read environment variables with lower case names, because Windows ignores their case. A later name wins over an
+/// earlier name that differs only in case.
+fn read_env<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IndexMap<String, String>, D::Error> {
+    let env = IndexMap::<String, String>::deserialize(deserializer)?;
+    Ok(env.into_iter().map(|(name, value)| (name.to_lowercase(), value)).collect())
+}
+
+fn read_byte<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     static HEX_BYTE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?i:0x)?[0-9a-fA-F]{1,2}$").expect("valid pattern"));
-    match value.as_str() {
-        Some(text) if HEX_BYTE.is_match(text) => Ok(value),
-        _ => Err(format!("{value} is not a hex byte: use 00 to ff, or 0x00 to 0xff")),
+    let text = String::deserialize(deserializer)?;
+    if !HEX_BYTE.is_match(&text) {
+        let message = format!("{text:?} is not a hex byte: use 00 to ff, or 0x00 to 0xff");
+        return Err(D::Error::custom(message));
+    }
+    Ok(text)
+}
+
+/// Read an extension without its leading dot and in lower case, which is the form that the file manager compares.
+fn read_ext<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let ext = String::deserialize(deserializer)?;
+    Ok(ext.strip_prefix('.').unwrap_or(&ext).to_lowercase())
+}
+
+/// Read file entries, each of which gives its data from exactly one source.
+fn read_files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<FileEntry>, D::Error> {
+    let files = Vec::<FileEntry>::deserialize(deserializer)?;
+    if let Some(index) = files.iter().position(|file| file.path().is_some() == file.byte_fill().is_some()) {
+        return Err(D::Error::custom(format!("entry {index} needs either path or byte_fill")));
+    }
+    Ok(files)
+}
+
+fn read_registry_values<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RegistryValueConfig>, D::Error> {
+    let values = Vec::<RegistryValueConfig>::deserialize(deserializer)?;
+    for (index, RegistryValueConfig { r#type, data, .. }) in values.iter().enumerate() {
+        if matches!(r#type, RegistryType::Dword | RegistryType::Qword) && parse_int_with_prefix(data).is_err()
+        {
+            let message =
+                format!("the {type} data {data:?} of entry {index} is not a number, such as 3 or 0x3");
+            return Err(D::Error::custom(message));
+        }
+    }
+    Ok(values)
+}
+
+string_enum! {
+    pub enum EmuEngine { Unicorn = "unicorn" }
+}
+
+string_enum! {
+    pub enum ConfigVersion { V2 = "2.0" }
+}
+
+string_enum! {
+    pub enum OsName { Windows = "windows" }
+}
+
+string_enum! {
+    pub enum HttpVerb { Get = "GET", Post = "POST", Head = "HEAD" }
+}
+
+string_enum! {
+    pub enum DriveType {
+        Unknown = "DRIVE_UNKNOWN",
+        NoRootDir = "DRIVE_NO_ROOT_DIR",
+        Removable = "DRIVE_REMOVABLE",
+        Fixed = "DRIVE_FIXED",
+        Remote = "DRIVE_REMOTE",
+        Cdrom = "DRIVE_CDROM",
+        Ramdisk = "DRIVE_RAMDISK",
     }
 }
 
-/// Remove a leading dot and convert to lower case, which is the form that the file manager compares.
-fn normalize_ext(value: Value) -> Result<Value, String> {
-    let ext = value.as_str().unwrap_or_default();
-    Ok(ext.strip_prefix('.').unwrap_or(ext).to_lowercase().into())
-}
-
-fn validate_number_data(entry: &IndexMap<String, Value>) -> Result<(), String> {
-    let kind = entry["type"].as_str().unwrap_or_default();
-    let is_number = |text| parse_int_with_prefix(text).is_ok();
-    if ["REG_DWORD", "REG_QWORD"].contains(&kind) && !entry["data"].as_str().is_some_and(is_number) {
-        return Err(format!("{kind} data {} is not a number: use a number such as 3 or 0x3", entry["data"]));
-    }
-    Ok(())
-}
-
-fn validate_start_time(value: Value) -> Result<Value, String> {
-    parse_start_time(value.as_str().unwrap_or_default()).map_err(|error| error.to_string())?;
-    Ok(value)
-}
-
-/// Convert the names of environment variables to lower case, because Windows ignores their case. A later name wins
-/// over an earlier name that differs only in case.
-fn lowercase_env_names(value: Value) -> Result<Value, String> {
-    let items = value.as_dict().cloned().unwrap_or_default();
-    Ok(Value::Dict(items.into_iter().map(|(name, value)| (name.to_lowercase(), value)).collect()))
-}
-
-const DRIVE_TYPES: &[&str] = &[
-    "DRIVE_UNKNOWN",
-    "DRIVE_NO_ROOT_DIR",
-    "DRIVE_REMOVABLE",
-    "DRIVE_FIXED",
-    "DRIVE_REMOTE",
-    "DRIVE_CDROM",
-    "DRIVE_RAMDISK",
-];
-const REGISTRY_TYPES: &[&str] =
-    &["REG_SZ", "REG_EXPAND_SZ", "REG_MULTI_SZ", "REG_BINARY", "REG_DWORD", "REG_QWORD"];
-
-config_model! {
-    pub struct OsVersionConfig {
-        name: String = Kind::Literal(&["windows"]), ["windows"],
-            "Emulated operating system family.";
-        major: Option<i64> = Kind::Optional(&INT), [6],
-            "Emulated OS major version.";
-        minor: Option<i64> = Kind::Optional(&INT), [1],
-            "Emulated OS minor version.";
-        build: Option<i64> = Kind::Optional(&INT), [7601],
-            "Emulated OS build number.";
+string_enum! {
+    pub enum RegistryType {
+        Sz = "REG_SZ",
+        ExpandSz = "REG_EXPAND_SZ",
+        MultiSz = "REG_MULTI_SZ",
+        Binary = "REG_BINARY",
+        Dword = "REG_DWORD",
+        Qword = "REG_QWORD",
     }
 }
 
-config_model! {
-    pub struct UserConfig {
-        name: String = Kind::Str, ["speakeasy_user"],
-            "User name, for example for GetUserName.";
-        admin: bool = Kind::Bool, [true],
-            "Give the user an elevated token.";
-        sid: String = Kind::Str, ["S-1-5-21-1111111111-2222222222-3333333333-1001"],
-            "SID of the emulated user.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct OsVersionConfig {
+    /// Emulated operating system family.
+    #[schemars(skip)]
+    #[default(OsName::Windows)]
+    pub name: OsName,
+    /// Emulated OS major version.
+    #[default(Some(6))]
+    pub major: Option<i64>,
+    /// Emulated OS minor version.
+    #[default(Some(1))]
+    pub minor: Option<i64>,
+    /// Emulated OS build number.
+    #[default(Some(7601))]
+    pub build: Option<i64>,
 }
 
-config_model! {
-    pub struct SymlinkConfig {
-        name: String = Kind::Str, [required],
-            "Object manager symlink name.";
-        target: String = Kind::Str, [required],
-            "Object manager symlink target.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UserConfig {
+    /// User name, for example for GetUserName.
+    #[default("speakeasy_user".to_owned())]
+    pub name: String,
+    /// Give the user an elevated token.
+    #[default(true)]
+    pub admin: bool,
+    /// SID of the emulated user.
+    #[default("S-1-5-21-1111111111-2222222222-3333333333-1001".to_owned())]
+    pub sid: String,
 }
 
-config_model! {
-    pub struct DriveConfig {
-        root_path: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Root path of the drive, such as C:\\.";
-        drive_type: Option<String> = Kind::Optional(&Kind::Literal(DRIVE_TYPES)), [Value::None],
-            "Drive type that GetDriveType returns, such as DRIVE_FIXED.";
-        volume_guid_path: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Volume GUID path of the drive.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymlinkConfig {
+    /// Object manager symlink name.
+    pub name: String,
+    /// Object manager symlink target.
+    pub target: String,
 }
 
-config_model! {
-    pub struct ByteFillConfig {
-        byte: String = Kind::Checked(&Kind::Str, validate_byte), [required],
-            "Byte that fills the content, in hex, such as 0x41.";
-        size: u64 = SIZE, [required],
-            "Size of the content in bytes.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct DriveConfig {
+    /// Root path of the drive, such as C:\.
+    pub root_path: Option<String>,
+    /// Drive type that GetDriveType returns, such as DRIVE_FIXED.
+    pub drive_type: Option<DriveType>,
+    /// Volume GUID path of the drive.
+    pub volume_guid_path: Option<String>,
 }
 
-config_model! {
-    pub struct FileEntryFullPath if validate_one_data_source {
-        mode: String = Kind::Literal(&["full_path"]), [required],
-            "full_path matches the full path.";
-        emu_path: String = Kind::Str, [required],
-            "Path that this entry matches. It can have wildcards, such as *.";
-        path: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Host file that gives the data. $ROOT$ is the directory of the speakeasy package.";
-        byte_fill: Option<ByteFillConfig> = Kind::Optional(&Kind::Model(&ByteFillConfig::MODEL)), [Value::None],
-            "Data that the emulator makes, in place of a host file.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByteFillConfig {
+    /// Byte that fills the content, in hex, such as 0x41.
+    #[serde(deserialize_with = "read_byte")]
+    pub byte: String,
+    /// Size of the content in bytes.
+    #[serde(deserialize_with = "hex_int::deserialize")]
+    pub size: u64,
 }
 
-config_model! {
-    pub struct FileEntryByExt if validate_one_data_source {
-        mode: String = Kind::Literal(&["by_ext"]), [required],
-            "by_ext matches all paths with the extension ext.";
-        ext: String = Kind::Checked(&Kind::Str, normalize_ext), [required],
-            "File extension that this entry matches, such as exe. Case and a leading dot do not matter.";
-        path: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Host file that gives the data. $ROOT$ is the directory of the speakeasy package.";
-        byte_fill: Option<ByteFillConfig> = Kind::Optional(&Kind::Model(&ByteFillConfig::MODEL)), [Value::None],
-            "Data that the emulator makes, in place of a host file.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntryFullPath {
+    /// Path that this entry matches. It can have wildcards, such as *.
+    pub emu_path: String,
+    /// Host file that gives the data. $ROOT$ is the directory of the speakeasy package.
+    pub path: Option<String>,
+    /// Data that the emulator makes, in place of a host file.
+    pub byte_fill: Option<ByteFillConfig>,
 }
 
-config_model! {
-    pub struct FileEntryDefault if validate_one_data_source {
-        mode: String = Kind::Literal(&["default"]), [required],
-            "default matches all paths that no other entry matches.";
-        path: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Host file that gives the data. $ROOT$ is the directory of the speakeasy package.";
-        byte_fill: Option<ByteFillConfig> = Kind::Optional(&Kind::Model(&ByteFillConfig::MODEL)), [Value::None],
-            "Data that the emulator makes, in place of a host file.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntryByExt {
+    /// File extension that this entry matches, such as exe. Case and a leading dot do not matter.
+    #[serde(deserialize_with = "read_ext")]
+    pub ext: String,
+    /// Host file that gives the data. $ROOT$ is the directory of the speakeasy package.
+    pub path: Option<String>,
+    /// Data that the emulator makes, in place of a host file.
+    pub byte_fill: Option<ByteFillConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntryDefault {
+    /// Host file that gives the data. $ROOT$ is the directory of the speakeasy package.
+    pub path: Option<String>,
+    /// Data that the emulator makes, in place of a host file.
+    pub byte_fill: Option<ByteFillConfig>,
 }
 
 /// The content of the files that match a path.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum FileEntry {
+    /// The entry matches one full path.
     FullPath(FileEntryFullPath),
+    /// The entry matches all paths with an extension.
     ByExt(FileEntryByExt),
+    /// The entry matches all paths that no other entry matches.
     Default(FileEntryDefault),
 }
 
-const FILE_ENTRY: Kind = Kind::Union {
-    discriminator: "mode",
-    models: &[
-        ("full_path", &FileEntryFullPath::MODEL),
-        ("by_ext", &FileEntryByExt::MODEL),
-        ("default", &FileEntryDefault::MODEL),
-    ],
-};
-
 impl FileEntry {
-    pub fn mode(&self) -> &str {
-        match self {
-            Self::FullPath(entry) => &entry.mode,
-            Self::ByExt(entry) => &entry.mode,
-            Self::Default(entry) => &entry.mode,
-        }
-    }
-
     pub fn path(&self) -> Option<&str> {
         match self {
             Self::FullPath(entry) => entry.path.as_deref(),
@@ -609,406 +649,428 @@ impl FileEntry {
     }
 }
 
-impl ConfigValue for FileEntry {
-    fn to_value(&self) -> Value {
-        match self {
-            Self::FullPath(entry) => entry.to_value(),
-            Self::ByExt(entry) => entry.to_value(),
-            Self::Default(entry) => entry.to_value(),
-        }
-    }
-
-    fn from_value(value: &Value) -> Self {
-        match value.as_dict().and_then(|items| items.get("mode")).and_then(Value::as_str) {
-            Some("full_path") => Self::FullPath(FileEntryFullPath::from_value(value)),
-            Some("by_ext") => Self::ByExt(FileEntryByExt::from_value(value)),
-            _ => Self::Default(FileEntryDefault::from_value(value)),
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilesystemConfig {
+    /// Entries that give the content of the files in the emulated file system.
+    #[serde(deserialize_with = "read_files")]
+    #[default(get_default_files())]
+    pub files: Vec<FileEntry>,
 }
 
-config_model! {
-    pub struct FilesystemConfig {
-        files: Vec<FileEntry> = Kind::List(&FILE_ENTRY), [get_default_files()],
-            "Entries that give the content of the files in the emulated file system.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryValueConfig {
+    /// Value name. default is the unnamed default value.
+    pub name: String,
+    /// Value type.
+    pub r#type: RegistryType,
+    /// Value data as a string. REG_DWORD and REG_QWORD data is a number, such as 0x3.
+    pub data: String,
 }
 
-config_model! {
-    pub struct RegistryValueConfig if validate_number_data {
-        name: String = Kind::Str, [required],
-            "Value name. default is the unnamed default value.";
-        r#type: String = Kind::Literal(REGISTRY_TYPES), [required],
-            "Value type.";
-        data: String = Kind::Str, [required],
-            "Value data as a string. REG_DWORD and REG_QWORD data is a number, such as 0x3.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryKeyConfig {
+    /// Registry key path.
+    pub path: String,
+    /// Values under this key.
+    #[serde(default, deserialize_with = "read_registry_values")]
+    pub values: Vec<RegistryValueConfig>,
 }
 
-config_model! {
-    pub struct RegistryKeyConfig {
-        path: String = Kind::Str, [required],
-            "Registry key path.";
-        values: Vec<RegistryValueConfig> = Kind::List(&Kind::Model(&RegistryValueConfig::MODEL)), [Vec::<Value>::new()],
-            "Values under this key.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault)]
+#[serde(default, deny_unknown_fields)]
+pub struct RegistryConfig {
+    /// Registry keys and values that exist when emulation starts.
+    #[default(get_default_registry_keys())]
+    pub keys: Vec<RegistryKeyConfig>,
 }
 
-config_model! {
-    pub struct RegistryConfig {
-        keys: Vec<RegistryKeyConfig> = Kind::List(&Kind::Model(&RegistryKeyConfig::MODEL)), [get_default_registry_keys()],
-            "Registry keys and values that exist when emulation starts.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsTxtConfig {
+    /// Domain name of this TXT record. default gives the TXT record of all other names.
+    pub name: Option<String>,
+    /// Host file that gives the TXT record.
+    pub path: Option<String>,
 }
 
-config_model! {
-    pub struct DnsTxtConfig {
-        name: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Domain name of this TXT record. default gives the TXT record of all other names.";
-        path: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Host file that gives the TXT record.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsConfig {
+    /// IP address of each domain name. default gives the address of all other names.
+    #[default(get_default_dns_names())]
+    pub names: IndexMap<String, String>,
+    /// Host files that give the TXT records.
+    #[schemars(skip)]
+    #[default(get_default_dns_txt())]
+    pub txt: Vec<DnsTxtConfig>,
 }
 
-config_model! {
-    pub struct DnsConfig {
-        names: IndexMap<String, String> = Kind::StrMap, [get_default_dns_names()],
-            "IP address of each domain name. default gives the address of all other names.";
-        txt: Vec<DnsTxtConfig> = Kind::List(&Kind::Model(&DnsTxtConfig::MODEL)), [get_default_dns_txt()],
-            "Host files that give the TXT records.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpResponseConfig {
+    /// HTTP verb of the requests that these files answer.
+    pub verb: Option<HttpVerb>,
+    /// Files that give the response data. by_ext matches the extension of the URL path.
+    #[serde(deserialize_with = "read_files")]
+    pub files: Vec<FileEntry>,
 }
 
-config_model! {
-    pub struct HttpResponseConfig {
-        verb: Option<String> = Kind::Optional(&Kind::Literal(&["GET", "POST", "HEAD"])), [Value::None],
-            "HTTP verb of the requests that these files answer.";
-        files: Vec<FileEntry> = Kind::List(&FILE_ENTRY), [Vec::<Value>::new()],
-            "Files that give the response data. by_ext matches the extension of the URL path.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Files that give the HTTP response data, by verb.
+    #[default(get_default_http_responses())]
+    pub responses: Vec<HttpResponseConfig>,
 }
 
-config_model! {
-    pub struct HttpConfig {
-        responses: Vec<HttpResponseConfig> = Kind::List(&Kind::Model(&HttpResponseConfig::MODEL)), [get_default_http_responses()],
-            "Files that give the HTTP response data, by verb.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault)]
+#[serde(default, deny_unknown_fields)]
+pub struct WinsockConfig {
+    /// Data that recv and recvfrom give on a socket. The emulator uses only the default entry.
+    #[serde(deserialize_with = "read_files")]
+    #[default(get_default_winsock_responses())]
+    pub responses: Vec<FileEntry>,
 }
 
-config_model! {
-    pub struct WinsockConfig {
-        responses: Vec<FileEntry> = Kind::List(&FILE_ENTRY), [get_default_winsock_responses()],
-            "Data that recv and recvfrom give on a socket. The emulator uses only the default entry.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkAdapterConfig {
+    /// Adapter name or GUID.
+    pub name: Option<String>,
+    /// Adapter description string.
+    pub description: Option<String>,
+    /// Adapter MAC address.
+    pub mac_address: Option<String>,
+    /// Adapter media type.
+    pub r#type: Option<String>,
+    /// Adapter IPv4 address.
+    pub ip_address: Option<String>,
+    /// Adapter subnet mask.
+    pub subnet_mask: Option<String>,
+    /// If true, the adapter uses DHCP.
+    pub dhcp_enabled: Option<bool>,
 }
 
-config_model! {
-    pub struct NetworkAdapterConfig {
-        name: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Adapter name or GUID.";
-        description: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Adapter description string.";
-        mac_address: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Adapter MAC address.";
-        r#type: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Adapter media type.";
-        ip_address: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Adapter IPv4 address.";
-        subnet_mask: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Adapter subnet mask.";
-        dhcp_enabled: Option<bool> = Kind::Optional(&Kind::Bool), [Value::None],
-            "If true, the adapter uses DHCP.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// DNS emulation settings.
+    pub dns: DnsConfig,
+    /// HTTP emulation settings.
+    #[schemars(skip)]
+    pub http: HttpConfig,
+    /// Winsock emulation settings.
+    #[schemars(skip)]
+    pub winsock: WinsockConfig,
+    /// Network adapters that APIs such as GetAdaptersInfo give.
+    #[schemars(skip)]
+    #[default(get_default_adapters())]
+    pub adapters: Vec<NetworkAdapterConfig>,
 }
 
-config_model! {
-    pub struct NetworkConfig {
-        dns: DnsConfig = Kind::Model(&DnsConfig::MODEL), [DnsConfig::MODEL.get_default()],
-            "DNS emulation settings.";
-        http: HttpConfig = Kind::Model(&HttpConfig::MODEL), [HttpConfig::MODEL.get_default()],
-            "HTTP emulation settings.";
-        winsock: WinsockConfig = Kind::Model(&WinsockConfig::MODEL), [WinsockConfig::MODEL.get_default()],
-            "Winsock emulation settings.";
-        adapters: Vec<NetworkAdapterConfig> = Kind::List(&Kind::Model(&NetworkAdapterConfig::MODEL)), [get_default_adapters()],
-            "Network adapters that APIs such as GetAdaptersInfo give.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessConfig {
+    /// Process name.
+    pub name: String,
+    /// Base address of the process image.
+    #[serde(with = "hex_int")]
+    pub base_addr: u64,
+    /// Path of the process image.
+    pub path: String,
+    /// Process ID.
+    pub pid: Option<i64>,
+    /// Command line of the process. In the is_main_exe entry, the command line of the container process
+    /// when process.command_line is null.
+    pub command_line: Option<String>,
+    /// If true, this entry gives the container process, in which a DLL or shellcode input runs.
+    pub is_main_exe: Option<bool>,
+    /// Session ID of the process.
+    pub session: Option<i64>,
 }
 
-config_model! {
-    pub struct ProcessConfig {
-        name: String = Kind::Str, [required],
-            "Process name.";
-        base_addr: u64 = ADDRESS, [required],
-            "Base address of the process image.";
-        path: String = Kind::Str, [required],
-            "Path of the process image.";
-        pid: Option<i64> = Kind::Optional(&INT), [Value::None],
-            "Process ID.";
-        command_line: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Command line of the process. In the is_main_exe entry, the command line of the container process when process.command_line is null.";
-        is_main_exe: Option<bool> = Kind::Optional(&Kind::Bool), [Value::None],
-            "If true, this entry gives the container process, in which a DLL or shellcode input runs.";
-        session: Option<i64> = Kind::Optional(&INT), [Value::None],
-            "Session ID of the process.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// Device object name.
+    pub name: String,
 }
 
-config_model! {
-    pub struct DeviceConfig {
-        name: String = Kind::Str, [required],
-            "Device object name.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverConfig {
+    /// Driver object name.
+    pub name: String,
+    /// Device objects of the driver.
+    #[serde(default)]
+    pub devices: Vec<DeviceConfig>,
 }
 
-config_model! {
-    pub struct DriverConfig {
-        name: String = Kind::Str, [required],
-            "Driver object name.";
-        devices: Vec<DeviceConfig> = Kind::List(&Kind::Model(&DeviceConfig::MODEL)), [Vec::<Value>::new()],
-            "Device objects of the driver.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserModuleConfig {
+    /// Module name without the extension.
+    pub name: String,
+    /// Module base address.
+    #[serde(with = "hex_int")]
+    pub base_addr: u64,
+    /// Module path.
+    pub path: String,
 }
 
-config_model! {
-    pub struct UserModuleConfig {
-        name: String = Kind::Str, [required],
-            "Module name without the extension.";
-        base_addr: u64 = ADDRESS, [required],
-            "Module base address.";
-        path: String = Kind::Str, [required],
-            "Module path.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemModuleConfig {
+    /// Module name without the extension.
+    pub name: String,
+    /// Module base address.
+    #[serde(with = "hex_int")]
+    pub base_addr: u64,
+    /// Module path.
+    pub path: String,
+    /// Driver object and device objects of the module.
+    pub driver: Option<DriverConfig>,
 }
 
-config_model! {
-    pub struct SystemModuleConfig {
-        name: String = Kind::Str, [required],
-            "Module name without the extension.";
-        base_addr: u64 = ADDRESS, [required],
-            "Module base address.";
-        path: String = Kind::Str, [required],
-            "Module path.";
-        driver: Option<DriverConfig> = Kind::Optional(&Kind::Model(&DriverConfig::MODEL)), [Value::None],
-            "Driver object and device objects of the module.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModulesConfig {
+    /// Load an unknown module as an empty API module.
+    #[default(true)]
+    pub stubs: bool,
+    /// Directory of x86 DLLs that the emulator loads in place of the synthetic API modules.
+    pub directory_x86: Option<String>,
+    /// Directory of x64 DLLs that the emulator loads in place of the synthetic API modules.
+    pub directory_x64: Option<String>,
+    /// User-mode modules that the emulator loads at their base addresses.
+    #[schemars(skip)]
+    #[default(get_default_user_modules())]
+    pub user: Vec<UserModuleConfig>,
+    /// Kernel-mode modules.
+    #[schemars(skip)]
+    #[default(get_default_system_modules())]
+    pub system: Vec<SystemModuleConfig>,
 }
 
-config_model! {
-    pub struct ModulesConfig {
-        stubs: bool = Kind::Bool, [true],
-            "Load an unknown module as an empty API module.";
-        directory_x86: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Directory of x86 DLLs that the emulator loads in place of the synthetic API modules.";
-        directory_x64: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Directory of x64 DLLs that the emulator loads in place of the synthetic API modules.";
-        user: Vec<UserModuleConfig> = Kind::List(&Kind::Model(&UserModuleConfig::MODEL)), [get_default_user_modules()],
-            "User-mode modules that the emulator loads at their base addresses.";
-        system: Vec<SystemModuleConfig> = Kind::List(&Kind::Model(&SystemModuleConfig::MODEL)), [get_default_system_modules()],
-            "Kernel-mode modules.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Limit of the execution time of each run, in seconds. 0 disables the limit.
+    #[serde(deserialize_with = "read_seconds")]
+    #[default(60.0)]
+    pub per_run_time: f64,
+    /// Limit of the execution time of all runs of one call to the emulator, in seconds. 0 disables the
+    /// limit.
+    #[serde(deserialize_with = "read_seconds")]
+    #[default(0.0)]
+    pub total_time: f64,
+    /// Limit of the API calls of each run. 0 disables the limit.
+    #[default(10000)]
+    pub api_calls: u64,
+    /// Limit of the API calls of a run with no call from a new call site (API and return address). The run
+    /// then ends with an api_loop_limit error. 0 disables the limit.
+    #[default(5000)]
+    pub api_loop_calls: u64,
+    /// Limit of the instructions of each run. 0 disables the limit.
+    #[default(0)]
+    pub instructions: u64,
 }
 
-config_model! {
-    pub struct LimitsConfig {
-        per_run_time: f64 = Kind::Float, [60],
-            "Limit of the execution time of each run, in seconds. 0 disables the limit.";
-        total_time: f64 = Kind::Float, [0],
-            "Limit of the execution time of all runs of one call to the emulator, in seconds. 0 disables the limit.";
-        api_calls: u64 = UINT, [10000],
-            "Limit of the API calls of each run. 0 disables the limit.";
-        api_loop_calls: u64 = UINT, [5000],
-            "Limit of the API calls of a run with no call from a new call site (API and return address). The run then ends with an api_loop_limit error. 0 disables the limit.";
-        instructions: u64 = UINT, [0],
-            "Limit of the instructions of each run. 0 disables the limit.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunsConfig {
+    /// Also run the exports of the PE input. For a driver, also send IRPs to its dispatch functions and run
+    /// its unload routine.
+    #[default(true)]
+    pub exports: bool,
+    /// After the PE input finishes, run the processes that it creates. Not in kernel mode.
+    #[default(true)]
+    pub children: bool,
+    /// Size of the stack of the input in bytes. 0 uses max(SizeOfStackReserve, 0x12000) for a PE, and the
+    /// stack_commit argument of run_shellcode (0x4000 if not given) for shellcode.
+    #[serde(deserialize_with = "hex_int::deserialize")]
+    #[default(0)]
+    pub stack_size: u64,
 }
 
-config_model! {
-    pub struct RunsConfig {
-        exports: bool = Kind::Bool, [true],
-            "Also run the exports of the PE input. For a driver, also send IRPs to its dispatch functions and run its unload routine.";
-        children: bool = Kind::Bool, [true],
-            "After the PE input finishes, run the processes that it creates. Not in kernel mode.";
-        stack_size: u64 = SIZE, [0],
-            "Size of the stack of the input in bytes. 0 uses max(SizeOfStackReserve, 0x12000) for a PE, and the stack_commit argument of run_shellcode (0x4000 if not given) for shellcode.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DynamicCodeContentsConfig {
+    /// Add the contents of each dynamic code region to the report, at the first time that code runs in it,
+    /// and again each time that code runs in it after the region changes. Dynamic code is memory that the
+    /// guest allocated and then ran.
+    #[default(true)]
+    pub enabled: bool,
+    /// Maximum number of snapshots of each dynamic code region in one run, with the first snapshot.
+    #[serde(deserialize_with = "read_snapshot_limit")]
+    #[default(8)]
+    pub limit: u64,
 }
 
-config_model! {
-    pub struct DynamicCodeContentsConfig {
-        enabled: bool = Kind::Bool, [true],
-            "Add the contents of each dynamic code region to the report, at the first time that code runs in it, and again each time that code runs in it after the region changes. Dynamic code is memory that the guest allocated and then ran.";
-        limit: u64 = COUNT, [8],
-            "Maximum number of snapshots of each dynamic code region in one run, with the first snapshot.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Add to the report the count of reads, writes and executes of each symbol and memory region. The
+    /// emulator then hooks each instruction and each memory access.
+    #[default(true)]
+    pub accesses: bool,
+    /// Add to the report the strings of the input file, and the strings that the guest decoded in memory.
+    #[default(true)]
+    pub strings: bool,
+    /// Add to the report the contents of each region of guest memory at the end of each run. The stacks and
+    /// the memory of the emulator get no contents. User mode only.
+    #[default(true)]
+    pub final_contents: bool,
+    /// Snapshots of dynamic code regions.
+    pub dynamic_code_contents: DynamicCodeContentsConfig,
+    /// Keep a region that the guest frees mapped, so that its data can be read, and add freed to each
+    /// region in the report. If false, the report leaves out the freed regions.
+    #[default(true)]
+    pub freed_regions: bool,
 }
 
-config_model! {
-    pub struct MemoryConfig {
-        accesses: bool = Kind::Bool, [true],
-            "Add to the report the count of reads, writes and executes of each symbol and memory region. The emulator then hooks each instruction and each memory access.";
-        strings: bool = Kind::Bool, [true],
-            "Add to the report the strings of the input file, and the strings that the guest decoded in memory.";
-        final_contents: bool = Kind::Bool, [true],
-            "Add to the report the contents of each region of guest memory at the end of each run. The stacks and the memory of the emulator get no contents. User mode only.";
-        dynamic_code_contents: DynamicCodeContentsConfig = Kind::Model(&DynamicCodeContentsConfig::MODEL), [DynamicCodeContentsConfig::MODEL.get_default()],
-            "Snapshots of dynamic code regions.";
-        freed_regions: bool = Kind::Bool, [true],
-            "Keep a region that the guest frees mapped, so that its data can be read, and add freed to each region in the report. If false, the report leaves out the freed regions.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeConfig {
+    /// Add to the report the address of each instruction that a run executes.
+    #[default(true)]
+    pub coverage: bool,
 }
 
-config_model! {
-    pub struct CodeConfig {
-        coverage: bool = Kind::Bool, [true],
-            "Add to the report the address of each instruction that a run executes.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApisConfig {
+    /// Resolve an API without a handler or a declaration to a stub that returns 1.
+    #[default(true)]
+    pub stubs: bool,
 }
 
-config_model! {
-    pub struct ApisConfig {
-        stubs: bool = Kind::Bool, [true],
-            "Resolve an API without a handler or a declaration to a stub that returns 1.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExceptionsConfig {
+    /// Send CPU exceptions to the VEH and SEH handlers of the guest. If false, a fault ends the run.
+    #[default(true)]
+    pub dispatch: bool,
 }
 
-config_model! {
-    pub struct ExceptionsConfig {
-        dispatch: bool = Kind::Bool, [true],
-            "Send CPU exceptions to the VEH and SEH handlers of the guest. If false, a fault ends the run.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemConfig {
+    /// Windows version that the PEB and the version APIs give.
+    pub os_ver: OsVersionConfig,
+    /// Host name, for example for GetComputerName.
+    #[default("speakeasy_host".to_owned())]
+    pub hostname: String,
+    /// Domain or workgroup of the user.
+    #[default(Some("speakeasy_domain".to_owned()))]
+    pub domain: Option<String>,
+    /// System time when emulation starts, in ISO 8601 with a time zone. The emulated clock counts from it.
+    /// The default is fixed so that runs repeat.
+    #[serde(deserialize_with = "read_start_time")]
+    #[default("2026-10-31T15:15:00Z".to_owned())]
+    pub start_time: String,
+    /// Seed of the random number generator that gives random bytes and GUIDs to the guest.
+    #[default(0)]
+    pub random_seed: i128,
+    /// Drives that the drive APIs, such as GetLogicalDrives, give.
+    #[schemars(skip)]
+    #[default(get_default_drives())]
+    pub drives: Vec<DriveConfig>,
+    /// Object manager symbolic links.
+    #[schemars(skip)]
+    #[default(get_default_symlinks())]
+    pub symlinks: Vec<SymlinkConfig>,
 }
 
-config_model! {
-    pub struct SystemConfig {
-        os_ver: OsVersionConfig = Kind::Model(&OsVersionConfig::MODEL), [OsVersionConfig::MODEL.get_default()],
-            "Windows version that the PEB and the version APIs give.";
-        hostname: String = Kind::Str, ["speakeasy_host"],
-            "Host name, for example for GetComputerName.";
-        domain: Option<String> = Kind::Optional(&Kind::Str), ["speakeasy_domain"],
-            "Domain or workgroup of the user.";
-        start_time: String = Kind::Checked(&Kind::Str, validate_start_time), ["2026-10-31T15:15:00Z"],
-            "System time when emulation starts, in ISO 8601 with a time zone. The emulated clock counts from it. The default is fixed so that runs repeat.";
-        random_seed: i128 = BIG_INT, [0],
-            "Seed of the random number generator that gives random bytes and GUIDs to the guest.";
-        drives: Vec<DriveConfig> = Kind::List(&Kind::Model(&DriveConfig::MODEL)), [get_default_drives()],
-            "Drives that the drive APIs, such as GetLogicalDrives, give.";
-        symlinks: Vec<SymlinkConfig> = Kind::List(&Kind::Model(&SymlinkConfig::MODEL)), [get_default_symlinks()],
-            "Object manager symbolic links.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessEnvironmentConfig {
+    /// Command line of the process, for example for GetCommandLine. null gives the quoted path of the
+    /// process image followed by argv. Do not set it together with argv.
+    pub command_line: Option<String>,
+    /// Current directory of the process.
+    #[default("C:\\Windows\\system32".to_owned())]
+    pub current_dir: String,
+    /// Environment variables of the process. Names are not case-sensitive.
+    #[serde(deserialize_with = "read_env")]
+    #[default(get_default_env())]
+    pub env: IndexMap<String, String>,
 }
 
-config_model! {
-    pub struct ProcessEnvironmentConfig {
-        command_line: Option<String> = Kind::Optional(&Kind::Str), [Value::None],
-            "Command line of the process, for example for GetCommandLine. null gives the quoted path of the process image followed by argv. Do not set it together with argv.";
-        current_dir: String = Kind::Str, ["C:\\Windows\\system32"],
-            "Current directory of the process.";
-        env: IndexMap<String, String> = Kind::Checked(&Kind::StrMap, lowercase_env_names), [get_default_env()],
-            "Environment variables of the process. Names are not case-sensitive.";
-    }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, SmartDefault, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpeakeasyConfig {
+    /// Configuration schema version.
+    #[schemars(skip)]
+    #[default(ConfigVersion::V2)]
+    pub config_version: ConfigVersion,
+    /// Emulation engine. The only value is unicorn.
+    #[schemars(skip)]
+    #[default(EmuEngine::Unicorn)]
+    pub emu_engine: EmuEngine,
+    /// Limits of the runs.
+    pub limits: LimitsConfig,
+    /// The runs that the emulator starts.
+    pub runs: RunsConfig,
+    /// Memory data that the report collects, and the handling of freed memory.
+    pub memory: MemoryConfig,
+    /// Code data that the report collects.
+    pub code: CodeConfig,
+    /// Resolution and handling of API calls.
+    pub apis: ApisConfig,
+    /// Module loading settings and module lists.
+    pub modules: ModulesConfig,
+    /// Exception dispatch settings.
+    pub exceptions: ExceptionsConfig,
+    /// Emulated system: OS version, host, clock, random numbers, drives and symbolic links.
+    pub system: SystemConfig,
+    /// User account of the process.
+    pub user: UserConfig,
+    /// Command line, current directory and environment of the process.
+    pub process: ProcessEnvironmentConfig,
+    /// Processes that the process enumeration APIs give, and the container process.
+    #[schemars(skip)]
+    #[default(get_default_processes())]
+    pub processes: Vec<ProcessConfig>,
+    /// Content of the files in the emulated file system.
+    #[schemars(skip)]
+    pub filesystem: FilesystemConfig,
+    /// Registry keys and values that exist when emulation starts.
+    #[schemars(skip)]
+    pub registry: RegistryConfig,
+    /// Network emulation settings.
+    pub network: NetworkConfig,
 }
-
-config_model! {
-    pub struct SpeakeasyConfig {
-        config_version: String = Kind::Literal(&["2.0"]), ["2.0"],
-            "Configuration schema version.";
-        emu_engine: String = Kind::Literal(&["unicorn"]), ["unicorn"],
-            "Emulation engine. The only value is unicorn.";
-        limits: LimitsConfig = Kind::Model(&LimitsConfig::MODEL), [LimitsConfig::MODEL.get_default()],
-            "Limits of the runs.";
-        runs: RunsConfig = Kind::Model(&RunsConfig::MODEL), [RunsConfig::MODEL.get_default()],
-            "The runs that the emulator starts.";
-        memory: MemoryConfig = Kind::Model(&MemoryConfig::MODEL), [MemoryConfig::MODEL.get_default()],
-            "Memory data that the report collects, and the handling of freed memory.";
-        code: CodeConfig = Kind::Model(&CodeConfig::MODEL), [CodeConfig::MODEL.get_default()],
-            "Code data that the report collects.";
-        apis: ApisConfig = Kind::Model(&ApisConfig::MODEL), [ApisConfig::MODEL.get_default()],
-            "Resolution and handling of API calls.";
-        modules: ModulesConfig = Kind::Model(&ModulesConfig::MODEL), [ModulesConfig::MODEL.get_default()],
-            "Module loading settings and module lists.";
-        exceptions: ExceptionsConfig = Kind::Model(&ExceptionsConfig::MODEL), [ExceptionsConfig::MODEL.get_default()],
-            "Exception dispatch settings.";
-        system: SystemConfig = Kind::Model(&SystemConfig::MODEL), [SystemConfig::MODEL.get_default()],
-            "Emulated system: OS version, host, clock, random numbers, drives and symbolic links.";
-        user: UserConfig = Kind::Model(&UserConfig::MODEL), [UserConfig::MODEL.get_default()],
-            "User account of the process.";
-        process: ProcessEnvironmentConfig = Kind::Model(&ProcessEnvironmentConfig::MODEL), [ProcessEnvironmentConfig::MODEL.get_default()],
-            "Command line, current directory and environment of the process.";
-        processes: Vec<ProcessConfig> = Kind::List(&Kind::Model(&ProcessConfig::MODEL)), [get_default_processes()],
-            "Processes that the process enumeration APIs give, and the container process.";
-        filesystem: FilesystemConfig = Kind::Model(&FilesystemConfig::MODEL), [FilesystemConfig::MODEL.get_default()],
-            "Content of the files in the emulated file system.";
-        registry: RegistryConfig = Kind::Model(&RegistryConfig::MODEL), [RegistryConfig::MODEL.get_default()],
-            "Registry keys and values that exist when emulation starts.";
-        network: NetworkConfig = Kind::Model(&NetworkConfig::MODEL), [NetworkConfig::MODEL.get_default()],
-            "Network emulation settings.";
-    }
-}
-
-macro_rules! impl_default {
-    ($($name:ident),+ $(,)?) => {$(
-        impl Default for $name {
-            fn default() -> Self {
-                Self::from_value(&Self::MODEL.get_default())
-            }
-        }
-    )+};
-}
-
-// The configs in which each field has a default.
-impl_default!(
-    OsVersionConfig,
-    UserConfig,
-    DriveConfig,
-    FilesystemConfig,
-    RegistryConfig,
-    DnsTxtConfig,
-    DnsConfig,
-    HttpResponseConfig,
-    HttpConfig,
-    WinsockConfig,
-    NetworkAdapterConfig,
-    NetworkConfig,
-    ModulesConfig,
-    LimitsConfig,
-    RunsConfig,
-    DynamicCodeContentsConfig,
-    MemoryConfig,
-    CodeConfig,
-    ApisConfig,
-    ExceptionsConfig,
-    SystemConfig,
-    ProcessEnvironmentConfig,
-    SpeakeasyConfig,
-);
 
 impl SpeakeasyConfig {
-    /// Build the config from a dictionary. A key that the dictionary leaves out gets its default.
-    pub fn model_validate(data: &Value) -> Result<Self, ValidationError> {
-        Ok(Self::from_value(&Self::MODEL.model_validate(data)?))
-    }
-
-    pub fn model_dump(&self) -> Value {
-        self.to_value()
-    }
-
-    /// Convert to a value for a JSON file. Addresses are hex strings.
-    pub fn model_dump_json(&self) -> Value {
-        Self::MODEL.to_json(&self.to_value())
+    /// Read the config from JSON data. A key that the data leaves out gets its default.
+    ///
+    /// # Errors
+    /// `EmuError::Config` with the path of the field, if the data has an unknown key or a wrong value.
+    pub fn from_json(mut data: Value) -> Result<Self> {
+        if !data.is_object() {
+            return Err(EmuError::Config("Invalid config: the data is not a JSON object".to_owned()));
+        }
+        convert_whole_floats(&mut data);
+        serde_path_to_error::deserialize(data)
+            .map_err(|error| EmuError::Config(format!("Invalid config: {error}")))
     }
 }
 
-pub fn get_default_config() -> SpeakeasyConfig {
-    SpeakeasyConfig::default()
-}
-
-/// The default config. A default such as 60 for a time stays an integer, as the schema gives it.
-pub fn get_default_config_dict() -> Value {
-    SpeakeasyConfig::MODEL.get_default()
-}
-
-/// The text that `--dump-default-config` prints.
-pub fn render_default_config() -> String {
-    crate::pyutil::json::dumps(&SpeakeasyConfig::MODEL.to_json(&get_default_config_dict()), Some(4), false)
+/// Convert each number such as 1e6 or 10.0 to an integer, because an integer field accepts only integers.
+fn convert_whole_floats(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            let whole = number.as_f64().filter(|whole| number.is_f64() && whole.fract() == 0.0);
+            if let Some(whole) = whole.filter(|whole| whole.abs() < i64::MAX as f64) {
+                *value = (whole as i64).into();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(convert_whole_floats),
+        Value::Object(items) => items.values_mut().for_each(convert_whole_floats),
+        _ => {}
+    }
 }

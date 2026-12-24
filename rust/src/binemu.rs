@@ -6,8 +6,6 @@ use regex::bytes::Regex;
 
 use crate::{
     common::{ApiHook, Hook, HookId, HookKind, InstructionCallback, MemAccessKind, OriginalApi, PERM_MEM_RW},
-    config::SpeakeasyConfig,
-    engines::icicle_eng::EmuEngine,
     errors::Result,
     memmgr::{MapOptions, MemMap, PAGE_SIZE},
     profiler::Run,
@@ -153,15 +151,6 @@ const REGISTERS_AMD64: [(&str, e_arch::Register); 17] = [
 /// The registers of the first four arguments of a call on x64.
 const ARGUMENT_REGISTERS: [e_arch::Register; 4] =
     [e_arch::AMD64_REG_RCX, e_arch::AMD64_REG_RDX, e_arch::AMD64_REG_R8, e_arch::AMD64_REG_R9];
-
-/// Create the CPU engine that the config names.
-pub fn create_engine(config: &SpeakeasyConfig, is_64bit: bool) -> Result<EmuEngine> {
-    // The configs of the Python version name the engine "unicorn", so this version accepts the name too.
-    if !["icicle", "unicorn"].iter().any(|name| name.eq_ignore_ascii_case(&config.emu_engine)) {
-        crate::bail!(Cpu, "Unsupported emulation engine: {}", config.emu_engine);
-    }
-    EmuEngine::new(is_64bit).map_err(|error| crate::errors::EmuError::Engine(error.to_string()))
-}
 
 impl WindowsEmulator {
     /// Get whether the emulator counts the instructions of each run, for `instruction_count` and `pos.tick`.

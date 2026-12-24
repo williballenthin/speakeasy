@@ -252,7 +252,7 @@ impl WindowsEmulator {
         }
         let is_x64 = arch == ARCH_AMD64;
         let exit_event = options.exit_event.unwrap_or_default();
-        let mut emu_eng = crate::binemu::create_engine(&config, is_x64)?;
+        let mut emu_eng = EmuEngine::new(is_x64).map_err(|error| EmuError::Engine(error.to_string()))?;
         emu_eng.set_exit_event(Some(exit_event.engine_stop.clone()));
         let handle_allocator = HandleAllocator::new(
             config.processes.iter().filter_map(|process| process.pid.map(|pid| pid as u32)),
