@@ -2,7 +2,7 @@
 //
 // - The start address and the parameter in the context of a suspended thread change to get_parameter and 0x99.
 // - The instruction pointer of a suspended thread changes to return_33.
-// - A suspended thread and a queued thread do not run after TerminateThread, and they have its exit code.
+// - A suspended thread does not run after TerminateThread. A thread that started before runs. Both have the exit code.
 // - The APC of a suspended thread runs after the resume, before the thread. The APC of a thread that nobody resumes does
 //   not run.
 // - A thread that terminates itself does not continue. The last thread returns its exit code.

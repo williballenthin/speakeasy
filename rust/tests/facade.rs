@@ -488,7 +488,7 @@ fn a_write_through_a_view_reaches_the_other_shared_views_of_the_section() {
 }
 
 #[test]
-fn a_thread_starts_with_its_context_and_does_not_run_after_its_termination() {
+fn a_thread_starts_with_its_context_and_a_terminated_suspended_thread_does_not_run() {
     for name in ["thread_control_x86.exe", "thread_control_x64.exe"] {
         let report = run_program(name);
         let main = &report.runs[0];
@@ -496,10 +496,10 @@ fn a_thread_starts_with_its_context_and_does_not_run_after_its_termination() {
         let threads = report.runs[1..].iter();
         let mut values: Vec<_> = threads.map(|run| (run.args[0], run.return_value)).collect();
         // The registers at the end of an APC and of a thread that terminated are not results.
-        assert_eq!((values[3].0, values[5].0), (4, 6), "{name}");
-        values.remove(5);
-        values.remove(3);
-        let expected = [(0x99, 0x99), (2, 0x33), (5, 5), (3, 3), (7, 5)];
+        assert_eq!((values[4].0, values[6].0), (4, 6), "{name}");
+        values.remove(6);
+        values.remove(4);
+        let expected = [(0x99, 0x99), (2, 0x33), (0xBAD, 0xBAD), (5, 5), (3, 3), (7, 5)];
         assert_eq!(values, expected.map(|(arg, value)| (arg, Some(value))), "{name}");
     }
 }

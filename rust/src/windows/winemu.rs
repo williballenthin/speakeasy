@@ -1038,14 +1038,15 @@ impl WindowsEmulator {
         Ok(count)
     }
 
-    /// Set the exit code of `thread`, and remove its runs and its APCs. A thread that ended keeps its exit code.
+    /// Set the exit code of `thread`, and remove its suspended runs. A thread that ended keeps its exit code.
+    ///
+    /// A queued run stays, because on Windows the thread runs from its creation and not only after the current run.
     pub fn terminate_thread(&mut self, thread: &Shared<Thread>, exit_code: u64) {
         thread.borrow_mut().exit_code.get_or_insert(exit_code);
         let mut ended = std::mem::take(&mut thread.borrow_mut().pending_apcs);
         ended.push(thread.clone());
-        for runs in [&mut self.run_queue, &mut self.suspended_runs] {
-            runs.retain(|run| !run.borrow().thread.as_ref().is_some_and(|thread| ended.contains(thread)));
-        }
+        self.suspended_runs
+            .retain(|run| !run.borrow().thread.as_ref().is_some_and(|thread| ended.contains(thread)));
     }
 
     /// Change the sections of the context of `thread` that the flags of `context` select.
