@@ -854,7 +854,7 @@ impl Msvcrt {
         let tail = format!("{}\0", get_winmain_command_line(&process.borrow().cmdline));
         let data = api::encode_string(&tail, width)?;
         let address = emu.mem_alloc(data.len() as u64, "api.msvcrt.winmain_command_line")?;
-        api::mem_write(emu, address, &data)?;
+        emu.mem_write(address, &data)?;
         process.borrow_mut().winmain_command_line_buffers.insert(width, address);
         Ok(address)
     }
@@ -901,7 +901,7 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if wcstr != 0 {
-            api::mem_write(emu, wcstr, b"\0\0")?;
+            emu.mem_write(wcstr, b"\0\0")?;
         }
         if pReturnValue != 0 {
             api::write_ptr(emu, pReturnValue, 0)?;
@@ -933,7 +933,7 @@ impl Msvcrt {
                 rv = STRUNCATE;
             }
             let text: String = text.chars().take(n as usize - 1).chain(['\0']).collect();
-            api::mem_write(emu, wcstr, &encode_utf16(&text))?;
+            emu.mem_write(wcstr, &encode_utf16(&text))?;
         }
         if pReturnValue != 0 {
             api::write_ptr(emu, pReturnValue, n)?;
@@ -997,7 +997,7 @@ impl Msvcrt {
         for item in items {
             api::write_ptr(emu, slot, string)?;
             slot += emu.ptr_size as u64;
-            api::mem_write(emu, string, item)?;
+            emu.mem_write(string, item)?;
             string += item.len() as u64;
         }
         Ok(slot)
@@ -1443,14 +1443,14 @@ impl Msvcrt {
         }
         let end = dest.wrapping_add(s1.len() as u64);
         if ((s2.len() / width) as u64) < remaining {
-            api::mem_write(emu, end, &[&s2, nul].concat())?;
+            emu.mem_write(end, &[&s2, nul].concat())?;
             return Ok(0);
         }
         if is_truncated {
-            api::mem_write(emu, end, &[&s2[..(remaining as usize - 1) * width], nul].concat())?;
+            emu.mem_write(end, &[&s2[..(remaining as usize - 1) * width], nul].concat())?;
             return Ok(STRUNCATE);
         }
-        api::mem_write(emu, dest, nul)?;
+        emu.mem_write(dest, nul)?;
         Ok(ERANGE)
     }
 
@@ -1576,7 +1576,7 @@ impl Msvcrt {
             now = -1;
         }
         if dest != 0 {
-            api::mem_write(emu, dest, &now.to_le_bytes()[..size])?;
+            emu.mem_write(dest, &now.to_le_bytes()[..size])?;
         }
         Ok(now as u64)
     }
@@ -1610,7 +1610,7 @@ impl Msvcrt {
             None => emu.mem_alloc(36, "api.msvcrt.tm")?,
         };
         state(emu).tm_buf = Some(buffer);
-        api::mem_write(emu, buffer, &get_struct_tm(&t))?;
+        emu.mem_write(buffer, &get_struct_tm(&t))?;
         Ok(buffer)
     }
 
@@ -1620,10 +1620,10 @@ impl Msvcrt {
         }
         let t = if timer == 0 { None } else { Self::read_time(emu, timer, size)? };
         let Some(t) = t else {
-            api::mem_write(emu, tm, &[0xFF; 36])?;
+            emu.mem_write(tm, &[0xFF; 36])?;
             return Ok(EINVAL);
         };
-        api::mem_write(emu, tm, &get_struct_tm(&t))?;
+        emu.mem_write(tm, &get_struct_tm(&t))?;
         Ok(0)
     }
 
@@ -1691,7 +1691,7 @@ impl Msvcrt {
         if value < 0 || size == 4 && value > i32::MAX.into() {
             return Ok(-1);
         }
-        api::mem_write(emu, tm, &get_struct_tm(&t))?;
+        emu.mem_write(tm, &get_struct_tm(&t))?;
         Ok(value)
     }
 
@@ -1736,13 +1736,13 @@ impl Msvcrt {
         let length = count_chars(&text);
         if length as u64 + 1 > maxsize {
             if maxsize != 0 {
-                api::mem_write(emu, dest, &[0; 2][..width])?;
+                emu.mem_write(dest, &[0; 2][..width])?;
             }
             Self::set_errno(emu, ERANGE)?;
             return Ok(0);
         }
         let data = api::encode_string(&format!("{text}\0"), width)?;
-        api::mem_write(emu, dest, &data)?;
+        emu.mem_write(dest, &data)?;
         ctx.args.at(0).set_display(&text);
         Ok(length)
     }
@@ -1758,7 +1758,7 @@ impl Msvcrt {
             return Ok(0);
         }
         let now = kernel32::get_local_time(emu)?;
-        api::mem_write(emu, dest, format!("{}\0", now.format(format)).as_bytes())?;
+        emu.mem_write(dest, format!("{}\0", now.format(format)).as_bytes())?;
         Ok(dest)
     }
 
@@ -1841,7 +1841,7 @@ impl Msvcrt {
         if length < count {
             out.push(0);
         }
-        api::mem_write(emu, buffer, &out)?;
+        emu.mem_write(buffer, &out)?;
         Ok(if length <= count { length as i64 } else { -1 })
     }
 
@@ -1952,7 +1952,7 @@ impl Msvcrt {
         let mut text = Self::read_cstr(emu, strSource, 0, 1)?;
         let display = decode_ansi(&text);
         text.push(0);
-        api::mem_write(emu, strDestination, &text)?;
+        emu.mem_write(strDestination, &text)?;
         ctx.args.at(1).set_display(display);
         Ok(strDestination)
     }
@@ -1964,17 +1964,17 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if src == 0 {
-            api::mem_write(emu, dest, b"\0")?;
+            emu.mem_write(dest, b"\0")?;
             return Ok(EINVAL);
         }
         let mut text = Self::read_cstr(emu, src, 0, 1)?;
         ctx.args.at(2).set_display(decode_ansi(&text));
         if text.len() as u64 >= dest_size {
-            api::mem_write(emu, dest, b"\0")?;
+            emu.mem_write(dest, b"\0")?;
             return Ok(ERANGE);
         }
         text.push(0);
-        api::mem_write(emu, dest, &text)?;
+        emu.mem_write(dest, &text)?;
         Ok(0)
     }
 
@@ -1985,13 +1985,13 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if src == 0 {
-            api::mem_write(emu, dest, b"\0\0")?;
+            emu.mem_write(dest, b"\0\0")?;
             return Ok(EINVAL);
         }
         let text = api::read_wide_string(emu, src)?;
         ctx.args.at(2).set_display(&text);
         if count_chars(&text) as u64 >= dest_size {
-            api::mem_write(emu, dest, b"\0\0")?;
+            emu.mem_write(dest, b"\0\0")?;
             return Ok(ERANGE);
         }
         api::write_wide_string(emu, &text, dest)?;
@@ -2007,7 +2007,7 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if src == 0 {
-            api::mem_write(emu, dest, nul)?;
+            emu.mem_write(dest, nul)?;
             return Ok(EINVAL);
         }
         let data = if width == 1 {
@@ -2022,16 +2022,16 @@ impl Msvcrt {
         let length = (data.len() / width) as u64;
         let n = length.min(count);
         if n < size {
-            api::mem_write(emu, dest, &[&data[..n as usize * width], nul].concat())?;
+            emu.mem_write(dest, &[&data[..n as usize * width], nul].concat())?;
             return Ok(0);
         }
         // The text has at least `size` characters
         let size = size as usize;
         if count == Self::get_max_int(emu) {
-            api::mem_write(emu, dest, &[&data[..(size - 1) * width], nul].concat())?;
+            emu.mem_write(dest, &[&data[..(size - 1) * width], nul].concat())?;
             return Ok(STRUNCATE);
         }
-        api::mem_write(emu, dest, &[nul, &data[width..size * width]].concat())?;
+        emu.mem_write(dest, &[nul, &data[width..size * width]].concat())?;
         Ok(ERANGE)
     }
 
@@ -2059,7 +2059,7 @@ impl Msvcrt {
         let &[strDest, strSource, count] = argv else { unreachable!() };
         if count != 0 {
             let text = Self::read_cstr(emu, strSource, count, 1)?;
-            api::mem_write(emu, strDest, &text)?;
+            emu.mem_write(strDest, &text)?;
             let length = text.len() as u64;
             api::fill_memory(emu, strDest.wrapping_add(length), 0, count - length)?;
             ctx.args.at(1).set_display(decode_ansi(&text));
@@ -2072,7 +2072,7 @@ impl Msvcrt {
         let &[strDest, strSource, count] = argv else { unreachable!() };
         if count != 0 {
             let text = Self::read_cstr(emu, strSource, count, 2)?;
-            api::mem_write(emu, strDest, &text)?;
+            emu.mem_write(strDest, &text)?;
             let length = text.len() as u64;
             api::fill_memory(emu, strDest.wrapping_add(length), 0, count.saturating_mul(2) - length)?;
             ctx.args.at(1).set_display(api::decode_string(&text, 2)?);
@@ -2084,7 +2084,7 @@ impl Msvcrt {
     fn memcpy(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[dest, src, count] = argv else { unreachable!() };
         let data = emu.mem_read(src, count as usize)?;
-        api::mem_write(emu, dest, &data)?;
+        emu.mem_write(dest, &data)?;
         Ok(dest)
     }
 
@@ -2103,7 +2103,7 @@ impl Msvcrt {
             return Ok(if src == 0 { EINVAL } else { ERANGE });
         }
         let data = emu.mem_read(src, count as usize)?;
-        api::mem_write(emu, dest, &data)?;
+        emu.mem_write(dest, &data)?;
         Ok(0)
     }
 
@@ -2120,7 +2120,7 @@ impl Msvcrt {
             return Ok(ERANGE);
         }
         let data = emu.mem_read(src, count as usize)?;
-        api::mem_write(emu, dest, &data)?;
+        emu.mem_write(dest, &data)?;
         Ok(0)
     }
 
@@ -2186,7 +2186,7 @@ impl Msvcrt {
         for element in order {
             data.extend(co.emu().mem_read(element, width as usize)?);
         }
-        api::mem_write(co.emu(), base, &data)
+        co.emu().mem_write(base, &data)
     }
 
     #[apihook("_except_handler4_common", argc = 6, conv = arch::CALL_CONV_CDECL)]
@@ -2320,7 +2320,7 @@ impl Msvcrt {
             }
             if count != 0 {
                 let data = emu.mem_read(first, size as usize)?;
-                api::mem_write(emu, array, &data)?;
+                emu.mem_write(array, &data)?;
                 api::heap_free(emu, first)?;
             }
             (first, last, end) = (array, array + size, array + array_size);
@@ -2414,7 +2414,7 @@ impl Msvcrt {
         let mut data = Self::read_cstr(emu, source, 0, width)?;
         data.resize(data.len() + width, 0);
         let copy = emu.heap_alloc(data.len() as u64, "HeapAlloc")?;
-        api::mem_write(emu, copy, &data)?;
+        emu.mem_write(copy, &data)?;
         Ok(copy)
     }
 
@@ -2533,7 +2533,7 @@ impl Msvcrt {
         }
         let text = Self::read_cstr(emu, str, 0, 1)?;
         ctx.args.at(0).set_display(decode_ansi(&text));
-        api::mem_write(emu, str, &text.to_ascii_uppercase())?;
+        emu.mem_write(str, &text.to_ascii_uppercase())?;
         Ok(str)
     }
 
@@ -2543,7 +2543,7 @@ impl Msvcrt {
         let mut text = Self::read_cstr(emu, str, 0, 1)?;
         ctx.args.at(0).set_display(decode_ansi(&text));
         text.reverse();
-        api::mem_write(emu, str, &text)?;
+        emu.mem_write(str, &text)?;
         Ok(str)
     }
 
@@ -2572,7 +2572,7 @@ impl Msvcrt {
         if memblock != 0 {
             let old_size = Self::get_block_size(emu, memblock);
             let data = emu.mem_read(memblock, old_size.min(size) as usize)?;
-            api::mem_write(emu, copy, &data)?;
+            emu.mem_write(copy, &data)?;
             api::heap_free(emu, memblock)?;
         }
         Ok(copy)
@@ -2619,7 +2619,7 @@ impl Msvcrt {
         let Some(value) = Self::find_env(emu, &name) else { return Ok(0) };
         let data = encode_ansi(&format!("{value}\0"));
         let copy = emu.heap_alloc(data.len() as u64, "HeapAlloc")?;
-        api::mem_write(emu, copy, &data)?;
+        emu.mem_write(copy, &data)?;
         Ok(copy)
     }
 
@@ -2636,7 +2636,7 @@ impl Msvcrt {
         if let Some(value) = &value {
             let data = api::encode_string(&format!("{value}\0"), width)?;
             copy = emu.heap_alloc(data.len() as u64, "HeapAlloc")?;
-            api::mem_write(emu, copy, &data)?;
+            emu.mem_write(copy, &data)?;
         }
         api::write_ptr(emu, buffer, copy)?;
         if count != 0 {
@@ -2912,7 +2912,7 @@ impl Msvcrt {
         ctx.args.at(0).set_display(decode_ansi(&s1));
         ctx.args.at(1).set_display(decode_ansi(&s2));
         s2.push(0);
-        api::mem_write(emu, dest.wrapping_add(s1.len() as u64), &s2)?;
+        emu.mem_write(dest.wrapping_add(s1.len() as u64), &s2)?;
         Ok(dest)
     }
 
@@ -2930,7 +2930,7 @@ impl Msvcrt {
         }
         let text = Self::read_cstr(emu, str, 0, 1)?;
         ctx.args.at(0).set_display(decode_ansi(&text));
-        api::mem_write(emu, str, &text.to_ascii_lowercase())?;
+        emu.mem_write(str, &text.to_ascii_lowercase())?;
         Ok(str)
     }
 
@@ -2954,7 +2954,7 @@ impl Msvcrt {
         let data =
             if numberOfElements == 0 { Vec::new() } else { Self::read_cstr(emu, str, numberOfElements, 2)? };
         if data.len() as u64 / 2 >= numberOfElements {
-            api::mem_write(emu, str, b"\0\0")?;
+            emu.mem_write(str, b"\0\0")?;
             return Ok(EINVAL);
         }
         Self::lower_wide_string(emu, ctx, str, data)?;
@@ -2972,7 +2972,7 @@ impl Msvcrt {
         for c in data.chunks_exact_mut(2).filter(|c| c[1] == 0) {
             c[0] = c[0].to_ascii_lowercase();
         }
-        api::mem_write(emu, address, &data)
+        emu.mem_write(address, &data)
     }
 
     #[apihook("strncat", argc = 3, conv = arch::CALL_CONV_CDECL)]
@@ -2988,7 +2988,7 @@ impl Msvcrt {
         let s2 = api::read_wide_string(emu, strSource)?;
         ctx.args.at(0).set_display(&s1);
         ctx.args.at(1).set_display(&s2);
-        api::mem_write(emu, strDestination, &encode_utf16(&format!("{s1}{s2}\0")))?;
+        emu.mem_write(strDestination, &encode_utf16(&format!("{s1}{s2}\0")))?;
         Ok(strDestination)
     }
 
@@ -2999,7 +2999,7 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if strSource == 0 {
-            api::mem_write(emu, strDestination, b"\0")?;
+            emu.mem_write(strDestination, b"\0")?;
             return Ok(EINVAL);
         }
         let s1 = Self::read_cstr(emu, strDestination, 0, 1)?;
@@ -3007,10 +3007,10 @@ impl Msvcrt {
         ctx.args.at(0).set_display(decode_ansi(&s1));
         ctx.args.at(2).set_display(decode_ansi(&s2));
         if (s1.len() + s2.len()) as u64 >= numberOfElements {
-            api::mem_write(emu, strDestination, b"\0")?;
+            emu.mem_write(strDestination, b"\0")?;
             return Ok(ERANGE);
         }
-        api::mem_write(emu, strDestination, &[&s1[..], &s2, b"\0"].concat())?;
+        emu.mem_write(strDestination, &[&s1[..], &s2, b"\0"].concat())?;
         Ok(0)
     }
 
@@ -3021,7 +3021,7 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if strSource == 0 {
-            api::mem_write(emu, strDestination, b"\0\0")?;
+            emu.mem_write(strDestination, b"\0\0")?;
             return Ok(EINVAL);
         }
         let s1 = api::read_wide_string(emu, strDestination)?;
@@ -3029,7 +3029,7 @@ impl Msvcrt {
         ctx.args.at(0).set_display(&s1);
         ctx.args.at(2).set_display(&s2);
         if (count_chars(&s1) + count_chars(&s2)) as u64 >= numberOfElements {
-            api::mem_write(emu, strDestination, b"\0\0")?;
+            emu.mem_write(strDestination, b"\0\0")?;
             return Ok(ERANGE);
         }
         api::write_wide_string(emu, &(s1 + &s2), strDestination)?;
@@ -3318,7 +3318,7 @@ impl Msvcrt {
         }
         let table = emu.mem_alloc(2 * 257, "api.msvcrt._pctype")? + 2;
         let data: Vec<u8> = (0..=255).flat_map(|c| get_c_locale_ctype(c).to_le_bytes()).collect();
-        api::mem_write(emu, table - 2, &[&[0; 2], &data[..]].concat())?;
+        emu.mem_write(table - 2, &[&[0; 2], &data[..]].concat())?;
         state(emu).pctype_table = Some(table);
         Ok(table)
     }
@@ -3394,7 +3394,7 @@ impl Msvcrt {
         }
         let data = FileManager::read_file(emu, &file, size, buffer)?;
         if !data.is_empty() {
-            api::mem_write(emu, buffer, &data)?;
+            emu.mem_write(buffer, &data)?;
         }
         Ok(data.len() as i64)
     }
@@ -3625,7 +3625,7 @@ impl Msvcrt {
     fn _Cnd_init(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[pcond] = argv else { unreachable!() };
         let cond = emu.heap_alloc(CND_SIZE, "HeapAlloc")?;
-        api::mem_write(emu, cond, &[0; CND_SIZE as usize])?;
+        emu.mem_write(cond, &[0; CND_SIZE as usize])?;
         api::write_ptr(emu, pcond, cond)?;
         Ok(THRD_SUCCESS)
     }
@@ -3732,7 +3732,7 @@ impl Msvcrt {
         let (values, rv) = scan_c_format(&text, &format, emu.ptr_size);
         let args = emu.get_func_argv(arch::CALL_CONV_CDECL, 2 + values.len())?;
         for (dest, data) in args[2..].iter().zip(&values) {
-            api::mem_write(emu, *dest, data)?;
+            emu.mem_write(*dest, data)?;
         }
         ctx.args.clear();
         ctx.args.append(&decode_ansi(&text));
@@ -3769,12 +3769,12 @@ impl Msvcrt {
                 slot = slot.wrapping_add(ptr_size);
                 if data.len() as u64 > size {
                     if size != 0 {
-                        api::mem_write(emu, dest, b"\0")?;
+                        emu.mem_write(dest, b"\0")?;
                     }
                     return Ok(assigned);
                 }
             }
-            api::mem_write(emu, dest, data)?;
+            emu.mem_write(dest, data)?;
             assigned += i32::from(conversion != b'n');
         }
         Ok(rv)
@@ -3866,7 +3866,7 @@ impl Msvcrt {
     ) -> Result<u32> {
         let &[critical_section, _spin_count, _flags] = argv else { unreachable!() };
         let size = if emu.ptr_size == 8 { 40 } else { 24 };
-        api::mem_write(emu, critical_section, &[0; 40][..size])?;
+        emu.mem_write(critical_section, &[0; 40][..size])?;
         Ok(1)
     }
 
@@ -3880,7 +3880,7 @@ impl Msvcrt {
             what = Self::duplicate_string(emu, what, 1)?;
         }
         api::write_ptr(emu, dst, what)?;
-        api::mem_write(emu, dst.wrapping_add(ptr_size), &[is_owned.into()])
+        emu.mem_write(dst.wrapping_add(ptr_size), &[is_owned.into()])
     }
 
     #[apihook("__std_exception_destroy", argc = 1, conv = arch::CALL_CONV_CDECL)]
@@ -3892,7 +3892,7 @@ impl Msvcrt {
             api::heap_free(emu, what)?;
         }
         api::write_ptr(emu, data, 0)?;
-        api::mem_write(emu, data.wrapping_add(ptr_size), b"\0")
+        emu.mem_write(data.wrapping_add(ptr_size), b"\0")
     }
 
     #[apihook("__std_type_info_destroy_list", argc = 1, conv = arch::CALL_CONV_CDECL)]
@@ -3931,7 +3931,7 @@ impl Msvcrt {
         let count = api::get_va_arg_count(emu, &format);
         let args = api::va_args(emu, argptr, count)?;
         let text = api::do_str_format(emu, &format, &args, false)?;
-        api::mem_write(emu, buffer, &encode_ansi(&format!("{text}\0")))?;
+        emu.mem_write(buffer, &encode_ansi(&format!("{text}\0")))?;
         ctx.args.at(0).set_display(&text);
         ctx.args.at(1).set_display(format);
         Ok(count_chars(&text))
@@ -3950,7 +3950,7 @@ impl Msvcrt {
         if length < count {
             out.push(0);
         }
-        api::mem_write(emu, buffer, &out)?;
+        emu.mem_write(buffer, &out)?;
         ctx.args.at(0).set_display(part);
         ctx.args.at(2).set_display(format);
         Ok(if length <= count { length as i64 } else { -1 })
@@ -3984,7 +3984,7 @@ impl Msvcrt {
             (terminated(), length < size)
         };
         if size != 0 {
-            api::mem_write(emu, buffer, &api::encode_string(&out, width)?)?;
+            emu.mem_write(buffer, &api::encode_string(&out, width)?)?;
             ctx.args.at(first).set_display(out.trim_end_matches('\0'));
         }
         Ok(if fits { length as i64 } else { -1 })
@@ -4031,7 +4031,7 @@ impl Msvcrt {
         } else {
             ("", -1)
         };
-        api::mem_write(emu, buffer, &api::encode_string(&format!("{out}\0"), width)?)?;
+        emu.mem_write(buffer, &api::encode_string(&format!("{out}\0"), width)?)?;
         arg.set_display(out);
         Ok(result)
     }
@@ -4195,7 +4195,7 @@ impl Msvcrt {
         data.extend([state, 0, 0x201, 0].iter().flat_map(|field| field.to_le_bytes()));
         data.extend([6, 0, 0, 0, 0, buffer, 0].iter().flat_map(|field| field.to_le_bytes()));
         data.push(b' ');
-        api::mem_write(emu, ios.wrapping_add(8), &data)
+        emu.mem_write(ios.wrapping_add(8), &data)
     }
 
     /// Point the buffer pointers of an x64 basic_streambuf<char> at its own empty members.
@@ -4204,7 +4204,7 @@ impl Msvcrt {
         let fields =
             [0, 0, member(8), member(0x10), 0, 0, member(0x28), member(0x30), 0, member(0x48), member(0x4C)];
         let data: Vec<u8> = fields.iter().flat_map(|field| field.to_le_bytes()).collect();
-        api::mem_write(emu, member(8), &data)
+        emu.mem_write(member(8), &data)
     }
 
     /// The first argument is the implicit this pointer.
@@ -4246,13 +4246,13 @@ impl Msvcrt {
                 None => {
                     let vbtable = emu.mem_alloc(8, "api.msvcrt.basic_istream_vbtable")?;
                     state(emu).istream_vbtable = Some(vbtable);
-                    api::mem_write(emu, vbtable, &[0, 0, 0, 0, 0x10, 0, 0, 0])?;
+                    emu.mem_write(vbtable, &[0, 0, 0, 0, 0x10, 0, 0, 0])?;
                     vbtable
                 }
             };
             api::write_ptr(emu, this, vbtable)?;
         }
-        api::mem_write(emu, this.wrapping_add(8), &[0; 8])?;
+        emu.mem_write(this.wrapping_add(8), &[0; 8])?;
         let ios = Self::get_ios_base(emu, this)?;
         Self::init_basic_ios(emu, ios, strbuf)?;
         Ok(this)
@@ -4346,7 +4346,7 @@ impl Msvcrt {
         }
         let ios = ptr + 8;
         let vbtable = ios + IOS64_SIZE;
-        api::mem_write(emu, vbtable, &[0, 0, 0, 0, 8, 0, 0, 0])?;
+        emu.mem_write(vbtable, &[0, 0, 0, 0, 8, 0, 0, 0])?;
         api::write_ptr(emu, ptr, vbtable)?;
         Self::init_basic_ios(emu, ios, filebuf)?;
         Ok(ptr)
@@ -4413,7 +4413,7 @@ impl Msvcrt {
         if count > 0 {
             api::write_dword(emu, count_ptr, count as u32 - 1)?;
             api::write_ptr(emu, next_ptr, next.wrapping_add(1))?;
-            api::mem_write(emu, next, &[c])?;
+            emu.mem_write(next, &[c])?;
             return Ok(c.into());
         }
         let overflow = Self::get_streambuf_virtual(emu, buffer, STREAMBUF_VTABLE_OVERFLOW)?;
@@ -4501,7 +4501,7 @@ impl Msvcrt {
         let width = emu.read_u64(ios.wrapping_add(IOS64_OFFSET_WIDE))? as i64;
         let fill = emu.mem_read(ios.wrapping_add(IOS64_OFFSET_FILLCH), 1)?;
         let text = Self::format_ulong(value as u32, flags, width, fill[0])?;
-        api::mem_write(emu, ios.wrapping_add(IOS64_OFFSET_WIDE), &[0; 8])?;
+        emu.mem_write(ios.wrapping_add(IOS64_OFFSET_WIDE), &[0; 8])?;
         let text_ptr = match state(emu).ostream_buffer {
             Some(address) => address,
             None => emu.mem_alloc(0x100, "api.msvcrt.ostream_buffer")?,
@@ -4509,7 +4509,7 @@ impl Msvcrt {
         state(emu).ostream_buffer = Some(text_ptr);
         let xsputn = Self::get_streambuf_virtual(emu, buffer, STREAMBUF_VTABLE_XSPUTN)?;
         for chunk in text.chunks(0x100) {
-            api::mem_write(co.emu(), text_ptr, chunk)?;
+            co.emu().mem_write(text_ptr, chunk)?;
             let length = chunk.len() as u64;
             if co.guest_call(xsputn, &[buffer, text_ptr, length]).await != length {
                 Self::set_ios_state(co.emu(), ios, IOS_BADBIT)?;
@@ -4581,7 +4581,7 @@ impl Msvcrt {
             api::write_ptr(emu, vtable + index as u64 * ptr_size, function)?;
         }
         let name = emu.mem_alloc(2, "api.msvcrt.locimp_name")?;
-        api::mem_write(emu, name, b"C\0")?;
+        emu.mem_write(name, b"C\0")?;
 
         // struct _Locimp { void *vftable; int refs; facet **facets; size_t facet_count; int categories; bool transparent;
         //                  char *name; char name_nul; }
@@ -4597,7 +4597,7 @@ impl Msvcrt {
         }
         data.push(0);
         let locimp = emu.mem_alloc(if emu.is_x64() { 0x38 } else { 0x20 }, "api.msvcrt.locimp")?;
-        api::mem_write(emu, locimp, &data)?;
+        emu.mem_write(locimp, &data)?;
         state(emu).global_locimp = Some(locimp);
         Ok(locimp)
     }
@@ -4855,7 +4855,7 @@ impl Msvcrt {
             Self::set_errno(emu, EINVAL)?;
             return Ok(EINVAL);
         }
-        api::mem_write(emu, buffer, &[0; 2][..width])?;
+        emu.mem_write(buffer, &[0; 2][..width])?;
         if size <= 1 + u64::from(is_negative) {
             Self::set_errno(emu, ERANGE)?;
             return Ok(ERANGE);
@@ -5080,7 +5080,7 @@ impl Msvcrt {
         } else {
             text.truncate(count as usize);
         }
-        api::mem_write(emu, mbstr, &text)?;
+        emu.mem_write(mbstr, &text)?;
         Ok(length.min(count))
     }
 
@@ -5091,7 +5091,7 @@ impl Msvcrt {
             return Ok(EINVAL);
         }
         if mbstr != 0 {
-            api::mem_write(emu, mbstr, b"\0")?;
+            emu.mem_write(mbstr, b"\0")?;
         }
         if pReturnValue != 0 {
             api::write_ptr(emu, pReturnValue, 0)?;
@@ -5119,7 +5119,7 @@ impl Msvcrt {
             }
             text.truncate(length as usize - 1);
             text.push(0);
-            api::mem_write(emu, mbstr, &text)?;
+            emu.mem_write(mbstr, &text)?;
         }
         if pReturnValue != 0 {
             api::write_ptr(emu, pReturnValue, length)?;
@@ -5147,7 +5147,7 @@ impl Msvcrt {
         if (text.len() as u64) < count {
             wide.extend([0; 2]);
         }
-        api::mem_write(emu, wcstr, &wide)?;
+        emu.mem_write(wcstr, &wide)?;
         Ok(text.len())
     }
 
@@ -5163,7 +5163,7 @@ impl Msvcrt {
         }
         let char = emu.mem_read(mbchar, 1)?[0];
         if wchar != 0 {
-            api::mem_write(emu, wchar, &[char, 0])?;
+            emu.mem_write(wchar, &[char, 0])?;
         }
         Ok((char != 0).into())
     }
@@ -5183,7 +5183,7 @@ impl Msvcrt {
             wide.extend([0; 2]);
             next = 0;
         }
-        api::mem_write(emu, wcstr, &wide)?;
+        emu.mem_write(wcstr, &wide)?;
         api::write_ptr(emu, mbstr, next)?;
         Ok(text.len())
     }
@@ -5263,7 +5263,7 @@ impl Msvcrt {
         if length < count {
             out.extend([0; 2]);
         }
-        api::mem_write(emu, buffer, &out)?;
+        emu.mem_write(buffer, &out)?;
         Ok(if length <= count { length as i64 } else { -1 })
     }
 
@@ -5272,7 +5272,7 @@ impl Msvcrt {
     fn swprintf(emu: &mut WindowsEmulator, _argv: &[u64], ctx: &ApiContext) -> Result<usize> {
         let buffer = emu.get_func_argv(arch::CALL_CONV_CDECL, 2)?[0];
         let text = Self::format_variadic(emu, 2, 2)?;
-        api::mem_write(emu, buffer, &encode_utf16(&format!("{text}\0")))?;
+        emu.mem_write(buffer, &encode_utf16(&format!("{text}\0")))?;
         ctx.args.clear();
         ctx.args.append(&text);
         Ok(count_chars(&text))
@@ -5288,7 +5288,7 @@ impl Msvcrt {
     fn vswprintf(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<usize> {
         let &[buffer, format, argptr] = argv else { unreachable!() };
         let text = Self::format_va_list(emu, format, argptr, 2)?;
-        api::mem_write(emu, buffer, &encode_utf16(&format!("{text}\0")))?;
+        emu.mem_write(buffer, &encode_utf16(&format!("{text}\0")))?;
         ctx.args.at(0).set_display(&text);
         Ok(count_chars(&text))
     }
@@ -5408,7 +5408,7 @@ impl Msvcrt {
             None => emu.mem_alloc(0x100, "api.msvcrt.strerror")?,
         };
         state(emu).strerror_buf = Some(buffer);
-        api::mem_write(emu, buffer, format!("{message}\0").as_bytes())?;
+        emu.mem_write(buffer, format!("{message}\0").as_bytes())?;
         ctx.args.at(0).set_display(format!("{errnum} ({message})"));
         Ok(buffer)
     }
@@ -5462,7 +5462,7 @@ impl Msvcrt {
         data.extend([0x7F; 8]);
         add_pointers(&mut data, wide_dot, wide_empty, 7);
         data.extend(b".\0\0\0.\0\0\0\0\0");
-        api::mem_write(emu, lconv, &data)?;
+        emu.mem_write(lconv, &data)?;
         state(emu).lconv = Some(lconv);
         Ok(lconv)
     }
@@ -5511,7 +5511,7 @@ impl Msvcrt {
             return Ok(name);
         }
         let name = emu.mem_alloc(2, "api.msvcrt.setlocale")?;
-        api::mem_write(emu, name, b"C\0")?;
+        emu.mem_write(name, b"C\0")?;
         state(emu).locale_name = Some(name);
         Ok(name)
     }
@@ -5751,7 +5751,7 @@ impl Msvcrt {
         let Some(data) = render_stat(size, is_size64, is_time64) else {
             return Self::fail_with_errno(emu, EOVERFLOW);
         };
-        api::mem_write(emu, buffer, &data)?;
+        emu.mem_write(buffer, &data)?;
         Ok(0)
     }
 
@@ -5766,7 +5766,7 @@ impl Msvcrt {
         let Some(data) = render_stat(size, is_size64, is_time64) else {
             return Self::fail_with_errno(emu, EOVERFLOW);
         };
-        api::mem_write(emu, buffer, &data)?;
+        emu.mem_write(buffer, &data)?;
         Ok(0)
     }
 
@@ -5794,7 +5794,7 @@ impl Msvcrt {
         fileinfo: u64,
     ) -> Result<bool> {
         let Some((name, is_dir)) = entry else { return Ok(false) };
-        api::mem_write(emu, fileinfo, &render_finddata(&name, is_dir, emu.is_x64()))?;
+        emu.mem_write(fileinfo, &render_finddata(&name, is_dir, emu.is_x64()))?;
         Ok(true)
     }
 
@@ -6079,7 +6079,7 @@ impl Msvcrt {
         if data.is_empty() {
             return Ok(0);
         }
-        api::mem_write(emu, buffer, &data)?;
+        emu.mem_write(buffer, &data)?;
         Ok(data.len() as u64 / size)
     }
 
@@ -6101,7 +6101,7 @@ impl Msvcrt {
         file.borrow_mut().seek(position + data.len() as u64);
         ctx.args.at(0).set_display(decode_ansi(&data));
         data.push(0);
-        api::mem_write(emu, str, &data)?;
+        emu.mem_write(str, &data)?;
         Ok(str)
     }
 
@@ -6212,7 +6212,7 @@ impl Msvcrt {
         } else if full.len() as u64 > maxLength {
             return Ok(0);
         }
-        api::mem_write(emu, buffer, &full)?;
+        emu.mem_write(buffer, &full)?;
         Ok(buffer)
     }
 
@@ -6225,7 +6225,7 @@ impl Msvcrt {
     }
 
     fn write_path_part(emu: &mut WindowsEmulator, address: u64, text: &str, width: usize) -> Result<()> {
-        api::mem_write(emu, address, &api::encode_string(&format!("{text}\0"), width)?)
+        emu.mem_write(address, &api::encode_string(&format!("{text}\0"), width)?)
     }
 
     /// Join the parts as _makepath_s does. `size` is `None` for _makepath, which does not check the buffer.

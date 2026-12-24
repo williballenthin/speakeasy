@@ -118,8 +118,8 @@ async fn enum_fonts(
     tm.ntmFlags = gdidefs::NTM_REGULAR;
     let lf_addr = emu.mem_alloc(lf.sizeof() as u64, "api.enum_fonts.logfont")?;
     let tm_addr = emu.mem_alloc(tm.sizeof() as u64, "api.enum_fonts.textmetric")?;
-    api::mem_write(emu, lf_addr, &lf.get_bytes())?;
-    api::mem_write(emu, tm_addr, &tm.get_bytes())?;
+    emu.mem_write(lf_addr, &lf.get_bytes())?;
+    emu.mem_write(tm_addr, &tm.get_bytes())?;
     let _memory = co.free_on_exit(&[lf_addr, tm_addr]);
     let rv = co.guest_call(proc, &[lf_addr, tm_addr, gdidefs::TRUETYPE_FONTTYPE.into(), lparam]).await;
     Ok(rv as u32)

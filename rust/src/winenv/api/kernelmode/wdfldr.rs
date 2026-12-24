@@ -139,7 +139,7 @@ fn set_func_table(emu: &mut WindowsEmulator, address: u64) -> Result<Vec<u8>> {
             table[field.offset..end].copy_from_slice(&callback.to_le_bytes()[..field.size]);
         }
     }
-    api::mem_write(emu, address, &table)?;
+    emu.mem_write(address, &table)?;
     Ok(table)
 }
 
@@ -240,7 +240,7 @@ impl Wdfldr {
         // KMDF 1.13 and older drivers keep the function table as an array in their own image
         if wbi.FuncCount <= WDF_FUNCTION_TABLE_NUM_ENTRIES_V1_13 {
             table.resize(wbi.FuncCount as usize * emu.ptr_size, 0);
-            api::mem_write(emu, wbi.FuncTable, &table)?;
+            emu.mem_write(wbi.FuncTable, &table)?;
         } else {
             api::write_ptr(emu, wbi.FuncTable, func_table_ptr)?;
         }
@@ -333,7 +333,7 @@ impl Wdfldr {
             if let Some(driver) = get_driver(emu, DriverGlobals) {
                 dev.borrow_mut().device_object.DriverObject = driver.borrow().driver_object_addr;
                 let data = dev.borrow().device_object.get_bytes();
-                api::mem_write(emu, address, &data)?;
+                emu.mem_write(address, &data)?;
             }
         }
 
@@ -403,7 +403,7 @@ impl Wdfldr {
             return Ok(ddk::STATUS_OBJECT_TYPE_MISMATCH);
         }
         let data = value.borrow().get_bytes(2);
-        api::mem_write(emu, Value, &data)?;
+        emu.mem_write(Value, &data)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -522,7 +522,7 @@ impl Wdfldr {
 
         if get_object::<WdfUsbDevice>(emu, UsbDevice).is_some() {
             let dd = usbdefs::USB_DEVICE_DESCRIPTOR::new(0);
-            api::mem_write(emu, UsbDeviceDescriptor, &dd.get_bytes())?;
+            emu.mem_write(UsbDeviceDescriptor, &dd.get_bytes())?;
         }
         Ok(())
     }
@@ -608,17 +608,17 @@ impl Wdfldr {
             let config_desc = dev.and_then(|dev| dev.borrow().config_desc.clone());
             let size =
                 config_desc.filter(|data| !data.is_empty()).map(|data| (data.len() as u16).to_le_bytes());
-            api::mem_write(emu, ConfigDescriptorLength, &size.unwrap_or(descriptor_size))?;
+            emu.mem_write(ConfigDescriptorLength, &size.unwrap_or(descriptor_size))?;
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
 
         emu.mem_cast(&mut cd, ConfigDescriptor)?;
         let Some(dev) = get_object::<WdfUsbDevice>(emu, UsbDevice) else {
-            api::mem_write(emu, ConfigDescriptorLength, &descriptor_size)?;
+            emu.mem_write(ConfigDescriptorLength, &descriptor_size)?;
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         };
         if cd.bLength == 0 {
-            api::mem_write(emu, ConfigDescriptorLength, &descriptor_size)?;
+            emu.mem_write(ConfigDescriptorLength, &descriptor_size)?;
             api::write_cast(emu, ConfigDescriptor, &cd)?;
         }
 

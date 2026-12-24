@@ -29,7 +29,7 @@ use crate::{
 fn write_ptr_and_zeros(emu: &mut WindowsEmulator, address: u64, value: u32, count: usize) -> Result<()> {
     let mut data = vec![0; emu.ptr_size * (count + 1)];
     data[..4].copy_from_slice(&value.to_le_bytes());
-    api::mem_write(emu, address, &data)
+    emu.mem_write(address, &data)
 }
 
 /// Read an array of pointers to wide strings that ends with a NULL pointer.

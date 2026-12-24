@@ -58,7 +58,7 @@ impl Iphlpapi {
             };
 
             adapter_info.Next = ptr_next;
-            api::mem_write(emu, AdapterInfo, &adapter_info.get_bytes())?;
+            emu.mem_write(AdapterInfo, &adapter_info.get_bytes())?;
             AdapterInfo = ptr_next;
         }
 

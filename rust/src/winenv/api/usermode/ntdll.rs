@@ -180,7 +180,7 @@ impl Ntdll {
         let new = emu.heap_alloc(Size, "RtlReAllocateHeap")?;
         if new != 0 {
             let data = emu.mem_read(BaseAddress, old_size.min(Size) as usize)?;
-            api::mem_write(emu, new, &data)?;
+            emu.mem_write(new, &data)?;
             api::heap_free(emu, BaseAddress)?;
         }
         Ok(new)
@@ -512,8 +512,8 @@ impl Ntdll {
         string.Length = (data.len() - 2) as u16;
         string.MaximumLength = data.len() as u16;
         string.Buffer = emu.mem_alloc(data.len() as u64, "api.RtlFormatCurrentUserKeyPath")?;
-        api::mem_write(emu, string.Buffer, &data)?;
-        api::mem_write(emu, CurrentUserKeyPath, &string.get_bytes())?;
+        emu.mem_write(string.Buffer, &data)?;
+        emu.mem_write(CurrentUserKeyPath, &string.get_bytes())?;
         ctx.arg("CurrentUserKeyPath").set_display(path);
         Ok(ddk::STATUS_SUCCESS)
     }
@@ -641,7 +641,7 @@ impl Ntdll {
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
 
-        api::mem_write(emu, TargetPath, &data)?;
+        emu.mem_write(TargetPath, &data)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 

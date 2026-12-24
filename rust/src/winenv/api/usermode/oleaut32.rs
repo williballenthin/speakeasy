@@ -19,7 +19,7 @@ fn alloc_bstr(emu: &mut WindowsEmulator, source: u64, size: u64) -> Result<u64> 
         result => result?,
     };
     let characters = if source != 0 { emu.mem_read(source, size as usize)? } else { vec![0; size as usize] };
-    api::mem_write(emu, address, &[&prefix.to_le_bytes(), characters.as_slice(), &[0, 0]].concat())?;
+    emu.mem_write(address, &[&prefix.to_le_bytes(), characters.as_slice(), &[0, 0]].concat())?;
     Ok(address + 4)
 }
 
@@ -115,7 +115,7 @@ impl OleAut32 {
         let &[pvarg] = argv else { unreachable!() };
         if pvarg != 0 {
             let size = if emu.ptr_size == 8 { 0x18 } else { 0x10 };
-            api::mem_write(emu, pvarg, &vec![0; size])?;
+            emu.mem_write(pvarg, &vec![0; size])?;
         }
         Ok(())
     }

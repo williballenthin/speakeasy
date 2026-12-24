@@ -173,10 +173,10 @@ fn get_info(
     }
     let Some(resource) = get_version_resource(emu, filename, arg, ctx)? else { return Ok(0) };
     let size = resource.len().min(dwLen as usize);
-    api::mem_write(emu, lpData, &resource[..size])?;
+    emu.mem_write(lpData, &resource[..size])?;
     let length = read_word(&resource, 0).unwrap_or(0) as u64;
     if dwLen >= length + VS_VERSION_SIGNATURE.len() as u64 {
-        api::mem_write(emu, lpData.wrapping_add(length), VS_VERSION_SIGNATURE)?;
+        emu.mem_write(lpData.wrapping_add(length), VS_VERSION_SIGNATURE)?;
     }
     Ok(1)
 }
@@ -237,7 +237,7 @@ impl Version {
         if found.is_text && char_width == 1 {
             let text = decode_utf16(&emu.mem_read(value, found.length * 2)?);
             value = value.wrapping_add((length + VS_VERSION_SIGNATURE.len()) as u64);
-            api::mem_write(emu, value, &encode_ansi(&text))?;
+            emu.mem_write(value, &encode_ansi(&text))?;
         }
         if lplpBuffer != 0 {
             api::write_ptr(emu, lplpBuffer, value)?;

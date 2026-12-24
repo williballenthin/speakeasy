@@ -76,7 +76,7 @@ impl RPCRT4 {
         }
 
         let uuid = emu.rng.uuid4()?;
-        api::mem_write(emu, Uuid, &swap_uuid_byte_order(uuid))?;
+        emu.mem_write(Uuid, &swap_uuid_byte_order(uuid))?;
 
         Ok(0)
     }
@@ -92,7 +92,7 @@ impl RPCRT4 {
         let string = format!("{}\0", format_guid(emu.mem_read_array(Uuid)?));
 
         let buf = emu.mem_alloc(string.len() as u64, "api.UuidToStringA")?;
-        api::mem_write(emu, buf, string.as_bytes())?;
+        emu.mem_write(buf, string.as_bytes())?;
         api::write_ptr(emu, StringUuid, buf)?;
 
         Ok(0)

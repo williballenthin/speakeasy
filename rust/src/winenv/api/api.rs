@@ -648,11 +648,6 @@ pub fn decode_string(data: &[u8], width: usize) -> Result<String> {
     }
 }
 
-/// Write guest memory for an API.
-pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result<()> {
-    emu.mem_write(address, data)
-}
-
 /// Fill a range of guest memory with a byte.
 ///
 /// # Errors
@@ -663,7 +658,7 @@ pub fn fill_memory(emu: &mut WindowsEmulator, address: u64, value: u8, size: u64
     if size > PAGE_SIZE && !is_mapped {
         return Err(EmuError::Memory { access: InvalidAccess::Write, address, size });
     }
-    mem_write(emu, address, &vec![value; size as usize])
+    emu.mem_write(address, &vec![value; size as usize])
 }
 
 pub fn write_back(emu: &mut WindowsEmulator, address: u64, object: &impl EmuStruct) -> Result<()> {
@@ -679,15 +674,15 @@ pub fn write_cast(emu: &mut WindowsEmulator, address: u64, object: &impl EmuStru
     for ((byte, mask), old) in data.iter_mut().zip(fields.get_bytes()).zip(guest) {
         *byte |= old & !mask;
     }
-    mem_write(emu, address, &data)
+    emu.mem_write(address, &data)
 }
 
 pub fn write_dword(emu: &mut WindowsEmulator, address: u64, value: u32) -> Result<()> {
-    mem_write(emu, address, &value.to_le_bytes())
+    emu.mem_write(address, &value.to_le_bytes())
 }
 
 pub fn write_qword(emu: &mut WindowsEmulator, address: u64, value: u64) -> Result<()> {
-    mem_write(emu, address, &value.to_le_bytes())
+    emu.mem_write(address, &value.to_le_bytes())
 }
 
 /// Write a pointer.
@@ -698,7 +693,7 @@ pub fn write_ptr(emu: &mut WindowsEmulator, address: u64, value: u64) -> Result<
     if emu.ptr_size == 4 && value > u32::MAX.into() {
         bail!(Value, "int too big to convert");
     }
-    mem_write(emu, address, &value.to_le_bytes()[..emu.ptr_size])
+    emu.mem_write(address, &value.to_le_bytes()[..emu.ptr_size])
 }
 
 fn get_int_bits(length: &str, ptr_size: usize) -> Option<usize> {

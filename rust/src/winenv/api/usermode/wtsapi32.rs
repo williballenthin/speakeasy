@@ -39,9 +39,9 @@ impl WtsApi32 {
         wsi.pWinStationName = name;
         wsi.State = 0;
 
-        api::mem_write(emu, buf, &wsi.get_bytes())?;
+        emu.mem_write(buf, &wsi.get_bytes())?;
         // Write the string at the end of the structure
-        api::mem_write(emu, name, &sn)?;
+        emu.mem_write(name, &sn)?;
 
         if ppSessionInfo == 0 || pCount == 0 {
             return Ok(false);

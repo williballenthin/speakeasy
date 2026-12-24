@@ -32,7 +32,7 @@ impl Gdiplus {
         }
         api::write_ptr(emu, token, 1)?;
         if output != 0 {
-            api::mem_write(emu, output, &vec![0; 2 * emu.ptr_size])?;
+            emu.mem_write(output, &vec![0; 2 * emu.ptr_size])?;
         }
         Ok(OK)
     }

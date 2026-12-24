@@ -202,7 +202,7 @@ fn read_data_blob(emu: &mut WindowsEmulator, address: u64) -> Result<Vec<u8>> {
 
 fn write_data_blob(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result<()> {
     let buf = emu.heap_alloc(data.len().max(1) as u64, "LocalAlloc")?;
-    api::mem_write(emu, buf, data)?;
+    emu.mem_write(buf, data)?;
     api::write_dword(emu, address, data.len() as u32)?;
     api::write_ptr(emu, address.wrapping_add(emu.ptr_size as u64), buf)
 }
@@ -307,7 +307,7 @@ impl Crypt32 {
             } else if decoded.len() > cbBinary {
                 return fail(emu, windefs::ERROR_MORE_DATA, skip);
             }
-            api::mem_write(emu, pbBinary, &decoded)?;
+            emu.mem_write(pbBinary, &decoded)?;
         }
 
         api::write_dword(emu, pcbBinary, decoded.len() as u32)?;
@@ -378,7 +378,7 @@ impl Crypt32 {
         write_data_blob(emu, pDataOut, &data)?;
         if ppszDataDescr != 0 {
             let buf = emu.heap_alloc(descr.len().max(2) as u64, "LocalAlloc")?;
-            api::mem_write(emu, buf, descr)?;
+            emu.mem_write(buf, descr)?;
             api::write_ptr(emu, ppszDataDescr, buf)?;
         }
         emu.set_last_error(windefs::ERROR_SUCCESS)?;

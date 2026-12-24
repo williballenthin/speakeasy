@@ -65,15 +65,15 @@ impl DnsApi {
             ts.pStringArray = address + (rec.sizeof() + ts.sizeof()) as u64;
             rec.wDataLength = size as u16;
 
-            api::mem_write(emu, address, &[rec.get_bytes(), ts.get_bytes()].concat())?;
-            api::mem_write(emu, ts.pStringArray, &text)?;
+            emu.mem_write(address, &[rec.get_bytes(), ts.get_bytes()].concat())?;
+            emu.mem_write(ts.pStringArray, &text)?;
             rr = Some(address);
         } else if let (DNS_TYPE_A, Some(ip)) = (wType, ip) {
             ctx.arg("wType").set_display("DNS_TYPE_A");
 
             let address = emu.mem_alloc(rec.sizeof() as u64 + 4, "api.DnsQuery._DnsRecord")?;
             rec.wDataLength = 4;
-            api::mem_write(emu, address, &[rec.get_bytes(), inet_aton(&ip)?.to_vec()].concat())?;
+            emu.mem_write(address, &[rec.get_bytes(), inet_aton(&ip)?.to_vec()].concat())?;
             rr = Some(address);
         }
 

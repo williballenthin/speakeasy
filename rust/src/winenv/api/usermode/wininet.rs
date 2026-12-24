@@ -147,7 +147,7 @@ pub(crate) fn read_response(
     let data = request.borrow_mut().read_response(u64::from(size as u32))?;
 
     if buffer != 0 {
-        api::mem_write(emu, buffer, &data)?;
+        emu.mem_write(buffer, &data)?;
     }
 
     if bytes_read != 0 {
@@ -182,7 +182,7 @@ pub(crate) fn write_header_text(
         emu.set_last_error(windefs::ERROR_INSUFFICIENT_BUFFER)?;
         return Ok(false);
     }
-    api::mem_write(emu, buffer, &out)?;
+    emu.mem_write(buffer, &out)?;
     api::write_dword(emu, buffer_length, out_len as u32)?;
     Ok(true)
 }

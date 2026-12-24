@@ -396,7 +396,7 @@ impl FileManager {
     }
 
     /// Get the size of a new view of a mapping, or the NTSTATUS of an invalid range. The size 0 gives the rest of the
-    /// section. The size of an image view is not checked.
+    /// section. The range of an image view is not checked, because the emulated file can be empty.
     pub fn get_view_size(
         mapping: &Shared<FileMap>,
         offset: u64,
@@ -412,10 +412,11 @@ impl FileManager {
             None => mapping.size.checked_next_multiple_of(PAGE_SIZE).unwrap_or(mapping.size),
         };
         let is_image = mapping.prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
-        if offset >= end || size > end - offset && !is_image {
+        let rest = end.saturating_sub(offset);
+        if !is_image && (rest == 0 || size > rest) {
             return Ok(Err(ddk::STATUS_INVALID_VIEW_SIZE));
         }
-        Ok(Ok(if size != 0 { size } else { end - offset }))
+        Ok(Ok(if size != 0 { size } else { rest }))
     }
 
     /// Get the paths of the configured files, then the paths of the configured modules.

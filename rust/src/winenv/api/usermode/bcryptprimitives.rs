@@ -1,11 +1,7 @@
 //! The API handlers of bcryptprimitives.dll.
 use speakeasy_macros::api_handler;
 
-use crate::{
-    errors::Result,
-    windows::winemu::WindowsEmulator,
-    winenv::api::api::{self, ApiContext},
-};
+use crate::{errors::Result, windows::winemu::WindowsEmulator, winenv::api::api::ApiContext};
 
 pub struct Bcryptprimitives;
 
@@ -16,7 +12,7 @@ impl Bcryptprimitives {
     fn ProcessPrng(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[pbData, cbData] = argv else { unreachable!() };
         let data = emu.rng.randbytes(cbData)?;
-        api::mem_write(emu, pbData, &data)?;
+        emu.mem_write(pbData, &data)?;
         Ok(1)
     }
 }

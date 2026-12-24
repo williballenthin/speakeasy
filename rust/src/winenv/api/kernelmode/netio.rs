@@ -131,12 +131,12 @@ impl Netio {
                     emu.mem_alloc(prov_disp.sizeof() as u64, "api.struct.WSK_PROVIDER_DISPATCH")?;
                 wpn.Dispatch = wpd_addr;
 
-                api::mem_write(emu, wpd_addr, &prov_disp.get_bytes())?;
+                emu.mem_write(wpd_addr, &prov_disp.get_bytes())?;
                 get_state::<NetioState>(emu).provider_npi = Some(wpn.clone());
                 wpn
             }
         };
-        api::mem_write(emu, WskProviderNpi, &provider_npi.get_bytes())?;
+        emu.mem_write(WskProviderNpi, &provider_npi.get_bytes())?;
 
         Ok(ddk::STATUS_SUCCESS)
     }

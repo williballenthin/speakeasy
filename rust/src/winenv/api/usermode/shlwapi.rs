@@ -366,7 +366,7 @@ impl Shlwapi {
         let &[pszPath] = argv else { unreachable!() };
         let s = read_string_arg(emu, ctx, "pszPath", pszPath)?;
         let mod_name = format!("{}\0", winpath::basename(&s));
-        api::mem_write(emu, pszPath, &api::encode_string(&mod_name, ctx.get_char_width())?)
+        emu.mem_write(pszPath, &api::encode_string(&mod_name, ctx.get_char_width())?)
     }
 
     #[apihook("wvnsprintfA", argc = 4)]

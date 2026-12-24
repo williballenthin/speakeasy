@@ -56,7 +56,7 @@ pub fn write_dll_version(
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&version.to_le_bytes());
     }
-    api::mem_write(emu, pdvi.wrapping_add(4), &data)?;
+    emu.mem_write(pdvi.wrapping_add(4), &data)?;
     Ok(windefs::S_OK)
 }
 
@@ -194,7 +194,7 @@ fn new_pidl(emu: &mut WindowsEmulator, path: &str) -> Result<u64> {
     let mut data = size.to_le_bytes().to_vec();
     data.extend_from_slice(&item);
     data.extend_from_slice(&[0, 0]);
-    api::mem_write(emu, pidl, &data)?;
+    emu.mem_write(pidl, &data)?;
     get_state::<Shell32State>(emu).pidls.insert(pidl, path.to_owned());
     Ok(pidl)
 }
@@ -317,7 +317,7 @@ impl Shell32 {
         {
             sei.handle = emu.get_object_handle(&process.into()).unwrap_or(0);
         }
-        api::mem_write(emu, pExecInfo, &sei.get_bytes())?;
+        emu.mem_write(pExecInfo, &sei.get_bytes())?;
 
         Ok(rv > 32)
     }
@@ -363,7 +363,7 @@ impl Shell32 {
         for (i, arg) in split.iter().enumerate() {
             api::write_ptr(emu, buf + (i * ptrsize) as u64, strs)?;
             let data = api::encode_string(&format!("{arg}\0"), cw)?;
-            api::mem_write(emu, strs, &data)?;
+            emu.mem_write(strs, &data)?;
             strs += data.len() as u64;
         }
 
@@ -463,7 +463,7 @@ impl Shell32 {
         if let Some(folder) = &folder {
             let path = encode_utf16(&format!("{folder}\0"));
             ptr = emu.mem_alloc(path.len() as u64, "api.SHGetKnownFolderPath")?;
-            api::mem_write(emu, ptr, &path)?;
+            emu.mem_write(ptr, &path)?;
         }
         if ppszPath != 0 {
             api::write_ptr(emu, ppszPath, ptr)?;

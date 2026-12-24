@@ -272,7 +272,7 @@ fn write_value_data(
     if output.len() as u64 > size {
         return Ok(windefs::ERROR_MORE_DATA);
     }
-    api::mem_write(emu, lpData, &output)?;
+    emu.mem_write(lpData, &output)?;
     Ok(windefs::ERROR_SUCCESS)
 }
 
@@ -364,7 +364,7 @@ fn write_crypt_data(emu: &mut WindowsEmulator, value: &[u8], pbData: u64, pdwDat
     if (size as usize) < value.len() {
         return fail(emu, windefs::ERROR_MORE_DATA);
     }
-    api::mem_write(emu, pbData, value)?;
+    emu.mem_write(pbData, value)?;
     Ok(1)
 }
 
@@ -684,7 +684,7 @@ impl AdvApi32 {
             }
         }
         if lpftLastWriteTime != 0 {
-            api::mem_write(emu, lpftLastWriteTime, &[0; 8])?;
+            emu.mem_write(lpftLastWriteTime, &[0; 8])?;
         }
 
         Ok(windefs::ERROR_SUCCESS)
@@ -912,7 +912,7 @@ impl AdvApi32 {
                 0,
                 0,
             ];
-            api::mem_write(emu, lpServiceStatus, &pack_u32(&service_status))?;
+            emu.mem_write(lpServiceStatus, &pack_u32(&service_status))?;
         }
 
         succeed(emu)
@@ -942,7 +942,7 @@ impl AdvApi32 {
         let mut buf = pack_u32(&[0x10, 0x2, 0x1]);
         buf.resize(required, 0);
 
-        api::mem_write(emu, lpServiceConfig, &buf)?;
+        emu.mem_write(lpServiceConfig, &buf)?;
         succeed(emu)
     }
 
@@ -1007,7 +1007,7 @@ impl AdvApi32 {
             return Ok(false);
         }
         let data = emu.rng.randbytes(RandomBufferLength)?;
-        api::mem_write(emu, RandomBuffer, &data)?;
+        emu.mem_write(RandomBuffer, &data)?;
         Ok(true)
     }
 
@@ -1041,7 +1041,7 @@ impl AdvApi32 {
             return Ok(false);
         }
         let data = emu.rng.randbytes(dwLen)?;
-        api::mem_write(emu, pbBuffer, &data)?;
+        emu.mem_write(pbBuffer, &data)?;
         Ok(true)
     }
 
@@ -1064,7 +1064,7 @@ impl AdvApi32 {
         for subauthority in &subauthorities[..nSubAuthorityCount.into()] {
             data.extend((*subauthority as u32).to_le_bytes());
         }
-        api::mem_write(emu, sid, &data)?;
+        emu.mem_write(sid, &data)?;
         api::write_ptr(emu, pSid, sid)?;
         Ok(true)
     }
@@ -1079,7 +1079,7 @@ impl AdvApi32 {
             return Ok(false);
         }
         let data = read_sid_header(emu, nSubAuthorityCount, pIdentifierAuthority)?;
-        api::mem_write(emu, Sid, &data)?;
+        emu.mem_write(Sid, &data)?;
         Ok(true)
     }
 
@@ -1118,7 +1118,7 @@ impl AdvApi32 {
             return fail(emu, windefs::ERROR_INSUFFICIENT_BUFFER);
         }
         let data = emu.mem_read(pSourceSid, size as usize)?;
-        api::mem_write(emu, pDestinationSid, &data)?;
+        emu.mem_write(pDestinationSid, &data)?;
         Ok(1)
     }
 
@@ -1192,7 +1192,7 @@ impl AdvApi32 {
             field.resize(length * cw, 0);
             out.extend(field);
         }
-        api::mem_write(emu, lpHwProfileInfo, &out)?;
+        emu.mem_write(lpHwProfileInfo, &out)?;
         succeed(emu)
     }
 
@@ -1362,7 +1362,7 @@ impl AdvApi32 {
             return fail(emu, windefs::ERROR_INSUFFICIENT_BUFFER);
         }
 
-        api::mem_write(emu, Sid, &sid)?;
+        emu.mem_write(Sid, &sid)?;
 
         emu.write_mem_string(&domain, ReferencedDomainName, cw)?;
         api::write_dword(emu, cchReferencedDomainName, domain_length)?;
@@ -1483,7 +1483,7 @@ impl AdvApi32 {
         info.dwProcessId = process.borrow().pid();
         info.dwThreadId = thread.borrow().tid;
 
-        api::mem_write(emu, lpProcessInformation, &info.get_bytes())?;
+        emu.mem_write(lpProcessInformation, &info.get_bytes())?;
 
         api::record_process_event(emu, &process, EventType::ProcessCreate, ProcessEventDetails::default())?;
         Ok(1)
@@ -1559,7 +1559,7 @@ impl AdvApi32 {
         let mut data = vec![0; 8];
         data.extend(pack_u32(&MD5_INITIAL_STATE));
         data.resize(data.len() + 80, 0);
-        api::mem_write(emu, context, &data)
+        emu.mem_write(context, &data)
     }
 
     // void MD5Update(MD5_CTX *context, const unsigned char *input, unsigned int inlen);
@@ -1576,7 +1576,7 @@ impl AdvApi32 {
         pending.extend(&block);
         let partial = &pending[pending.len() - pending.len() % 64..];
         api::write_qword(emu, context, bits.wrapping_add(inlen.wrapping_mul(8)))?;
-        api::mem_write(emu, buffer, partial)
+        emu.mem_write(buffer, partial)
     }
 
     // void MD5Final(MD5_CTX *context);
@@ -1585,8 +1585,8 @@ impl AdvApi32 {
     fn MD5Final(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let context = argv[0];
         let digest = with_md5_context(emu, context, |md5| md5.digest());
-        api::mem_write(emu, context.wrapping_add(8), &digest)?;
-        api::mem_write(emu, context.wrapping_add(88), &digest)?;
+        emu.mem_write(context.wrapping_add(8), &digest)?;
+        emu.mem_write(context.wrapping_add(88), &digest)?;
         state::get_state::<AdvApi32State>(emu).md5_contexts.remove(&context);
         Ok(())
     }
@@ -1758,7 +1758,7 @@ impl AdvApi32 {
         }
         ctx.arg("pbData").set_display(BASE64_STANDARD.encode(&data));
         if !out.is_empty() {
-            api::mem_write(emu, pbData, &out)?;
+            emu.mem_write(pbData, &out)?;
         }
         api::write_dword(emu, pdwDataLen, out.len() as u32)?;
         Ok(1)
@@ -1788,7 +1788,7 @@ impl AdvApi32 {
         }
         ctx.arg("pbData").set_display(BASE64_STANDARD.encode(&out));
         if !out.is_empty() {
-            api::mem_write(emu, pbData, &out)?;
+            emu.mem_write(pbData, &out)?;
         }
         api::write_dword(emu, pdwDataLen, out.len() as u32)?;
         Ok(1)
@@ -1890,14 +1890,14 @@ impl AdvApi32 {
         for (index, (texts, service_type, state)) in services[..count].iter().enumerate() {
             let mut entry = Vec::with_capacity(entry_size);
             for text in texts {
-                api::mem_write(emu, strings, text)?;
+                emu.mem_write(strings, text)?;
                 entry.extend(&strings.to_le_bytes()[..ptr_size]);
                 strings = strings.wrapping_add(text.len() as u64);
             }
             let accepted = if is_running(*state) { adv32defs::SERVICE_ACCEPT_STOP } else { 0 };
             entry.extend(pack_u32(&[*service_type, *state, accepted, 0, 0, 0, 0]));
             entry.resize(entry_size, 0);
-            api::mem_write(emu, lpServices.wrapping_add((index * entry_size) as u64), &entry)?;
+            emu.mem_write(lpServices.wrapping_add((index * entry_size) as u64), &entry)?;
         }
 
         let needed: u64 = sizes[count..].iter().sum();

@@ -185,7 +185,7 @@ impl Ndis {
 
         let total = Size.saturating_add(go.sizeof() as u64);
         let ptr = emu.mem_alloc(total, &format!("api.struct.NDIS_GENERIC_OBJECT.{stag}"))?;
-        api::mem_write(emu, ptr, &go.get_bytes())?;
+        emu.mem_write(ptr, &go.get_bytes())?;
 
         Ok(ptr)
     }
@@ -221,11 +221,11 @@ impl Ndis {
             let nb_ptr = emu.mem_alloc(net_buf.sizeof() as u64, "api.struct.NET_BUFFER")?;
             nbl.FirstNetBuffer = nb_ptr;
 
-            api::mem_write(emu, nb_ptr, &net_buf.get_bytes())?;
+            emu.mem_write(nb_ptr, &net_buf.get_bytes())?;
         }
 
         let nbl_ptr = emu.mem_alloc(nbl.sizeof() as u64, "api.struct.NET_BUFFER_LIST")?;
-        api::mem_write(emu, nbl_ptr, &nbl.get_bytes())?;
+        emu.mem_write(nbl_ptr, &nbl.get_bytes())?;
 
         Ok(nbl_ptr)
     }

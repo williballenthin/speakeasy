@@ -61,7 +61,7 @@ fn write_name(
     let length = truncated.chars().count() as u64;
     truncated.push('\0');
     let output = api::encode_string(&truncated, ctx.get_char_width())?;
-    api::mem_write(emu, buffer, &output)?;
+    emu.mem_write(buffer, &output)?;
     Ok(length)
 }
 
@@ -184,7 +184,7 @@ impl Psapi {
         };
         let info: Vec<u8> =
             fields.iter().flat_map(|value| value.to_le_bytes().into_iter().take(ptr_size)).collect();
-        api::mem_write(emu, lpmodinfo, &info)?;
+        emu.mem_write(lpmodinfo, &info)?;
         Ok(1)
     }
 

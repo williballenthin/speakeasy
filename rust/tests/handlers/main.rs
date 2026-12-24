@@ -238,6 +238,31 @@ fn a_view_has_a_valid_range_of_its_section() {
 }
 
 #[test]
+fn an_image_view_can_be_larger_than_its_file() {
+    const CREATE_ALWAYS: u32 = 2;
+    const SEC_IMAGE: u32 = 0x100_0000;
+    let map = |section: u32| {
+        run_steps(json!([
+            ["alloc", "name", encode_text("C:\\empty.dll")],
+            ["alloc", "section", "00000000"],
+            ["alloc", "base", "00000000"],
+            ["alloc", "size", "00100000"],
+            ["call", "f", "kernel32!CreateFileA", ["name", 0xc000_0000_u32, 0, 0, CREATE_ALWAYS, 0, 0]],
+            ["call", "s", "ntdll!NtCreateSection", ["section", 4, 0, 0, 2, SEC_IMAGE, "f"]],
+            [
+                "call",
+                "v",
+                "ntdll!NtMapViewOfSection",
+                [section, 0xffff_ffff_u32, "base", 0, 0, 0, "size", 1, 0, 4]
+            ],
+        ]))
+    };
+    let section = map(0)[1]["memory"]["section"].as_str().unwrap().to_owned();
+    let section = u32::from_str_radix(&section, 16).unwrap().swap_bytes();
+    assert_eq!(map(section)[2]["return"], 0);
+}
+
+#[test]
 fn a_service_exists_from_its_creation_to_its_deletion() {
     let results = run_steps(json!([
         ["alloc", "name", encode_text("svc")],

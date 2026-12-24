@@ -116,7 +116,7 @@ pub fn read_struct<T: EmuStruct>(emu: &mut WindowsEmulator, mut object: T, addre
 }
 
 pub fn write_struct(emu: &mut WindowsEmulator, address: u64, object: &impl EmuStruct) -> Result<()> {
-    api::mem_write(emu, address, &object.get_bytes())
+    emu.mem_write(address, &object.get_bytes())
 }
 
 /// Write a struct that was read from `address`, and keep the padding between its fields.
@@ -128,7 +128,7 @@ fn update_struct<T: EmuStruct>(emu: &mut WindowsEmulator, address: u64, object: 
     for ((byte, mask), old) in data.iter_mut().zip(mask.get_bytes()).zip(old) {
         *byte |= old & !mask;
     }
-    api::mem_write(emu, address, &data)
+    emu.mem_write(address, &data)
 }
 
 /// Get a value for a comparison with 32-bit constants. A larger value is equal to none of them.
@@ -179,10 +179,10 @@ fn append_to_unicode_string(emu: &mut WindowsEmulator, dest_addr: u64, data: &[u
     if length > dest.MaximumLength.into() {
         return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
     }
-    api::mem_write(emu, dest.Buffer.wrapping_add(dest.Length.into()), data)?;
+    emu.mem_write(dest.Buffer.wrapping_add(dest.Length.into()), data)?;
     dest.Length = length as u16;
     if length + 2 <= dest.MaximumLength.into() {
-        api::mem_write(emu, dest.Buffer.wrapping_add(length as u64), &[0, 0])?;
+        emu.mem_write(dest.Buffer.wrapping_add(length as u64), &[0, 0])?;
     }
     update_struct(emu, dest_addr, &dest)?;
     Ok(ddk::STATUS_SUCCESS)
@@ -213,7 +213,7 @@ fn write_secure_counted_string(
         let string: String = string.chars().take(limit as usize).collect();
         api::write_string(emu, &string, buf)?;
     } else {
-        api::mem_write(emu, buf, &[0])?;
+        emu.mem_write(buf, &[0])?;
     }
     Ok(-1)
 }
@@ -378,7 +378,7 @@ fn write_process_info(
     if length != size as u64 {
         return Ok(ddk::STATUS_INFO_LENGTH_MISMATCH);
     }
-    api::mem_write(emu, address, &value.to_le_bytes()[..size])?;
+    emu.mem_write(address, &value.to_le_bytes()[..size])?;
     if return_length != 0 {
         api::write_dword(emu, return_length, size as u32)?;
     }
@@ -412,7 +412,7 @@ fn write_io_status(emu: &mut WindowsEmulator, address: u64, status: u32, informa
         return Ok(());
     }
     let data = [emu.pack_ptr(status.into())?, emu.pack_ptr(information)?].concat();
-    api::mem_write(emu, address, &data)
+    emu.mem_write(address, &data)
 }
 
 pub struct Ntoskrnl;
@@ -535,7 +535,7 @@ impl Ntoskrnl {
 
         if nts == ddk::STATUS_SUCCESS {
             us.Length = size as u16;
-            api::mem_write(emu, us.Buffer, &encode_utf16(&ansi_str))?;
+            emu.mem_write(us.Buffer, &encode_utf16(&ansi_str))?;
             update_struct(emu, DestinationString, &us)?;
         }
 
@@ -608,7 +608,7 @@ impl Ntoskrnl {
                 data.extend([0, 0]);
             }
             dest.Buffer = emu.mem_alloc(data.len() as u64, "api.struct.UNICODE_STRING")?;
-            api::mem_write(emu, dest.Buffer, &data)?;
+            emu.mem_write(dest.Buffer, &data)?;
             dest.Length = src.Length;
             dest.MaximumLength = data.len() as u16;
         }
@@ -855,20 +855,20 @@ impl Ntoskrnl {
                     return Ok(ddk::STATUS_INFO_LENGTH_MISMATCH);
                 }
                 size = SystemInformationLength;
-                api::mem_write(emu, SystemInformation, &tod.get_bytes()[..size as usize])?;
+                emu.mem_write(SystemInformation, &tod.get_bytes()[..size as usize])?;
                 nts = ddk::STATUS_SUCCESS;
             }
             class::SystemKernelDebuggerInformation => {
                 if SystemInformation != 0 && SystemInformationLength >= 2 {
                     size = 2;
-                    api::mem_write(emu, SystemInformation, &[0, 1])?;
+                    emu.mem_write(SystemInformation, &[0, 1])?;
                     nts = ddk::STATUS_SUCCESS;
                 }
             }
             class::SystemCodeIntegrityInformation => {
                 if SystemInformation != 0 && SystemInformationLength >= 8 {
                     // The Length and the CodeIntegrityOptions
-                    api::mem_write(emu, SystemInformation, &[8, 0, 0, 0, 1, 0, 0, 0])?;
+                    emu.mem_write(SystemInformation, &[8, 0, 0, 0, 1, 0, 0, 0])?;
                     nts = ddk::STATUS_SUCCESS;
                 }
             }
@@ -880,7 +880,7 @@ impl Ntoskrnl {
                 if size <= SystemInformationLength {
                     let mut buf_ptr = SystemInformation;
                     for entry in data {
-                        api::mem_write(emu, buf_ptr, &entry)?;
+                        emu.mem_write(buf_ptr, &entry)?;
                         buf_ptr = buf_ptr.wrapping_add(entry.len() as u64);
                     }
                     nts = ddk::STATUS_SUCCESS;
@@ -1040,7 +1040,7 @@ impl Ntoskrnl {
     pub fn RtlMoveMemory(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[Destination, Source, Length] = argv else { unreachable!() };
         let data = emu.mem_read(Source, Length as usize)?;
-        api::mem_write(emu, Destination, &data)
+        emu.mem_write(Destination, &data)
     }
 
     // int _vsnprintf_s(char *buffer, size_t sizeOfBuffer, size_t count, const char *format, va_list argptr);
@@ -1100,7 +1100,7 @@ impl Ntoskrnl {
             let to_copy = src.Length.min(dest.MaximumLength);
             let data = emu.mem_read(src.Buffer, to_copy.into())?;
             ctx.arg("SourceString").set_display(decode_utf16(&data));
-            api::mem_write(emu, dest.Buffer, &data)?;
+            emu.mem_write(dest.Buffer, &data)?;
             dest.Length = to_copy;
         }
         update_struct(emu, DestinationString, &dest)
@@ -1447,7 +1447,7 @@ impl Ntoskrnl {
         let mut data = Vec::new();
         if Buffer != 0 && BaseAddress != 0 {
             data = emu.mem_read(Buffer, NumberOfBytesToWrite as usize)?;
-            api::mem_write(emu, BaseAddress, &data)?;
+            emu.mem_write(BaseAddress, &data)?;
             if NumberOfBytesWritten != 0 {
                 api::write_ptr(emu, NumberOfBytesWritten, data.len() as u64)?;
             }
@@ -1539,7 +1539,7 @@ impl Ntoskrnl {
         if size as usize != data.len() {
             data.truncate(ntos::RTL_OSVERSIONINFOW::new(emu.ptr_size).sizeof());
         }
-        api::mem_write(emu, VersionInformation, &data)?;
+        emu.mem_write(VersionInformation, &data)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -2089,7 +2089,7 @@ impl Ntoskrnl {
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
 
-        api::mem_write(emu, target, &compressed)?;
+        emu.mem_write(target, &compressed)?;
         api::write_dword(emu, FinalCompressedSize, compressed.len() as u32)?;
         Ok(ddk::STATUS_SUCCESS)
     }
@@ -2115,7 +2115,7 @@ impl Ntoskrnl {
         }
 
         api::write_dword(emu, FinalUncompressedSize, decompressed.len() as u32)?;
-        api::mem_write(emu, target, &decompressed)?;
+        emu.mem_write(target, &decompressed)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -2194,7 +2194,7 @@ impl Ntoskrnl {
             if OutputBufferLength < output.len() as u64 {
                 nts = ddk::STATUS_BUFFER_TOO_SMALL;
             } else {
-                api::mem_write(emu, OutputBuffer, &output)?;
+                emu.mem_write(OutputBuffer, &output)?;
             }
         }
         Ok(nts)
@@ -2289,7 +2289,7 @@ impl Ntoskrnl {
                     .map(|field: &u64| emu.pack_ptr(*field))
                     .collect::<Result<Vec<_>>>()?
                     .concat();
-                api::mem_write(emu, ProcessInformation, &data)?;
+                emu.mem_write(ProcessInformation, &data)?;
                 if ReturnLength != 0 {
                     api::write_dword(emu, ReturnLength, size as u32)?;
                 }
@@ -2409,7 +2409,7 @@ impl Ntoskrnl {
     fn KeAcquireSpinLock(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[_SpinLock, OldIrql] = argv else { unreachable!() };
         if OldIrql != 0 {
-            api::mem_write(emu, OldIrql, &[emu.kernel.irql as u8])?;
+            emu.mem_write(OldIrql, &[emu.kernel.irql as u8])?;
         }
         emu.kernel.irql = ddk::DISPATCH_LEVEL;
         Ok(())
@@ -2592,7 +2592,7 @@ impl Ntoskrnl {
         if length < header_size {
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
-        api::mem_write(emu, KeyValueInformation, &output[..output.len().min(length)])?;
+        emu.mem_write(KeyValueInformation, &output[..output.len().min(length)])?;
         Ok(if length < output.len() { ddk::STATUS_BUFFER_OVERFLOW } else { ddk::STATUS_SUCCESS })
     }
 
@@ -2858,7 +2858,7 @@ impl Ntoskrnl {
 
         seek_to_byte_offset(emu, &file, ByteOffset)?;
         let data = FileManager::read_file(emu, &file, length.into(), Buffer)?;
-        api::mem_write(emu, Buffer, &data)?;
+        emu.mem_write(Buffer, &data)?;
 
         let nts = if !data.is_empty() || length == 0 { ddk::STATUS_SUCCESS } else { ddk::STATUS_END_OF_FILE };
         write_io_status(emu, IoStatusBlock, nts, data.len() as u64)?;
@@ -3054,7 +3054,7 @@ impl Ntoskrnl {
             return Ok(ddk::STATUS_INVALID_HANDLE);
         };
         let context = emu.get_thread_context(Some(&thread))?;
-        api::mem_write(emu, ThreadContext, &context.get_bytes())?;
+        emu.mem_write(ThreadContext, &context.get_bytes())?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -3216,7 +3216,7 @@ impl Ntoskrnl {
                     Vec::new()
                 };
                 data.resize(size as usize, 0);
-                api::mem_write(emu, buffer, &data)?;
+                emu.mem_write(buffer, &data)?;
                 irp.object.AssociatedIrp = buffer;
                 irp.object.Flags = ddk::IRP_BUFFERED_IO | ddk::IRP_DEALLOCATE_BUFFER;
                 if is_buffered && OutputBufferLength != 0 {
@@ -3281,7 +3281,7 @@ impl Ntoskrnl {
     fn _wcsnset(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[str, c, count] = argv else { unreachable!() };
         let length = emu.mem_string_len(str, 2)?.min(count as usize);
-        api::mem_write(emu, str, &(c as u16).to_le_bytes().repeat(length))?;
+        emu.mem_write(str, &(c as u16).to_le_bytes().repeat(length))?;
         Ok(str)
     }
 

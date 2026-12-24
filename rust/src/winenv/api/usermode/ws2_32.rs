@@ -82,7 +82,7 @@ fn write_sockaddr(emu: &mut WindowsEmulator, name: u64, namelen: u64, host: &str
     sockaddr.sin_family = ADDRESS_FAMILY::AF_INET as u16;
     sockaddr.sin_addr = u32::from_le_bytes(inet_aton(host)?);
     sockaddr.sin_port = (port as u16).to_be();
-    api::mem_write(emu, name, &sockaddr.get_bytes())?;
+    emu.mem_write(name, &sockaddr.get_bytes())?;
     api::write_dword(emu, namelen, size)?;
     Ok(0)
 }
@@ -113,7 +113,7 @@ impl Ws2_32 {
         overwrite(&mut data.szDescription, b"WinSock 2.0");
         overwrite(&mut data.szSystemStatus, b"Running");
 
-        api::mem_write(emu, lpWSAData, &data.get_bytes())?;
+        emu.mem_write(lpWSAData, &data.get_bytes())?;
 
         Ok(windefs::ERROR_SUCCESS)
     }
@@ -230,7 +230,7 @@ impl Ws2_32 {
         if name == 0 || host.is_empty() || namelen < host.chars().count() as u64 + 1 {
             return Ok(-1);
         }
-        api::mem_write(emu, name, &encode_ansi(&format!("{host}\0")))?;
+        emu.mem_write(name, &encode_ansi(&format!("{host}\0")))?;
         Ok(0)
     }
 
@@ -258,11 +258,11 @@ impl Ws2_32 {
             // List contains one addr pointer and the NULL terminator
             let ptr_h_addr_list = emu.mem_alloc(ptr_size * 2, "api.struct.HOSTENT.h_addr_list")?;
             let ptr_h_addr_0 = emu.mem_alloc(hostent.h_length.into(), "api.struct.HOSTENT.h_addr_0")?;
-            api::mem_write(emu, ptr_h_addr_0, &inet_aton(&ip)?)?;
+            emu.mem_write(ptr_h_addr_0, &inet_aton(&ip)?)?;
             api::write_ptr(emu, ptr_h_addr_list, ptr_h_addr_0)?;
             hostent.h_addr_list = ptr_h_addr_list;
 
-            api::mem_write(emu, ptr_hostent, &hostent.get_bytes())?;
+            emu.mem_write(ptr_hostent, &hostent.get_bytes())?;
         }
 
         ctx.arg("name").set_display(host);
@@ -317,7 +317,7 @@ impl Ws2_32 {
         }
 
         if exceptfds != 0 {
-            api::mem_write(emu, exceptfds, &[0; 4])?;
+            emu.mem_write(exceptfds, &[0; 4])?;
         }
 
         Ok(fd_count)
@@ -339,7 +339,7 @@ impl Ws2_32 {
             sockaddr.sin_family = ADDRESS_FAMILY::AF_INET as u16;
             sockaddr.sin_addr = nip;
             sockaddr.sin_port = (port as u16).to_be();
-            api::mem_write(emu, addr, &sockaddr.get_bytes())?;
+            emu.mem_write(addr, &sockaddr.get_bytes())?;
         }
 
         let fd = new_sock.borrow().fd;
@@ -377,7 +377,7 @@ impl Ws2_32 {
             return Ok(*buf);
         }
         let buf = emu.mem_alloc(raddr.len() as u64 + 1, &format!("api.ws2_32.inet_ntoa.{raddr}"))?;
-        api::mem_write(emu, buf, format!("{raddr}\0").as_bytes())?;
+        emu.mem_write(buf, format!("{raddr}\0").as_bytes())?;
         get_state::<Ws2_32State>(emu).addr_bufs.insert(raddr, buf);
         Ok(buf)
     }
@@ -411,7 +411,7 @@ impl Ws2_32 {
             ctx.arg("pszAddrString").set_display(&ipv4_str);
             let Ok(address) = ipv4_str.parse::<Ipv4Addr>() else { return Ok(0) };
 
-            api::mem_write(emu, pAddrBuf, &address.octets())?;
+            emu.mem_write(pAddrBuf, &address.octets())?;
             return Ok(1);
         }
 
@@ -450,7 +450,7 @@ impl Ws2_32 {
         let Some(sock) = get_socket(emu, s)? else { return Ok(winsock::SOCKET_ERROR.into()) };
         let data = NetworkManager::recv(emu, &sock, u64::from(blen as u32), peek)?;
 
-        api::mem_write(emu, buf, &data)?;
+        emu.mem_write(buf, &data)?;
 
         Ok(data.len() as u64)
     }
@@ -481,7 +481,7 @@ impl Ws2_32 {
             return Ok(winsock::SOCKET_ERROR.into());
         }
 
-        api::mem_write(emu, buf, &data)?;
+        emu.mem_write(buf, &data)?;
         Ok(data.len() as u64)
     }
 
@@ -566,7 +566,7 @@ impl Ws2_32 {
         sockaddr_in.sin_port = port.to_be();
         sockaddr_in.sin_addr = u32::from_le_bytes(ip_bytes);
         let p_sockaddr = emu.mem_alloc(sockaddr_in.sizeof() as u64, "api.struct.sockaddr_in")?;
-        api::mem_write(emu, p_sockaddr, &sockaddr_in.get_bytes())?;
+        emu.mem_write(p_sockaddr, &sockaddr_in.get_bytes())?;
 
         // Populate addrinfo with sockaddr_in and pHints data
         let mut addrinfo = wstypes::addrinfo::new(emu.ptr_size);
@@ -579,7 +579,7 @@ impl Ws2_32 {
 
         // Populate ppResult with addrinfo
         let pResult = emu.mem_alloc(addrinfo.sizeof() as u64, "api.struct.addrinfo")?;
-        api::mem_write(emu, pResult, &addrinfo.get_bytes())?;
+        emu.mem_write(pResult, &addrinfo.get_bytes())?;
         api::write_ptr(emu, ppResult, pResult)?;
 
         Ok(0)

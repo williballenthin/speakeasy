@@ -20,7 +20,7 @@ use crate::{
 fn alloc_buffer(emu: &mut WindowsEmulator, data: &[u8]) -> Result<u64> {
     let address = emu.heap_alloc(data.len() as u64, "NetApiBufferAllocate")?;
     if address != 0 {
-        api::mem_write(emu, address, data)?;
+        emu.mem_write(address, data)?;
     }
     Ok(address)
 }
@@ -91,7 +91,7 @@ impl NetApi32 {
         wki.wki_computername = wki_addr + size as u64;
         wki.wki_langroup = wki.wki_computername + hostname.len() as u64;
         wki.wki_lanroot = wki.wki_langroup + domain.len() as u64;
-        api::mem_write(emu, wki_addr, &wki.get_bytes()[..size])?;
+        emu.mem_write(wki_addr, &wki.get_bytes()[..size])?;
         api::write_ptr(emu, bufptr, wki_addr)?;
 
         Ok(netapi32defs::NERR_Success)

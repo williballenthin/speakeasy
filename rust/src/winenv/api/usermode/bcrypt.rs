@@ -156,7 +156,7 @@ fn aes_crypt(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext, encrypt:
             let Some((text, digest)) = encrypt_gcm(&secret, nonce, &aad, &data) else {
                 return Ok(ddk::STATUS_INVALID_PARAMETER);
             };
-            api::mem_write(emu, tag, &digest[..tag_len as usize])?;
+            emu.mem_write(tag, &digest[..tag_len as usize])?;
             out = text;
         } else {
             let digest = emu.mem_read(tag, tag_len as usize)?;
@@ -202,12 +202,12 @@ fn aes_crypt(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext, encrypt:
             && is_cbc
             && pbIV != 0
         {
-            api::mem_write(emu, pbIV, &next_iv)?;
+            emu.mem_write(pbIV, &next_iv)?;
         }
     }
 
     if !out.is_empty() {
-        api::mem_write(emu, pbOutput, &out)?;
+        emu.mem_write(pbOutput, &out)?;
     }
     if !encrypt {
         ctx.arg("pbOutput").set_display(BASE64_STANDARD.encode(&out));
@@ -351,7 +351,7 @@ impl Bcrypt {
         if (cbOutput as u32 as usize) < value.len() {
             return Ok(ddk::STATUS_BUFFER_TOO_SMALL);
         }
-        api::mem_write(emu, pbOutput, &value)?;
+        emu.mem_write(pbOutput, &value)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -486,7 +486,7 @@ impl Bcrypt {
             return Ok(ddk::STATUS_INVALID_PARAMETER);
         }
         let digest = hash.borrow_mut().finish();
-        api::mem_write(emu, pbOutput, &digest)?;
+        emu.mem_write(pbOutput, &digest)?;
         ctx.arg("pbOutput").set_display(to_hex(&digest));
         Ok(ddk::STATUS_SUCCESS)
     }
@@ -517,7 +517,7 @@ impl Bcrypt {
         }
         hasher.update(&read_data(emu, pbInput, cbInput as u32)?);
         let digest = hasher.digest();
-        api::mem_write(emu, pbOutput, &digest)?;
+        emu.mem_write(pbOutput, &digest)?;
         ctx.arg("pbOutput").set_display(to_hex(&digest));
         Ok(ddk::STATUS_SUCCESS)
     }
@@ -542,7 +542,7 @@ impl Bcrypt {
             return Ok(ddk::STATUS_INVALID_PARAMETER);
         }
         let data = emu.rng.randbytes(cbBuffer.into())?;
-        api::mem_write(emu, pbBuffer, &data)?;
+        emu.mem_write(pbBuffer, &data)?;
         Ok(ddk::STATUS_SUCCESS)
     }
 }

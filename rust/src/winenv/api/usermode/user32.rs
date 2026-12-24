@@ -316,7 +316,7 @@ fn emit_synthetic_keyboard_hook_event(emu: &mut WindowsEmulator) -> Result<Optio
     kbd.vkCode = vkey;
 
     let kbd_ptr = emu.mem_alloc(kbd.sizeof() as u64, "api.user32.kbdllhook")?;
-    api::mem_write(emu, kbd_ptr, &kbd.get_bytes())?;
+    emu.mem_write(kbd_ptr, &kbd.get_bytes())?;
 
     api::setup_callback(emu, hook.function, &[0, wparam.into(), kbd_ptr])?;
     Ok(Some((wparam, vkey)))
@@ -491,7 +491,7 @@ fn write_message(emu: &mut WindowsEmulator, address: u64, message: &ThreadMessag
     msg.message = message.message;
     msg.wParam = message.w_param;
     msg.lParam = message.l_param;
-    api::mem_write(emu, address, &msg.get_bytes())
+    emu.mem_write(address, &msg.get_bytes())
 }
 
 /// Keep the columns of a list-view control as comctl32 does for the LVM_*COLUMN* messages.
@@ -543,7 +543,7 @@ fn send_list_view_column_message(
             if col.mask & u32defs::LVCF_SUBITEM != 0 {
                 col.iSubItem = column.sub_item;
             }
-            api::mem_write(emu, lparam, &col.get_bytes())?;
+            emu.mem_write(lparam, &col.get_bytes())?;
             if col.mask & u32defs::LVCF_TEXT != 0 && col.pszText != 0 && col.cchTextMax > 0 {
                 let width = if msg == u32defs::LVM_GETCOLUMNA { 1 } else { 2 };
                 let text = truncate(&column.text, col.cchTextMax as u64 - 1);
@@ -715,7 +715,7 @@ fn change_buffer_case(
     let width = ctx.get_char_width();
     let raw = emu.mem_read(lpsz, (count as usize).saturating_mul(width))?;
     ctx.arg("lpsz").set_display(api::decode_string(&raw, width)?.replace('\0', ""));
-    api::mem_write(emu, lpsz, &map_char_case(&raw, width, upper))
+    emu.mem_write(lpsz, &map_char_case(&raw, width, upper))
 }
 
 /// Change the case of a string in place, or of the character that `lpsz` holds.
@@ -730,7 +730,7 @@ fn change_case(emu: &mut WindowsEmulator, ctx: &ApiContext, lpsz: u64, upper: bo
     }
     let length = emu.mem_string_len(lpsz, width)?;
     let raw = emu.mem_read(lpsz, length * width)?;
-    api::mem_write(emu, lpsz, &map_char_case(&raw, width, upper))?;
+    emu.mem_write(lpsz, &map_char_case(&raw, width, upper))?;
     Ok(lpsz)
 }
 
@@ -1004,7 +1004,7 @@ impl User32 {
         let mut pt = windef::POINT::new(emu.ptr_size);
         pt.x = SCREEN_WIDTH / 2;
         pt.y = SCREEN_HEIGHT / 2;
-        api::mem_write(emu, lpPoint, &pt.get_bytes())?;
+        emu.mem_write(lpPoint, &pt.get_bytes())?;
         Ok(true)
     }
 
@@ -1596,7 +1596,7 @@ impl User32 {
             let mut uoi = u32defs::USEROBJECTFLAGS::new(emu.ptr_size);
             uoi.fInherit = 1;
             uoi.dwFlags = 1;
-            api::mem_write(emu, pvInfo, &uoi.get_bytes())?;
+            emu.mem_write(pvInfo, &uoi.get_bytes())?;
         }
         Ok(true)
     }
@@ -1639,7 +1639,7 @@ impl User32 {
             let hnd = emu.handle_allocator.allocate_handle();
             let mut entry = hnd.to_le_bytes()[..ptr_size].to_vec();
             entry.extend_from_slice(&u64::from(dev_type).to_le_bytes()[..ptr_size]);
-            api::mem_write(emu, pRawInputDeviceList.wrapping_add((i * 2 * ptr_size) as u64), &entry)?;
+            emu.mem_write(pRawInputDeviceList.wrapping_add((i * 2 * ptr_size) as u64), &entry)?;
         }
         Ok(num_devices)
     }
@@ -1652,7 +1652,7 @@ impl User32 {
     #[apihook("GetCaretPos", argc = 1)]
     fn GetCaretPos(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let point = windef::POINT::new(emu.ptr_size);
-        api::mem_write(emu, argv[0], &point.get_bytes())?;
+        emu.mem_write(argv[0], &point.get_bytes())?;
         Ok(1)
     }
 
@@ -1662,7 +1662,7 @@ impl User32 {
         let &[_hMonitor, lpmi] = argv else { unreachable!() };
         let mut mi = windef::MONITORINFO::new(emu.ptr_size);
         emu.mem_cast(&mut mi, lpmi)?;
-        api::mem_write(emu, lpmi, &mi.get_bytes())?;
+        emu.mem_write(lpmi, &mi.get_bytes())?;
         Ok(1)
     }
 
@@ -1888,7 +1888,7 @@ impl User32 {
             }
         }
         let lprcMonitor = emu.mem_alloc(rect.sizeof() as u64, "api.enum_display_monitors.rect")?;
-        api::mem_write(emu, lprcMonitor, &rect.get_bytes())?;
+        emu.mem_write(lprcMonitor, &rect.get_bytes())?;
         let _memory = co.free_on_exit(&[lprcMonitor]);
         let rv = co.guest_call(lpfnEnum, &[PRIMARY_MONITOR, hdc, lprcMonitor, dwData]).await as u32;
         Ok(rv != 0)
@@ -1921,7 +1921,7 @@ impl User32 {
         overwrite(&mut dd.DeviceID, &api::encode_string(device.id, cw)?);
         overwrite(&mut dd.DeviceKey, &api::encode_string(device.key, cw)?);
         let data = dd.get_bytes();
-        api::mem_write(emu, lpDisplayDevice, &data[..data.len().min(cb as usize)])?;
+        emu.mem_write(lpDisplayDevice, &data[..data.len().min(cb as usize)])?;
         Ok(true)
     }
 

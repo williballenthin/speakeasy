@@ -100,7 +100,7 @@ pub fn co_task_mem_realloc(emu: &mut WindowsEmulator, address: u64, size: u64) -
             return Ok(0);
         };
         let data = emu.mem_read(address, old.min(size) as usize)?;
-        api::mem_write(emu, new, &data)?;
+        emu.mem_write(new, &data)?;
         api::heap_free(emu, address)?;
     }
     Ok(new)
@@ -200,7 +200,7 @@ impl Ole32 {
         let u = encode_utf16(&(u + "\0"));
 
         let ptr = emu.mem_alloc(u.len() as u64, "api.StringFromCLSID")?;
-        api::mem_write(emu, ptr, &u)?;
+        emu.mem_write(ptr, &u)?;
 
         if lplpsz != 0 {
             api::write_ptr(emu, lplpsz, ptr)?;
@@ -217,11 +217,11 @@ impl Ole32 {
         }
         let progid = api::read_wide_string(emu, lpszProgID)?;
         let Some(clsid) = get_value(comdefs::PROGID_CLSIDS, &*progid.to_lowercase()) else {
-            api::mem_write(emu, lpclsid, &[0; 16])?;
+            emu.mem_write(lpclsid, &[0; 16])?;
             return Ok(comdefs::CO_E_CLASSSTRING);
         };
 
-        api::mem_write(emu, lpclsid, &get_guid_bytes(clsid))?;
+        emu.mem_write(lpclsid, &get_guid_bytes(clsid))?;
         ctx.arg("lpclsid").set_display(clsid);
         Ok(windefs::S_OK)
     }
@@ -271,7 +271,7 @@ impl Ole32 {
             return Ok(windefs::E_INVALIDARG);
         }
         let guid = swap_uuid_byte_order(emu.rng.uuid4()?);
-        api::mem_write(emu, pguid, &guid)?;
+        emu.mem_write(pguid, &guid)?;
         Ok(windefs::S_OK)
     }
 }

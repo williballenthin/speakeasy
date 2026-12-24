@@ -512,7 +512,7 @@ fn write_process_entry(
     pe.th32ParentProcessID = get_parent_pid(emu, proc);
     pe.pcPriClassBase = 8;
     set_text(&mut pe.szExeFile, &proc.borrow().image, cw)?;
-    api::mem_write(emu, pe32, &pe.get_bytes())
+    emu.mem_write(pe32, &pe.get_bytes())
 }
 
 /// Get the next object of a snapshot list, or the first object for a call that restarts the enumeration.
@@ -561,7 +561,7 @@ fn enum_thread(emu: &mut WindowsEmulator, argv: &[u64], restart: bool) -> Result
     emu.mem_cast(&mut te, lpte)?;
     te.th32ThreadID = thread.borrow().tid;
     te.th32OwnerProcessID = snap.borrow().pid;
-    api::mem_write(emu, lpte, &te.get_bytes())?;
+    emu.mem_write(lpte, &te.get_bytes())?;
     Ok(true)
 }
 
@@ -591,7 +591,7 @@ fn write_module_entry(
         let range = field.offset..field.offset + field.size;
         data[range.clone()].copy_from_slice(&bytes[range]);
     }
-    api::mem_write(emu, mod32, &data)
+    emu.mem_write(mod32, &data)
 }
 
 fn enum_module(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext, restart: bool) -> Result<bool> {
@@ -730,7 +730,7 @@ fn shift_system_time(emu: &mut WindowsEmulator, tzi: u64, src: u64, dst: u64, si
         fail!(emu, ERROR_INVALID_PARAMETER, 0);
     };
     let out = get_system_time_struct(emu, &time);
-    api::mem_write(emu, dst, &out.get_bytes())?;
+    emu.mem_write(dst, &out.get_bytes())?;
     Ok(1)
 }
 
@@ -822,7 +822,7 @@ fn reallocate(emu: &mut WindowsEmulator, block: u64, size: u64, heap: &str) -> R
     let data = emu.mem_read(block, map_size.min(size) as usize)?;
     let new_buf = emu.heap_alloc(size, heap)?;
     if new_buf != 0 {
-        api::mem_write(emu, new_buf, &data)?;
+        emu.mem_write(new_buf, &data)?;
     }
     Ok(new_buf)
 }
@@ -914,7 +914,7 @@ fn map_locale_string(
         fail!(emu, ERROR_INSUFFICIENT_BUFFER, 0);
     }
     let data = emu.mem_read(lpSrcStr, cchSrc.saturating_mul(cw as u64) as usize)?;
-    api::mem_write(emu, lpDestStr, &data)?;
+    emu.mem_write(lpDestStr, &data)?;
     Ok(cchSrc)
 }
 
@@ -1118,7 +1118,7 @@ fn write_find_data(
     find_data.dwFileAttributes =
         if is_dir { windefs::FILE_ATTRIBUTE_DIRECTORY } else { windefs::FILE_ATTRIBUTE_NORMAL };
     set_text(&mut find_data.cFileName, name, cw)?;
-    api::mem_write(emu, lpFindFileData, &find_data.get_bytes())
+    emu.mem_write(lpFindFileData, &find_data.get_bytes())
 }
 
 /// Get the context of a thread that does not run, or the CPU context for a thread that has none.
@@ -1214,7 +1214,7 @@ async fn enum_resources(
                 let data = encode_terminated(&name, cw)?;
                 let emu = co.emu();
                 let buf = emu.mem_alloc(data.len() as u64, "api.enum_resource")?;
-                api::mem_write(emu, buf, &data)?;
+                emu.mem_write(buf, &data)?;
                 (buf, buf)
             }
         };
@@ -1591,7 +1591,7 @@ impl Kernel32 {
             unreachable!()
         };
         if lpCreationTime != 0 {
-            api::mem_write(emu, lpCreationTime, b"\x20\x20\x00\x00")?;
+            emu.mem_write(lpCreationTime, b"\x20\x20\x00\x00")?;
         }
         Ok(true)
     }
@@ -1885,7 +1885,7 @@ impl Kernel32 {
         pi.hThread = thread_hnd;
         pi.dwProcessId = proc.borrow().id;
         pi.dwThreadId = thread.borrow().tid;
-        api::mem_write(emu, lpProcessInformation, &pi.get_bytes())?;
+        emu.mem_write(lpProcessInformation, &pi.get_bytes())?;
 
         api::record_process_event(emu, &proc, EventType::ProcessCreate, Default::default())?;
         Ok(1)
@@ -1962,7 +1962,7 @@ impl Kernel32 {
         let is_valid = lpBuffer != 0 && lpBaseAddress != 0;
         if is_valid {
             data = emu.mem_read(lpBuffer, nSize as usize)?;
-            api::mem_write(emu, lpBaseAddress, &data)?;
+            emu.mem_write(lpBaseAddress, &data)?;
             if lpNumberOfBytesWritten != 0 {
                 api::write_ptr(emu, lpNumberOfBytesWritten, data.len() as u64)?;
             }
@@ -1994,7 +1994,7 @@ impl Kernel32 {
                 Ok(data) => data,
                 Err(_) => fail!(emu, ERROR_ACCESS_DENIED, false),
             };
-            api::mem_write(emu, lpBuffer, &data)?;
+            emu.mem_write(lpBuffer, &data)?;
             if lpNumberOfBytesRead != 0 {
                 api::write_ptr(emu, lpNumberOfBytesRead, data.len() as u64)?;
             }
@@ -2142,7 +2142,7 @@ impl Kernel32 {
                 mbi.Protect = PAGE_PROTECTION_FLAGS::PAGE_NOACCESS;
             }
         }
-        api::mem_write(emu, lpBuffer, &mbi.get_bytes())?;
+        emu.mem_write(lpBuffer, &mbi.get_bytes())?;
         Ok(mbi.sizeof())
     }
 
@@ -2235,12 +2235,12 @@ impl Kernel32 {
         if has(k32defs::FORMAT_MESSAGE_ALLOCATE_BUFFER) {
             let size = nSize.saturating_mul(cw as u64).max(data.len() as u64);
             let buf = emu.heap_alloc(size, "LocalAlloc")?;
-            api::mem_write(emu, buf, &data)?;
+            emu.mem_write(buf, &data)?;
             api::write_ptr(emu, lpBuffer, buf)?;
         } else if count >= nSize {
             fail!(emu, ERROR_INSUFFICIENT_BUFFER, 0);
         } else {
-            api::mem_write(emu, lpBuffer, &data)?;
+            emu.mem_write(lpBuffer, &data)?;
         }
         Ok(count)
     }
@@ -2289,7 +2289,7 @@ impl Kernel32 {
             fail!(emu, ERROR_INVALID_PARAMETER, false);
         };
         let st = get_system_time_struct(emu, &time);
-        api::mem_write(emu, lpSystemTime, &st.get_bytes())?;
+        emu.mem_write(lpSystemTime, &st.get_bytes())?;
         Ok(true)
     }
 
@@ -2347,14 +2347,14 @@ impl Kernel32 {
         let &[lpSystemTime] = argv else { unreachable!() };
         let time = get_local_time(emu)?;
         let st = get_system_time_struct(emu, &time);
-        api::mem_write(emu, lpSystemTime, &st.get_bytes())
+        emu.mem_write(lpSystemTime, &st.get_bytes())
     }
 
     #[apihook("GetTimeZoneInformation", argc = 1)]
     fn GetTimeZoneInformation(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[lpTimeZoneInformation] = argv else { unreachable!() };
         if lpTimeZoneInformation != 0 {
-            api::mem_write(emu, lpTimeZoneInformation, &[0; 168])?;
+            emu.mem_write(lpTimeZoneInformation, &[0; 168])?;
         }
         Ok(0)
     }
@@ -2506,7 +2506,7 @@ impl Kernel32 {
         if ucchMax < characters {
             fail!(emu, ERROR_INSUFFICIENT_BUFFER, 0);
         }
-        api::mem_write(emu, lpTargetPath, &encoded)?;
+        emu.mem_write(lpTargetPath, &encoded)?;
         Ok(characters)
     }
 
@@ -2679,7 +2679,7 @@ impl Kernel32 {
         ctx.arg("Namespace").set_display(name);
         let present = (host.starts_with("api-") || host.starts_with("ext-"))
             && winemu::normalize_dll_name(&host) != host;
-        api::mem_write(emu, Present, &[present.into()])?;
+        emu.mem_write(Present, &[present.into()])?;
         Ok(ddk::STATUS_SUCCESS)
     }
 
@@ -2794,7 +2794,7 @@ impl Kernel32 {
         let s2 = emu.read_mem_string(lpString2, cw, 0)?;
         ctx.arg("lpString1").set_display(&s1);
         ctx.arg("lpString2").set_display(&s2);
-        api::mem_write(emu, lpString1, &encode_terminated(&(s1 + &s2), cw)?)?;
+        emu.mem_write(lpString1, &encode_terminated(&(s1 + &s2), cw)?)?;
         Ok(lpString1)
     }
 
@@ -3016,7 +3016,7 @@ impl Kernel32 {
         }
         let data = encode_terminated(&proc.borrow().cmdline, cw)?;
         let cmd_ptr = emu.mem_alloc(data.len() as u64, &format!("api.command_line.{}", ctx.func_name))?;
-        api::mem_write(emu, cmd_ptr, &data)?;
+        emu.mem_write(cmd_ptr, &data)?;
         proc.borrow_mut().command_line_buffers.insert(cw, cmd_ptr);
         Ok(cmd_ptr)
     }
@@ -3046,7 +3046,7 @@ impl Kernel32 {
         out.push('\0');
         let tag = format!("api.environment.{}", ctx.func_name);
         let env_ptr = emu.mem_alloc(count_chars(&out) * cw as u64, &tag)?;
-        api::mem_write(emu, env_ptr, &api::encode_string(&out, cw)?)?;
+        emu.mem_write(env_ptr, &api::encode_string(&out, cw)?)?;
         Ok(env_ptr)
     }
 
@@ -3152,7 +3152,7 @@ impl Kernel32 {
         si.hStdInput = 0;
         si.hStdOutput = 1;
         si.hStdError = 2;
-        api::mem_write(emu, lpStartupInfo, &si.get_bytes())
+        emu.mem_write(lpStartupInfo, &si.get_bytes())
     }
 
     #[apihook("GetStdHandle", argc = 1)]
@@ -3221,7 +3221,7 @@ impl Kernel32 {
         let mut info = [0; 18];
         info[0] = if CodePage == u64::from(codepage::CP_UTF8) { 4 } else { 1 };
         info[4] = b'?';
-        api::mem_write(emu, lpCPInfo, &info)?;
+        emu.mem_write(lpCPInfo, &info)?;
         Ok(true)
     }
 
@@ -3272,7 +3272,7 @@ impl Kernel32 {
         };
         emu.set_last_error(windefs::ERROR_SUCCESS)?;
         if lpMultiByteStr != 0 && cbMultiByte != 0 && cs.len() > cbMultiByte {
-            api::mem_write(emu, lpMultiByteStr, &cs[..cbMultiByte])?;
+            emu.mem_write(lpMultiByteStr, &cs[..cbMultiByte])?;
             fail!(emu, ERROR_INSUFFICIENT_BUFFER, 0);
         }
         if lpUsedDefaultChar != 0 {
@@ -3281,7 +3281,7 @@ impl Kernel32 {
             api::write_dword(emu, lpUsedDefaultChar, used_default.into())?;
         }
         if lpMultiByteStr != 0 && cbMultiByte != 0 {
-            api::mem_write(emu, lpMultiByteStr, &cs)?;
+            emu.mem_write(lpMultiByteStr, &cs)?;
         }
         Ok(cs.len() as u64)
     }
@@ -3311,10 +3311,10 @@ impl Kernel32 {
             return Ok(length as u64);
         }
         if length > cchWideChar {
-            api::mem_write(emu, lpWideCharStr, &ws[..cchWideChar * 2])?;
+            emu.mem_write(lpWideCharStr, &ws[..cchWideChar * 2])?;
             fail!(emu, ERROR_INSUFFICIENT_BUFFER, 0);
         }
-        api::mem_write(emu, lpWideCharStr, &ws)?;
+        emu.mem_write(lpWideCharStr, &ws)?;
         Ok(length as u64)
     }
 
@@ -3337,7 +3337,7 @@ impl Kernel32 {
         }
         let wcs = emu.mem_read(lpSrcStr, cchSrc.saturating_mul(cw as u64) as usize)?;
         let output: Vec<u8> = wcs.chunks(cw).flat_map(|unit| get_ctype1(unit).to_le_bytes()).collect();
-        api::mem_write(emu, lpCharType, &output)?;
+        emu.mem_write(lpCharType, &output)?;
         Ok(u32::from(!output.is_empty()))
     }
 
@@ -3393,7 +3393,7 @@ impl Kernel32 {
         }
         if nSize != 0 {
             out.extend(std::iter::repeat_n(0, cw));
-            api::mem_write(emu, lpFilename, &out)?;
+            emu.mem_write(lpFilename, &out)?;
         }
         Ok(size)
     }
@@ -3450,7 +3450,7 @@ impl Kernel32 {
             fail!(emu, ERROR_INSUFFICIENT_BUFFER, size);
         }
         let out = encode_terminated(sysroot, ctx.get_char_width())?;
-        api::mem_write(emu, lpBuffer, &out)?;
+        emu.mem_write(lpBuffer, &out)?;
         fail!(emu, ERROR_SUCCESS, size - 1)
     }
 
@@ -3568,7 +3568,7 @@ impl Kernel32 {
         } else {
             (k32defs::PROCESSOR_ARCHITECTURE_AMD64 as u16, k32defs::PROCESSOR_AMD_X8664)
         };
-        api::mem_write(emu, lpSystemInfo, &si.get_bytes())
+        emu.mem_write(lpSystemInfo, &si.get_bytes())
     }
 
     #[apihook("GetFileAttributes", argc = 1)]
@@ -3623,7 +3623,7 @@ impl Kernel32 {
             file_data.nFileSizeLow = full_size as u32;
         }
         emu.set_last_error(windefs::ERROR_SUCCESS)?;
-        api::mem_write(emu, lpFileInformation, &file_data.get_bytes())?;
+        emu.mem_write(lpFileInformation, &file_data.get_bytes())?;
         Ok(true)
     }
 
@@ -3852,7 +3852,7 @@ impl Kernel32 {
             FileManager::read_file(emu, &file, size, lpBuffer)?
         };
         if lpBuffer != 0 && !(is_pipe && data.is_empty()) {
-            api::mem_write(emu, lpBuffer, &data)?;
+            emu.mem_write(lpBuffer, &data)?;
             if lpNumberOfBytesRead != 0 {
                 api::write_dword(emu, lpNumberOfBytesRead, data.len() as u32)?;
             }
@@ -4192,7 +4192,7 @@ impl Kernel32 {
     #[apihook("InitializeSListHead", argc = 1)]
     fn InitializeSListHead(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[ListHead] = argv else { unreachable!() };
-        api::mem_write(emu, ListHead, &[0; 8])
+        emu.mem_write(ListHead, &[0; 8])
     }
 
     /// Speakeasy does not count module references and does not unload modules, so DllMain does not get
@@ -4410,7 +4410,7 @@ impl Kernel32 {
             if cchData < length {
                 fail!(emu, ERROR_INSUFFICIENT_BUFFER, 0);
             }
-            api::mem_write(emu, lpLCData, &data)?;
+            emu.mem_write(lpLCData, &data)?;
         }
         Ok(length)
     }
@@ -4427,10 +4427,10 @@ impl Kernel32 {
     #[apihook("IsWow64Process2", argc = 3)]
     fn IsWow64Process2(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[_hProcess, pProcessMachine, pNativeMachine] = argv else { unreachable!() };
-        api::mem_write(emu, pProcessMachine, &(windefs::IMAGE_FILE_MACHINE_UNKNOWN as u16).to_le_bytes())?;
+        emu.mem_write(pProcessMachine, &(windefs::IMAGE_FILE_MACHINE_UNKNOWN as u16).to_le_bytes())?;
         if pNativeMachine != 0 {
             let machine = emu.get_native_machine();
-            api::mem_write(emu, pNativeMachine, &machine.to_le_bytes())?;
+            emu.mem_write(pNativeMachine, &machine.to_le_bytes())?;
         }
         Ok(true)
     }
@@ -4488,7 +4488,7 @@ impl Kernel32 {
             osver.wServicePackMinor = 0;
             osver.wSuiteMask = 0;
             osver.wProductType = windefs::VER_NT_WORKSTATION as u8;
-            api::mem_write(emu, lpVersionInformation, &osver.get_bytes())?;
+            emu.mem_write(lpVersionInformation, &osver.get_bytes())?;
             return Ok(1);
         }
         let mut osver = k32defs::OSVERSIONINFO::new(ptr_size, cw);
@@ -4497,7 +4497,7 @@ impl Kernel32 {
         osver.dwMinorVersion = minor as u32;
         osver.dwBuildNumber = build as u32;
         osver.dwPlatformId = windefs::VER_PLATFORM_WIN32_NT;
-        api::mem_write(emu, lpVersionInformation, &osver.get_bytes())?;
+        emu.mem_write(lpVersionInformation, &osver.get_bytes())?;
         Ok(1)
     }
 
@@ -4629,7 +4629,7 @@ impl Kernel32 {
         if !is_current {
             thread.borrow_mut().ctx = Some(source);
         }
-        api::mem_write(emu, lpContext, &target.get_bytes())?;
+        emu.mem_write(lpContext, &target.get_bytes())?;
         Ok(true)
     }
 
@@ -4933,7 +4933,7 @@ impl Kernel32 {
             let table = get_raw_smbios_data();
             let size = table.len() as u64;
             if pFirmwareTableBuffer != 0 && BufferSize >= size {
-                api::mem_write(emu, pFirmwareTableBuffer, &table)?;
+                emu.mem_write(pFirmwareTableBuffer, &table)?;
             }
             return Ok(size);
         }
@@ -4961,7 +4961,7 @@ impl Kernel32 {
             return Ok(length + 1);
         }
         ctx.args.at(1).set_display(tempdir);
-        api::mem_write(emu, lpBuffer, &new)?;
+        emu.mem_write(lpBuffer, &new)?;
         Ok(length)
     }
 
@@ -5005,7 +5005,7 @@ impl Kernel32 {
             fail!(emu, ERROR_BAD_LENGTH, 0);
         }
         // The job has no limits and no accounting data
-        api::mem_write(emu, lpJobObjectInformation, &vec![0; size as usize])?;
+        emu.mem_write(lpJobObjectInformation, &vec![0; size as usize])?;
         if lpReturnLength != 0 {
             api::write_dword(emu, lpReturnLength, size)?;
         }
@@ -5196,7 +5196,7 @@ impl Kernel32 {
         let mut crc = flate2::Crc::new();
         crc.update(path.to_lowercase().as_bytes());
         info.nFileIndexLow = crc.sum();
-        api::mem_write(emu, lpFileInformation, &info.get_bytes())?;
+        emu.mem_write(lpFileInformation, &info.get_bytes())?;
         fail!(emu, ERROR_SUCCESS, 1)
     }
 
@@ -5282,7 +5282,7 @@ impl Kernel32 {
     fn RtlMoveMemory(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<()> {
         let &[Destination, Source, Length] = argv else { unreachable!() };
         let buf = emu.mem_read(Source, Length as usize)?;
-        api::mem_write(emu, Destination, &buf)
+        emu.mem_write(Destination, &buf)
     }
 
     #[apihook("QueryPerformanceFrequency", argc = 1)]
@@ -5555,7 +5555,7 @@ impl Kernel32 {
             if nOutBufferSize < outbuf.len() as u64 {
                 nts = ddk::STATUS_BUFFER_TOO_SMALL;
             } else {
-                api::mem_write(emu, lpOutBuffer, &outbuf)?;
+                emu.mem_write(lpOutBuffer, &outbuf)?;
                 out_written = outbuf.len() as u32;
             }
         }
@@ -5718,7 +5718,7 @@ impl Kernel32 {
             out.truncate(end);
         }
         out.extend(std::iter::repeat_n(0, cw));
-        api::mem_write(emu, lpFilename, &out)?;
+        emu.mem_write(lpFilename, &out)?;
         Ok(size)
     }
 
