@@ -162,7 +162,6 @@ impl WindowsEmulator {
             return Ok(());
         }
         self.record_api_call_site(address);
-        self.enter_new_dyn_code(address)?;
         // The engine also stops at the exit address of the run, which has no instruction.
         if self.logs_execution() && self.get_mem_region(address).is_some() {
             let text = self.get_disasm(address, DISASM_SIZE).map(|(_, _, text)| text).unwrap_or_default();
@@ -172,6 +171,14 @@ impl WindowsEmulator {
             self.log_instruction(address);
         }
 
+        if self.is_executable(address) {
+            self.call_execution_hooks(address)?;
+        }
+        self.enter_new_dyn_code(address)
+    }
+
+    /// Call the block hooks and the code hooks for the instruction at `address`.
+    fn call_execution_hooks(&mut self, address: u64) -> Result<()> {
         let is_block_start =
             self.has_hook(address, |kind| matches!(kind, HookKind::Block(_))) && self.is_block_start(address);
         if is_block_start {
@@ -195,6 +202,10 @@ impl WindowsEmulator {
             }
         }
         Ok(())
+    }
+
+    fn is_executable(&self, address: u64) -> bool {
+        self.get_mem_region(address).is_some_and(|region| region.perms & PERM_MEM_EXEC != 0)
     }
 
     fn has_hook(&self, address: u64, is_kind: impl Fn(&HookKind) -> bool) -> bool {

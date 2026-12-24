@@ -324,6 +324,38 @@ fn an_api_returns_the_value_of_the_last_hook_that_matches() {
 }
 
 #[test]
+fn an_api_event_has_the_address_of_the_call_with_each_kind_of_hook() {
+    for (kind, add_hook, _) in HOOKS {
+        let mut se = make_speakeasy(&[]);
+        let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+        add_hook(&mut se, Calls::default());
+        let code = get_tick_count_code(&mut se);
+        run_code(&mut se, address, &code);
+        let report: serde_json::Value = serde_json::from_str(&se.get_json_report().unwrap()).unwrap();
+        assert_eq!(report["runs"][0]["events"][0]["pos"]["pc"], format!("0x{:x}", address + 5), "{kind}");
+    }
+}
+
+#[test]
+fn a_code_hook_sees_only_instructions_that_can_run() {
+    let mut se = make_speakeasy(&[]);
+    let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    let calls = Calls::default();
+    let seen = calls.clone();
+    se.add_code_hook(
+        move |_, address, size| {
+            seen.borrow_mut().push((address, size.into()));
+            Ok(())
+        },
+        1,
+        0,
+    );
+    run_code(&mut se, address, &decode_hex("b800000010ffe0"));
+    assert_eq!(get_error_type(&mut se).as_deref(), Some("invalid_fetch"));
+    assert_eq!(*calls.borrow(), [(address, 5), (address + 5, 2)]);
+}
+
+#[test]
 fn an_invalid_instruction_hook_can_continue_after_the_instruction() {
     let mut se = make_speakeasy(&[]);
     let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();

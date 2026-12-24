@@ -8,7 +8,7 @@ use crate::{
     common::{PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
     emu_struct::EmuStruct,
     errors::{EmuError, Result},
-    memmgr::{MapOptions, PAGE_SIZE, RegionProtection, get_protection_regions},
+    memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE, RegionProtection, get_protection_regions},
     profiler::{InputMetadata, Run},
     pyutil::ntpath,
     report::{Arch, ErrorInfo, ErrorType, FileType},
@@ -535,6 +535,8 @@ impl WindowsEmulator {
         }
 
         let requested_base = base.filter(|base| *base != 0).unwrap_or(image.image_base);
+        // The address of an image is a multiple of the allocation granularity, so such a base gives the null page.
+        let requested_base = if requested_base < ALLOCATION_GRANULARITY { 0 } else { requested_base };
         let mut base = None;
         if requested_base != 0 {
             let (free_base, _) = self.get_valid_ranges(image.image_size, Some(requested_base), None)?;

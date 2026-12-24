@@ -682,7 +682,12 @@ impl WindowsEmulator {
         let count = if is_stepping { 1 } else { limits.get_native_count() };
         let mut exit = self.emu_eng.start(address, limits.get_native_timeout(), count);
         loop {
-            self.count_executed_instructions(run, limits);
+            // A stop before a memory access is in the middle of an instruction, which counts already.
+            let last = match exit {
+                EngineExit::Access { .. } => Some(self.get_pc()),
+                _ => self.emu_eng.last_instruction(),
+            };
+            self.count_executed_instructions(run, limits, last);
             match exit {
                 EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent => return Ok(()),
                 exit => {
@@ -701,7 +706,8 @@ impl WindowsEmulator {
                 || self.pending_fault_stop.is_some()
                 || has_immediate_stop()
             {
-                self.count_executed_instructions(run, limits);
+                let last = self.emu_eng.last_instruction();
+                self.count_executed_instructions(run, limits, last);
                 return Ok(());
             }
             self.update_engine_stops();
@@ -709,11 +715,11 @@ impl WindowsEmulator {
         }
     }
 
-    /// Add the instructions since the last exit of the engine to the run and its limits.
-    fn count_executed_instructions(&mut self, run: &Shared<Run>, limits: &mut RunLimits) {
+    /// Add the instructions since the last exit of the engine to the run and its limits. `last` is the address of the last
+    /// of them.
+    fn count_executed_instructions(&mut self, run: &Shared<Run>, limits: &mut RunLimits, last: Option<u64>) {
         let count = self.emu_eng.instruction_count();
         let executed = count - std::mem::replace(&mut self.counted_instructions, count);
-        let last = self.emu_eng.last_instruction();
         if executed > 0 {
             limits.last_executed = last;
             let mut run = run.borrow_mut();
