@@ -345,7 +345,9 @@ impl WindowsEmulator {
     /// in the reserved range, such as the return hook, is not a fault of the guest, so it does not stop the debugger.
     pub fn end_run_on_fault(&mut self) {
         let pc = self.get_pc();
-        if !self.should_stop_on_faults || (EMU_RESERVED..EMU_RESERVED_END).contains(&pc) {
+        let is_reserved = (EMU_RESERVED..EMU_RESERVED_END).contains(&pc);
+        if !self.should_stop_on_faults || is_reserved {
+            self.has_unreported_fault = !is_reserved;
             self.end_run(None, false);
             return;
         }
@@ -401,6 +403,7 @@ impl WindowsEmulator {
             return Ok(false);
         }
         let run = self.run_queue.remove(0);
+        self.has_unreported_fault = false;
         self.clear_stack()?;
         self.prepare_run_context(run)?;
         Ok(true)
@@ -1059,6 +1062,7 @@ impl WindowsEmulator {
                 crate::bail!(Windows, "A GDB bind host is required when gdb_port is set");
             };
             let debugger = GdbServer::start(self, port, &host)?;
+            self.should_stop_on_faults = true;
             let action = debugger.command_loop(self, None);
             let is_completed = if action.kill {
                 Ok(true)
@@ -1084,7 +1088,7 @@ impl WindowsEmulator {
         let mut action = action;
         let mut detached_resume_addr = None;
         let mut terminal_signal = 0;
-        self.should_stop_on_faults = debugger.is_some();
+        self.should_stop_on_faults &= debugger.is_some();
         self.pending_fault_stop = None;
         self.profiler.start_clock();
 
@@ -1157,7 +1161,11 @@ impl WindowsEmulator {
                     debugger.close(self);
                     return Ok(true);
                 }
-                debugger.notify_exit(0);
+                if self.has_unreported_fault {
+                    debugger.notify_signal(GDB_SIGSEGV);
+                } else {
+                    debugger.notify_exit(0);
+                }
             }
         }
         Ok(true)

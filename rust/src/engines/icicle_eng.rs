@@ -18,7 +18,7 @@ use pcode::VarNode;
 use super::{
     softfloat::F80,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, GENERAL_PROTECTION, Progress},
-    vm::{AccessWatch, CodeEntry, CodeRange, Vm, VmExit, overlaps_sorted},
+    vm::{AccessWatch, CodeEntry, CodeRange, RangeEntries, Vm, VmExit, overlaps_sorted},
     x87::X87,
 };
 use crate::{
@@ -686,8 +686,8 @@ impl EmuEngine {
         self.vm.set_code_ranges(ranges);
     }
 
-    /// Get each range of `set_code_ranges` with its last entry and the number of its entries.
-    pub fn code_ranges(&self) -> &[(CodeRange, Option<CodeEntry>, u64)] {
+    /// Get each range of `set_code_ranges` with its entries from each group.
+    pub fn code_ranges(&self) -> &[(CodeRange, Vec<RangeEntries>)] {
         self.vm.code_ranges()
     }
 

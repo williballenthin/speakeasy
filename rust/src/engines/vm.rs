@@ -210,11 +210,12 @@ pub struct Region {
     pub perms: u8,
 }
 
-/// A range of code, with an inclusive end, whose entries from other ranges the VM records.
+/// A range of code, with an inclusive end, whose entries from other groups of ranges the VM records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeRange {
     pub begin: u64,
     pub end: u64,
+    pub group: u64,
     /// Whether an entry stops the guest.
     pub is_stop: bool,
 }
@@ -229,15 +230,23 @@ pub struct CodeEntry {
     pub time: u64,
 }
 
+/// The entries into a code range from one group of ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeEntries {
+    /// The group, or `None` for the entry before the guest was in a range.
+    pub source: Option<u64>,
+    pub last: CodeEntry,
+    pub count: u64,
+}
+
 /// The addresses where the current code range does not change, as the first address and the distance to the last.
 type Span = (u64, u64);
 const ALL_ADDRESSES: Span = (0, u64::MAX);
 
 /// The code ranges, in the order of their addresses.
 struct CodeRanges {
-    /// Each range, with its last entry and the number of its entries.
-    ranges: Vec<(CodeRange, Option<CodeEntry>, u64)>,
-    /// The begin of the range that the guest entered last. Code outside all ranges does not change it.
+    ranges: Vec<(CodeRange, Vec<RangeEntries>)>,
+    /// The group of the range that the guest entered last. Code outside all ranges does not change it.
     current: Option<u64>,
     span: Span,
 }
@@ -488,7 +497,7 @@ impl Vm {
             self.resume(suspended)
         } else {
             self.cpu.update_fuel(1);
-            let entered = if self.is_in_span(self.pc()) { None } else { self.enter_span(self.pc()) };
+            let entered = if self.is_in_span(self.pc()) { None } else { self.enter_span((self.pc(), true)) };
             match entered.map_or_else(|| self.get_or_lift((self.pc(), true)), Err) {
                 Ok(group) => self.interpret(group.blocks.0, 0, 0),
                 Err(exit) => Some(exit),
@@ -571,7 +580,7 @@ impl Vm {
             }
             let pc = self.pc();
             if !self.is_in_span(pc)
-                && let Some(exit) = self.enter_span(pc)
+                && let Some(exit) = self.enter_span((pc, false))
             {
                 return exit;
             }
@@ -606,21 +615,32 @@ impl Vm {
     }
 
     /// Find the code range of an address, and record an entry into it. Return an exit if the entry stops the guest.
-    fn enter_span(&mut self, pc: u64) -> Option<VmExit> {
+    fn enter_span(&mut self, key: EntryKey) -> Option<VmExit> {
+        // Report new code before the entry, so that the owner can change the range of the code.
+        if self.new_code.is_some()
+            && let Err(exit @ VmExit::NewCode { .. }) = self.get_or_lift(key)
+        {
+            return Some(exit);
+        }
+        let pc = key.0;
         let entry = CodeEntry { address: pc, from: self.last_instruction, time: self.instruction_count() };
         let CodeRanges { ranges, current, span } = &mut self.code_ranges;
-        let index = ranges.partition_point(|(range, ..)| range.end < pc);
+        let index = ranges.partition_point(|(range, _)| range.end < pc);
         let begin = if index == 0 { 0 } else { ranges[index - 1].0.end + 1 };
-        let Some((range, last, count)) = ranges.get_mut(index).filter(|(range, ..)| range.begin <= pc) else {
-            let end = ranges.get(index).map_or(u64::MAX, |(range, ..)| range.begin - 1);
+        let Some((range, entries)) = ranges.get_mut(index).filter(|(range, _)| range.begin <= pc) else {
+            let end = ranges.get(index).map_or(u64::MAX, |(range, _)| range.begin - 1);
             *span = (begin, end - begin);
             return None;
         };
         *span = (range.begin, range.end - range.begin);
-        if current.replace(range.begin) == Some(range.begin) {
+        let source = current.replace(range.group);
+        if source == Some(range.group) {
             return None;
         }
-        (*last, *count) = (Some(entry), *count + 1);
+        match entries.iter_mut().find(|entries| entries.source == source) {
+            Some(entries) => (entries.last, entries.count) = (entry, entries.count + 1),
+            None => entries.push(RangeEntries { source, last: entry, count: 1 }),
+        }
         range.is_stop.then_some(VmExit::EnteredRange { address: pc })
     }
 
@@ -1294,23 +1314,36 @@ impl Vm {
     }
 
     /// Set the ranges of code whose entries the VM records. They are in the order of their addresses and do not overlap.
-    /// A range that the VM had before keeps its entries.
+    /// A range takes over the last entries of the ranges before that are in it.
     ///
-    /// The guest enters a range when it comes from another range, also if it ran code outside all ranges in between.
+    /// The guest enters a range when it comes from a range of another group, also if it ran code outside all ranges in
+    /// between.
     pub fn set_code_ranges(&mut self, ranges: Vec<CodeRange>) {
         let previous = std::mem::take(&mut self.code_ranges.ranges);
-        let find = |range: &CodeRange| {
-            previous.iter().find(|(other, ..)| (other.begin, other.end) == (range.begin, range.end))
+        let with_entries = |range: CodeRange| {
+            let mut entries: Vec<RangeEntries> = Vec::new();
+            for other in previous.iter().flat_map(|(_, entries)| entries) {
+                if !(range.begin..=range.end).contains(&other.last.address) {
+                    continue;
+                }
+                match entries.iter_mut().find(|entries| entries.source == other.source) {
+                    Some(entries) => {
+                        entries.count += other.count;
+                        if other.last.time > entries.last.time {
+                            entries.last = other.last;
+                        }
+                    }
+                    None => entries.push(*other),
+                }
+            }
+            (range, entries)
         };
-        let with_entries =
-            |range| find(&range).map_or((range, None, 0), |(_, last, count)| (range, *last, *count));
         self.code_ranges.span =
             if ranges.is_empty() { ALL_ADDRESSES } else { (self.pc().wrapping_add(1), 0) };
         self.code_ranges.ranges = ranges.into_iter().map(with_entries).collect();
     }
 
-    /// Get each code range with its last entry and the number of its entries.
-    pub fn code_ranges(&self) -> &[(CodeRange, Option<CodeEntry>, u64)] {
+    pub fn code_ranges(&self) -> &[(CodeRange, Vec<RangeEntries>)] {
         &self.code_ranges.ranges
     }
 

@@ -22,7 +22,7 @@ use crate::{
     common::{HookId, PERM_MEM_WRITE},
     engines::{
         icicle_eng::EngineExit,
-        vm::{CodeEntry, CodeRange},
+        vm::{CodeEntry, CodeRange, RangeEntries},
     },
     errors::{EmuError, Result},
     windows::winemu::{ExitEvent, ResumeAction, StopReason, WindowsEmulator},
@@ -35,6 +35,9 @@ const PACKET_SIZE: usize = 0x10000;
 /// The signal number of an interrupt with Ctrl-C.
 const SIGINT: u8 = 2;
 const CTRL_C: u8 = 3;
+/// The signal number of a fault. A client that passes this signal to the target gets no stops at faults, and the target
+/// runs as it does without a debugger.
+const SIGSEGV: u64 = 0xB;
 /// How long the emulator thread polls the socket for the next command before it sleeps. A program that drives the
 /// emulator sends its next command within some microseconds, and the system needs longer than that to wake a thread.
 const POLL_TIME: Duration = Duration::from_micros(100);
@@ -52,7 +55,7 @@ const PREVIOUS_PC_VARIABLE: u16 = 2;
 const FEATURES: &[u8] = b"PacketSize=10000;qXfer:features:read+;qXfer:libraries:read+;\
     qXfer:exec-file:read+;qXfer:threads:read+;qXfer:memory-map:read+;\
     QStartNoAckMode+;binary-upload+;vContSupported+;swbreak+;hwbreak+;\
-    ConditionalBreakpoints+;QCatchSyscalls+;QSpeakeasy.CodeRanges+;QSpeakeasy.NewCode+;QSpeakeasy.CatchApi+";
+    ConditionalBreakpoints+;QCatchSyscalls+;QPassSignals+;QSpeakeasy.CodeRanges+;QSpeakeasy.NewCode+;QSpeakeasy.CatchApi+";
 
 const VECTOR_TYPES: &str = concat!(
     r#"<vector id="v4f" type="ieee_single" count="4"/>"#,
@@ -917,8 +920,8 @@ impl GdbServer {
             EngineExit::EnteredRange { address } => {
                 let conditions = self.target.range_conditions.borrow();
                 let ranges = emu.emu_eng.code_ranges();
-                let range = ranges.iter().find(|(range, ..)| range.begin <= address && address <= range.end);
-                let begin = range.map(|(range, ..)| range.begin);
+                let range = ranges.iter().find(|(range, _)| range.begin <= address && address <= range.end);
+                let begin = range.map(|(range, _)| range.begin);
                 if !begin
                     .and_then(|begin| conditions.get(&begin))
                     .is_none_or(|conditions| self.target.is_met(emu, conditions))
@@ -1048,8 +1051,13 @@ impl GdbServer {
                 return self.reply_result(Some(format!("{:x}", get_teb_address(emu)).into_bytes()));
             }
             _ if payload.starts_with(b"qSymbol") => OK,
+            _ if payload.starts_with(b"QPassSignals:") => {
+                let mut signals = payload[13..].split(|byte| *byte == b';').map(parse_hex);
+                emu.should_stop_on_faults = !signals.any(|signal| signal == Some(SIGSEGV));
+                OK
+            }
             _ if payload.starts_with(b"QCatchSyscalls:") => {
-                let caught = parse_catch(&payload[15..], |number| parse_hex(number));
+                let caught = parse_catch(&payload[15..], parse_hex);
                 return self.reply_result(caught.map(|caught| {
                     self.target.caught_syscalls.replace(caught);
                     OK.to_vec()
@@ -1158,7 +1166,9 @@ impl GdbServer {
     }
 
     /// Set the code ranges: `<mode>,<begin>,<size>` for each, with a `;` between them. The mode is `s` for a range whose
-    /// entries stop the target, and `r` for one that only records them. A condition can follow, as in a `Z` packet.
+    /// entries stop the target, and `r` for one that only records them. The number of a group can follow the mode. The
+    /// target enters a range when it comes from another group. A range without a number is a group of its own. A condition
+    /// can follow, as in a `Z` packet.
     fn set_code_ranges(&self, emu: &mut WindowsEmulator, text: &[u8]) -> Option<Vec<u8>> {
         let mut ranges: Vec<CodeRange> = Vec::new();
         let mut range_conditions: HashMap<u64, Conditions> = HashMap::new();
@@ -1170,7 +1180,9 @@ impl GdbServer {
             let (mode, range) = split_once(item, b',')?;
             let (begin, size) = parse_range(range).filter(|(_, size)| *size > 0)?;
             let end = begin.checked_add(size as u64 - 1)?;
-            ranges.push(CodeRange { begin, end, is_stop: mode == b"s" });
+            let (kind, group) = mode.split_at_checked(1)?;
+            let group = if group.is_empty() { begin } else { parse_hex(group)? };
+            ranges.push(CodeRange { begin, end, group, is_stop: kind == b"s" });
         }
         ranges.sort_unstable_by_key(|range| range.begin);
         if ranges.windows(2).any(|pair| pair[1].begin <= pair[0].end) {
@@ -1361,11 +1373,15 @@ fn render_entry(entry: &CodeEntry) -> String {
     format!("{:x},{:x},{:x}", entry.address, entry.from.unwrap_or(0), entry.time)
 }
 
-/// Render the number of entries and the last entry of each code range, in the order of the addresses.
+/// Render the entries of each code range, in the order of the addresses, with a `;` between the ranges. The entries from
+/// one group are the group, the number of entries and the last entry, with a `/` between the groups.
 fn render_code_ranges(emu: &WindowsEmulator) -> Vec<u8> {
-    let render = |(_, last, count): &(CodeRange, Option<CodeEntry>, u64)| match last {
-        Some(last) => format!("{count:x},{}", render_entry(last)),
-        None => "0".to_owned(),
+    let render_group = |entries: &RangeEntries| {
+        let source = entries.source.map(|source| format!("{source:x}")).unwrap_or_default();
+        format!("{source},{:x},{}", entries.count, render_entry(&entries.last))
+    };
+    let render = |(_, groups): &(CodeRange, Vec<RangeEntries>)| {
+        groups.iter().map(render_group).collect::<Vec<_>>().join("/")
     };
     emu.emu_eng.code_ranges().iter().map(render).collect::<Vec<_>>().join(";").into_bytes()
 }

@@ -154,8 +154,10 @@ pub struct WindowsEmulator {
     /// The result of `curr_run` is recorded, and the next run is not prepared yet.
     run_completed: bool,
     pub(crate) native_exit: Option<NativeExit>,
-    should_stop_on_faults: bool,
+    pub should_stop_on_faults: bool,
     pending_fault_stop: Option<StopReason>,
+    /// A fault ended the current run, and the debugger got no stop for it.
+    has_unreported_fault: bool,
     /// A hook, a handler or the user asked the engine to stop.
     stop_requested: bool,
     execution_budget: Option<ExecutionBudget>,
@@ -295,6 +297,7 @@ impl WindowsEmulator {
             native_exit: None,
             should_stop_on_faults: false,
             pending_fault_stop: None,
+            has_unreported_fault: false,
             stop_requested: false,
             execution_budget: None,
             seh_repeat: SehRepeat::default(),

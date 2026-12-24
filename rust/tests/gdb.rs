@@ -344,6 +344,23 @@ fn a_jump_to_unmapped_or_not_executable_memory_stops_at_the_target_of_the_jump()
 }
 
 #[test]
+fn a_target_that_gets_the_signal_of_a_fault_runs_as_without_a_debugger() {
+    // mov dword [esp - 0x100], 0xc3402ab0; lea eax, [esp - 0x100]; jmp eax; and on the stack: mov al, 0x2a; inc eax; ret
+    let mut target = Target::start_code("c7842400ffffffb02a40c38d842400ffffffffe0");
+    target.client.insert("QPassSignals:b;e");
+    let runs = target.finish();
+    assert_eq!(get_error_types(&runs), [None]);
+    assert_eq!(runs[0].return_value.map(|value| value & 0xFF), Some(0x2B));
+
+    // mov eax, [0]: the target stops only at its end.
+    let mut target = Target::start_code("a100000000");
+    target.client.insert("QPassSignals:b");
+    target.client.resume("c", "T05", "");
+    assert_eq!(target.client.query("c"), "X0b");
+    assert_eq!(get_error_types(&target.wait()), [Some("invalid_read")]);
+}
+
+#[test]
 fn a_fault_that_a_handler_declines_stops_once() {
     for (fault, offset) in [("a100000000", 0x13), ("31c9f7f1", 0x15)] {
         // push handler; push fs:[0]; mov fs:[0], esp; fault; ret
@@ -537,11 +554,13 @@ fn a_code_range_stops_at_each_entry_from_another_range() {
         assert_eq!(target.client.read_register(EIP), function);
     }
     let reply = target.client.query("qSpeakeasy.CodeRanges");
-    let counts: Vec<&str> = reply.split(';').map(|range| range.split(',').next().unwrap()).collect();
-    assert_eq!(counts, ["3", "3"]);
-    // The last entry into the first range is the return from the second call.
-    let entry: Vec<&str> = reply.split([',', ';']).skip(1).take(2).collect();
-    assert_eq!(entry, [format!("{:x}", address + 10), format!("{:x}", function + 7)]);
+    let entries: Vec<Vec<&str>> = reply.split([';', '/']).map(|entry| entry.split(',').collect()).collect();
+    let [start, returns, calls] = &entries[..] else { panic!("{reply}") };
+    // Without a number, the group of a range is its address. The start of the run has no group.
+    assert_eq!(start[..3], ["", "1", &format!("{address:x}")]);
+    let ret = format!("{:x}", function + 7);
+    assert_eq!(returns[..4], [&format!("{function:x}"), "2", &format!("{:x}", address + 10), &ret]);
+    assert_eq!(calls[..3], [&format!("{address:x}"), "3", &format!("{function:x}")]);
     target.finish();
 }
 
