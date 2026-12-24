@@ -1501,7 +1501,8 @@
  "191": {
   "results": {
    "103": {"call":"netio!callback_WskSocket","return":3221225659,"args":[{"type":"int","value":"0xffffffff","display":"0xffffffff"},{"type":"int","value":"0x5","display":"0x5"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x2","display":"0x2"},{"type":"int","value":"0x20035000","display":"0x20035000"},{"type":"int","value":"0x20039006","display":"0x20039006"},{"type":"int","value":"0x3","display":"0x3"},{"type":"int","value":"0x7ffff","display":"0x7ffff"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x0","display":"0x0"},{"type":"int","value":"0x20037000","display":"0x20037000"}],"last_error":0,"memory":{"s0_s7_b6":"2200240000800320","s0_s7_b8":"38003a0000a00320"}},
-   "105": {"call":"wdfldr!WdfUsbInterfaceGetNumSettings","return":0,"args":[{"type":"int","value":"0x20","display":"0x20"},{"type":"int","value":"0x3","display":"0x3"}],"last_error":0,"memory":{}}
+   "105": {"call":"wdfldr!WdfUsbInterfaceGetNumSettings","return":0,"args":[{"type":"int","value":"0x20","display":"0x20"},{"type":"int","value":"0x3","display":"0x3"}],"last_error":0,"memory":{}},
+   "133": {"call":"ntoskrnl!ZwUnmapViewOfSection","return":3221225497,"args":[{"name":"ProcessHandle","type":"handle","value":"0xffffffff","display":"0xffffffff"},{"name":"BaseAddress","type":"ptr","value":"0x10000","display":"0x10000"}],"last_error":0,"memory":{}}
   }
  },
  "192": {
@@ -1573,7 +1574,8 @@
  },
  "204": {
   "results": {
-   "11": {"call":"ntoskrnl!ZwAllocateVirtualMemory","return":3221225485,"args":[{"name":"ProcessHandle","type":"handle","value":"0xffffffffffffffff","display":"0xffffffffffffffff"},{"name":"BaseAddress","type":"ptr","value":"0x20006000","display":"0x20006000"},{"name":"ZeroBits","type":"int","value":"0x0","display":"0x0"},{"name":"RegionSize","type":"ptr","value":"0x20007000","display":"0x20007000"},{"name":"AllocationType","type":"int","value":"0x1000","display":"0x1000"},{"name":"PageProtection","type":"int","value":"0x4","display":"0x4"}],"last_error":0,"memory":{}}
+   "11": {"call":"ntoskrnl!ZwAllocateVirtualMemory","return":3221225485,"args":[{"name":"ProcessHandle","type":"handle","value":"0xffffffffffffffff","display":"0xffffffffffffffff"},{"name":"BaseAddress","type":"ptr","value":"0x20006000","display":"0x20006000"},{"name":"ZeroBits","type":"int","value":"0x0","display":"0x0"},{"name":"RegionSize","type":"ptr","value":"0x20007000","display":"0x20007000"},{"name":"AllocationType","type":"int","value":"0x1000","display":"0x1000"},{"name":"PageProtection","type":"int","value":"0x4","display":"0x4"}],"last_error":0,"memory":{}},
+   "109": {"call":"ntoskrnl!ZwUnmapViewOfSection","return":3221225497,"args":[{"name":"ProcessHandle","type":"handle","value":"0xffffffffffffffff","display":"0xffffffffffffffff"},{"name":"BaseAddress","type":"ptr","value":"0x10000","display":"0x10000"}],"last_error":0,"memory":{}}
   }
  },
  "205": {

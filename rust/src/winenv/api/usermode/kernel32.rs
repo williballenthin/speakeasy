@@ -10,7 +10,7 @@ use crate::{
     emu_struct::EmuStruct,
     engines::icicle_eng::TSC_FREQUENCY,
     errors::{EmuError, Result},
-    memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
+    memmgr::PAGE_SIZE,
     pe::Pe,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
@@ -19,7 +19,7 @@ use crate::{
     windows::{
         api_registry::{SymbolRef, module_name},
         common as winemu,
-        fileman::{File, FileKind, FileManager, OpenOptions},
+        fileman::{File, FileKind, FileManager, OpenOptions, ViewRequest},
         guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerResult, get_first_unmapped},
         handles::HandleTable,
         loaders::{ResourceEntry, ResourceId, RuntimeModule, get_prot_string},
@@ -90,7 +90,6 @@ const FILE_MAP_COPY: u64 = 0x0001;
 const FILE_MAP_WRITE: u64 = 0x0002;
 const FILE_MAP_READ: u64 = 0x0004;
 const FILE_MAP_EXECUTE: u64 = 0x0020;
-const FILE_MAP_ALL_ACCESS: u64 = 0xF001F;
 
 const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
 
@@ -451,13 +450,13 @@ fn count_chars(string: &str) -> u64 {
 
 fn map_view_access_to_emu_perms(desired_access: u64, mapping_protect: u32) -> u32 {
     let mut perms = PERM_MEM_NONE;
-    if desired_access & (FILE_MAP_READ | FILE_MAP_COPY | FILE_MAP_EXECUTE | FILE_MAP_ALL_ACCESS) != 0 {
+    if desired_access & (FILE_MAP_READ | FILE_MAP_WRITE | FILE_MAP_COPY | FILE_MAP_EXECUTE) != 0 {
         perms |= PERM_MEM_READ;
     }
-    if desired_access & (FILE_MAP_WRITE | FILE_MAP_COPY | FILE_MAP_ALL_ACCESS) != 0 {
+    if desired_access & (FILE_MAP_WRITE | FILE_MAP_COPY) != 0 {
         perms |= PERM_MEM_WRITE;
     }
-    if desired_access & (FILE_MAP_EXECUTE | FILE_MAP_ALL_ACCESS) != 0 {
+    if desired_access & FILE_MAP_EXECUTE != 0 {
         perms |= PERM_MEM_EXEC;
     }
     if perms == PERM_MEM_NONE {
@@ -923,74 +922,29 @@ fn combine_offset(high: u64, low: u64) -> u64 {
     u64::try_from(u128::from(high) << 32 | u128::from(low)).unwrap_or(u64::MAX)
 }
 
-/// Get the size of a view of a file mapping and a free base for it, or the base 0 if another allocation uses
-/// `base_address`.
-pub fn get_view_range(emu: &WindowsEmulator, size: u64, base_address: u64) -> Result<(u64, u64)> {
-    if base_address == 0 {
-        return emu.get_valid_ranges(size, None, Some(ALLOCATION_GRANULARITY));
-    }
-    let (base, size) = emu.get_valid_ranges(size, Some(base_address), None)?;
-    Ok((if base == base_address { base } else { 0 }, size))
-}
-
 /// Map a view of a file mapping at `base_address`, or at any free address when `base_address` is 0.
 fn map_view(emu: &mut WindowsEmulator, argv: &[u64], base_address: u64) -> Result<u64> {
-    const TAG_PREFIX: &str = "api.MapViewOfFile";
-    let &[hmap, access, offset_high, offset_low, bytes_to_map] = argv else { unreachable!() };
+    let &[hmap, access, offset_high, offset_low, size] = argv else { unreachable!() };
     let Some(mapping) = FileManager::get_mapping(emu, hmap) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
-    let file = mapping.borrow().backed_file.clone();
-    let prot = mapping.borrow().prot;
-    let offset = combine_offset(offset_high, offset_low);
-    let mut size = match FileManager::get_view_size(&mapping, offset, bytes_to_map, base_address)? {
-        Ok(size) => size,
+    let request = ViewRequest {
+        offset: combine_offset(offset_high, offset_low),
+        size,
+        base_address,
+        perms: map_view_access_to_emu_perms(access, mapping.borrow().prot),
+        is_copy: access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0,
+        process: None,
+        get_tag: |file, base| match file {
+            Some(file) => format!("api.MapViewOfFile.{file}.0x{base:x}"),
+            None => "api.MapViewOfFile".to_owned(),
+        },
+    };
+    match FileManager::map_view(emu, &mapping, request)? {
+        Ok((base, _)) => fail!(emu, ERROR_SUCCESS, base),
         Err(ddk::STATUS_MAPPED_ALIGNMENT) => fail!(emu, ERROR_MAPPED_ALIGNMENT, 0),
+        Err(ddk::STATUS_NO_MEMORY) => fail!(emu, ERROR_NOT_ENOUGH_MEMORY, 0),
+        Err(ddk::STATUS_CONFLICTING_ADDRESSES) => fail!(emu, ERROR_INVALID_ADDRESS, 0),
         Err(_) => fail!(emu, ERROR_ACCESS_DENIED, 0),
-    };
-    // The guest changes only its own copy of an image view and of a FILE_MAP_COPY view.
-    let is_image = file.is_some() && prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
-    let is_copy = access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0;
-
-    let mut data = Vec::new();
-    let mut tag_name = String::new();
-    if let Some(file) = file {
-        data = file.borrow_mut().get_contents()?;
-        data.drain(..data.len().min(usize::try_from(offset).unwrap_or(usize::MAX)));
-        data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
-        tag_name = format!(".{}", winpath::basename(&file.borrow().path).replace('.', "_"));
     }
-    if is_image {
-        let Ok(pe) = Pe::parse(&data) else { fail!(emu, ERROR_BAD_EXE_FORMAT, 0) };
-        (data, size) = (pe.mapped, pe.headers.image_size);
-    }
-
-    let (base, size) = match get_view_range(emu, size, base_address) {
-        Err(EmuError::OutOfMemory(_)) => fail!(emu, ERROR_NOT_ENOUGH_MEMORY, 0),
-        range => range?,
-    };
-    if base == 0 {
-        fail!(emu, ERROR_INVALID_ADDRESS, 0);
-    }
-    let tag = if tag_name.is_empty() {
-        TAG_PREFIX.to_owned()
-    } else {
-        format!("{TAG_PREFIX}{tag_name}.0x{base:x}")
-    };
-    let options = MapOptions {
-        base: Some(base),
-        perms: map_view_access_to_emu_perms(access, prot),
-        tag: Some(&tag),
-        shared: !is_image && !is_copy,
-        ..Default::default()
-    };
-    emu.mem_map(size, options)?;
-    emu.mem_write(base, &data)?;
-    if is_image {
-        mapping.borrow_mut().add_view(base, offset, size, access as u32);
-    } else {
-        FileManager::add_view(emu, &mapping, base, offset, size, access as u32)?;
-    }
-    emu.set_last_error(windefs::ERROR_SUCCESS)?;
-    Ok(base)
 }
 
 /// Read the two file names of CopyFile and MoveFile, or `None` with the last error set if a name is missing.
@@ -2069,12 +2023,7 @@ impl Kernel32 {
     fn TerminateThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[hThread, dwExitCode] = argv else { unreachable!() };
         let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, false) };
-        if emu.get_current_thread().as_ref() == Some(&thread) {
-            thread.borrow_mut().exit_code = Some(dwExitCode);
-            emu.exit_process()?;
-        } else {
-            emu.terminate_thread(&thread, dwExitCode);
-        }
+        emu.terminate_thread(&thread, dwExitCode);
         Ok(true)
     }
 
@@ -2172,6 +2121,9 @@ impl Kernel32 {
     #[apihook("VirtualFree", argc = 3)]
     fn VirtualFree(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[lpAddress, dwSize, _dwFreeType] = argv else { unreachable!() };
+        if emu.fileman.get_mapping_from_addr(lpAddress).is_some() {
+            fail!(emu, ERROR_INVALID_PARAMETER, false);
+        }
         let map = emu.get_mem_maps().iter().find(|map| map.borrow().base == lpAddress).cloned();
         if let Some(map) = map {
             map.borrow_mut().free = true;
@@ -3542,13 +3494,9 @@ impl Kernel32 {
     #[apihook("UnmapViewOfFile", argc = 1)]
     fn UnmapViewOfFile(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
         let &[lpBaseAddress] = argv else { unreachable!() };
-        let map = emu.get_address_map(lpBaseAddress).filter(|map| !map.borrow().free);
-        let base = map.map(|map| map.borrow().base).filter(|base| {
-            emu.fileman.get_mapping_from_addr(*base).is_some() || emu.get_mod_from_addr(*base).is_some()
-        });
-        let Some(base) = base else { fail!(emu, ERROR_INVALID_ADDRESS, false) };
-        FileManager::remove_view(emu, base)?;
-        emu.mem_free(base)?;
+        if !FileManager::unmap_view(emu, lpBaseAddress)? {
+            fail!(emu, ERROR_INVALID_ADDRESS, false);
+        }
         fail!(emu, ERROR_SUCCESS, true)
     }
 
@@ -5102,23 +5050,14 @@ impl Kernel32 {
         Ok(length)
     }
 
-    /// The APC runs as a new thread in the process of the target thread, and not when the target thread waits. The APC of a
-    /// suspended thread runs after the resume of the thread, before the thread.
     #[apihook("QueueUserAPC", argc = 3)]
     fn QueueUserAPC(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[pfnAPC, hThread, dwData] = argv else { unreachable!() };
         let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
-        let process = thread.borrow().process.clone();
-        let is_current = emu.get_current_thread().as_ref() == Some(&thread);
-        let is_suspended = !is_current && thread.borrow().suspend_count > 0;
-        let apc = emu.create_thread(pfnAPC, dwData, process.as_ref(), Some("apc"), is_suspended)?;
-        let Some((_, apc)) = apc else { return Ok(0) };
-        if is_suspended {
-            // The run of the APC waits for the resume of the target, not for a resume of its own thread.
-            apc.borrow_mut().suspend_count = 0;
-            thread.borrow_mut().pending_apcs.push(apc);
+        if thread.borrow().exit_code.is_some() {
+            fail!(emu, ERROR_GEN_FAILURE, 0);
         }
-        Ok(1)
+        Ok(emu.queue_apc(&thread, pfnAPC, dwData)?.into())
     }
 
     #[apihook("DuplicateHandle", argc = 7)]

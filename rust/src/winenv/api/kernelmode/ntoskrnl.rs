@@ -8,17 +8,16 @@ use super::lznt1;
 
 use crate::{
     emu_struct::EmuStruct,
-    errors::{EmuError, Result},
-    memmgr::{MapOptions, PAGE_SIZE},
+    errors::Result,
+    memmgr::PAGE_SIZE,
     pe::Headers,
     profiler::ProcessEventDetails,
     profiler_events::EventType,
     report::{ErrorType, RunType},
     shared::Shared,
-    util::winpath,
     windows::{
         common::get_datetime_from_filetime,
-        fileman::{File, FileManager, OpenOptions},
+        fileman::{File, FileManager, OpenOptions, ViewRequest},
         guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult, get_first_unmapped},
         kernel::DeviceOptions,
         loaders::get_prot_string,
@@ -2934,11 +2933,8 @@ impl Ntoskrnl {
         if Some(process) != emu.get_current_process() {
             return Ok(ddk::STATUS_SUCCESS);
         }
-        let base = emu.get_address_map(BaseAddress).map(|map| map.borrow().base);
-        let Some(base) = base else { return Ok(ddk::STATUS_NOT_MAPPED_VIEW) };
-        FileManager::remove_view(emu, base)?;
-        emu.mem_free(base)?;
-        Ok(ddk::STATUS_SUCCESS)
+        let is_unmapped = FileManager::unmap_view(emu, BaseAddress)?;
+        Ok(if is_unmapped { ddk::STATUS_SUCCESS } else { ddk::STATUS_NOT_MAPPED_VIEW })
     }
 
     // NTSTATUS ZwMapViewOfSection(
@@ -2970,48 +2966,24 @@ impl Ntoskrnl {
         };
         let PageProtection = PageProtection as u32;
 
-        let offset = if SectionOffset != 0 { emu.read_u64(SectionOffset)? } else { 0 };
-        let size = if ViewSize != 0 { emu.read_ptr(ViewSize)? } else { 0 };
-        let pref_address = emu.read_ptr(BaseAddress)?;
-        let size = match FileManager::get_view_size(&section, offset, size, pref_address)? {
-            Ok(size) => size,
+        let request = ViewRequest {
+            offset: if SectionOffset != 0 { emu.read_u64(SectionOffset)? } else { 0 },
+            size: if ViewSize != 0 { emu.read_ptr(ViewSize)? } else { 0 },
+            base_address: emu.read_ptr(BaseAddress)?,
+            perms: api::win_perms_to_emu_perms(PageProtection),
+            is_copy: PageProtection
+                & (PAGE_PROTECTION_FLAGS::PAGE_WRITECOPY | PAGE_PROTECTION_FLAGS::PAGE_EXECUTE_WRITECOPY)
+                != 0,
+            process: Some(process.clone()),
+            get_tag: |file, base| {
+                let file = file.map(|file| format!("{file}.")).unwrap_or_default();
+                format!("api.ZwMapViewOfSection.{file}0x{base:x}")
+            },
+        };
+        let (base, size) = match FileManager::map_view(emu, &section, request)? {
+            Ok(view) => view,
             Err(status) => return Ok(status),
         };
-
-        let file = section.borrow().backed_file.clone();
-        let mut data = Vec::new();
-        let mut file_name = String::new();
-        if let Some(file) = file {
-            data = file.borrow_mut().get_contents()?;
-            data.drain(..data.len().min(usize::try_from(offset).unwrap_or(usize::MAX)));
-            data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
-            file_name = winpath::basename(&file.borrow().path).replace('.', "_") + ".";
-        }
-
-        let (base, size) = match kernel32::get_view_range(emu, size, pref_address) {
-            Err(EmuError::OutOfMemory(_)) => return Ok(ddk::STATUS_NO_MEMORY),
-            range => range?,
-        };
-        if base == 0 {
-            return Ok(ddk::STATUS_CONFLICTING_ADDRESSES);
-        }
-        let is_copy = PageProtection
-            & (PAGE_PROTECTION_FLAGS::PAGE_WRITECOPY | PAGE_PROTECTION_FLAGS::PAGE_EXECUTE_WRITECOPY)
-            != 0;
-        let perms = api::win_perms_to_emu_perms(PageProtection);
-        emu.mem_map(
-            size,
-            MapOptions {
-                base: Some(base),
-                perms,
-                shared: !is_copy,
-                tag: Some(&format!("api.ZwMapViewOfSection.{file_name}0x{base:x}")),
-                process: Some(process.clone()),
-                ..Default::default()
-            },
-        )?;
-        emu.mem_write(base, &data)?;
-        FileManager::add_view(emu, &section, base, offset, size, perms)?;
         ctx.arg("BaseAddress").set_display(format!("{base:#x}"));
         ctx.arg("ViewSize").set_display(format!("{size:#x}"));
         api::write_ptr(emu, BaseAddress, base)?;

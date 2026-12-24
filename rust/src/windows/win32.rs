@@ -16,6 +16,7 @@ use crate::{
     util::{command_line::join_windows, winpath},
     windows::{
         common::{MACHINE_BASE, THISCALL_MEMBER, get_host_file_name},
+        fileman::FileManager,
         loaders::{
             DLL_PROCESS_ATTACH, ExportEntry, ImageSource, RuntimeModule, ShellcodeLoader, get_prot_string,
             make_pe_image,
@@ -867,6 +868,7 @@ impl WindowsEmulator {
         if let Some(thread) = run.borrow().thread.clone() {
             thread.borrow_mut().exit_code.get_or_insert(value & 0xFFFF_FFFF);
         }
+        FileManager::save_file_views(self)?;
         let mut files = Vec::new();
         for file in self.get_dropped_files()? {
             let mut file = file.borrow_mut();

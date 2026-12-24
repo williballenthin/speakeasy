@@ -238,6 +238,46 @@ fn a_view_has_a_valid_range_of_its_section() {
 }
 
 #[test]
+fn a_section_keeps_its_contents_without_a_view() {
+    let results = run_steps(json!([
+        ["call", "m", "kernel32!CreateFileMappingA", [0xffff_ffff_u32, 0, 4, 0, 0x2000, 0]],
+        ["call", "v", "kernel32!MapViewOfFile", ["m", 2, 0, 0, 0]],
+        ["write_ptr", "v", 0x1122_3344],
+        ["call", "r", "kernel32!VirtualFree", ["v", 0, 0x8000]],
+        ["call", "r", "kernel32!UnmapViewOfFile", ["v"]],
+        ["call", "v", "kernel32!MapViewOfFile", ["m", 4, 0, 0, 0]],
+        ["read", "v", 4],
+        ["alloc", "info", "00".repeat(28)],
+        ["call", "r", "kernel32!VirtualQuery", ["v", "info", 28]],
+    ]));
+    assert_eq!((&results[2]["return"], &results[2]["last_error"]), (&json!(0), &json!(87)));
+    assert_eq!(results[5], "44332211");
+    const PAGE_READONLY: &str = "02000000";
+    assert_eq!(results[6]["memory"]["info"].as_str().unwrap()[40..48], *PAGE_READONLY);
+}
+
+#[test]
+fn a_file_and_its_shared_view_have_the_same_contents() {
+    let results = run_steps(json!([
+        ["alloc", "name", encode_text("C:\\view.bin")],
+        ["alloc", "text", encode_text("0123456789")],
+        ["alloc", "count", "00000000"],
+        ["alloc", "out", "00".repeat(12)],
+        ["call", "f", "kernel32!CreateFileA", ["name", 0xc000_0000_u32, 0, 0, 2, 0, 0]],
+        ["call", "m", "kernel32!CreateFileMappingA", ["f", 0, 4, 0, 12, 0]],
+        ["call", "v", "kernel32!MapViewOfFile", ["m", 2, 0, 0, 0]],
+        ["call", "r", "kernel32!WriteFile", ["f", "text", 10, "count", 0]],
+        ["write_ptr", "v", 0x6463_6261],
+        ["call", "r", "kernel32!SetFilePointer", ["f", 0, 0, 0]],
+        ["call", "r", "kernel32!ReadFile", ["f", "out", 12, "count", 0]],
+        ["read", "v", 12],
+    ]));
+    let contents = "616263643435363738390000";
+    assert_eq!(results[5]["memory"]["out"], contents);
+    assert_eq!(results[6], contents);
+}
+
+#[test]
 fn an_image_view_can_be_larger_than_its_file() {
     const CREATE_ALWAYS: u32 = 2;
     const SEC_IMAGE: u32 = 0x100_0000;

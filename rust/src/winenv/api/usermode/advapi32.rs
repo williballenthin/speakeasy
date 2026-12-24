@@ -849,12 +849,12 @@ impl AdvApi32 {
 
         let path = get_service_path(&sname);
         if lpServiceName != 0 {
-            let key = emu.regman.create_key(&path)?;
-            let mut key = key.borrow_mut();
-            if key.get_value("ImagePath").is_some() {
+            if has_service(emu, &sname) {
                 emu.set_last_error(windefs::ERROR_SERVICE_EXISTS)?;
                 return Ok(0);
             }
+            let key = emu.regman.create_key(&path)?;
+            let mut key = key.borrow_mut();
             for (name, value) in
                 [("Type", dwServiceType), ("Start", dwStartType), ("ErrorControl", dwErrorControl)]
             {

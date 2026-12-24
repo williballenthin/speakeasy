@@ -1,15 +1,17 @@
 //! The emulated file system: files, pipes, file mappings and directories.
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
 
 use crate::bail;
+use crate::common::PERM_MEM_RWX;
 use crate::config::{ByteFillConfig, FileEntry, FileEntryFullPath, SpeakeasyConfig};
 use crate::errors::{EmuError, Result};
-use crate::memmgr::{ALLOCATION_GRANULARITY, PAGE_SIZE};
+use crate::memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE};
+use crate::pe::Pe;
 use crate::profiler::AccessDetails;
 use crate::profiler_events::EventType;
 use crate::resources::{does_config_file_exist, read_config_file};
@@ -35,6 +37,11 @@ const DIRECTORY_ENV_VARS: &[&str] = &[
     "userprofile",
     "windir",
 ];
+
+const WRITABLE_SECTION: u32 =
+    PAGE_PROTECTION_FLAGS::PAGE_READWRITE | PAGE_PROTECTION_FLAGS::PAGE_EXECUTE_READWRITE;
+/// The largest size to which a new file mapping extends its file.
+const MAX_FILE_GROWTH: u64 = 0x1000_0000;
 
 const NULL_DEVICE_PREFIXES: &[&str] = &["\\\\.\\", "\\??\\"];
 
@@ -84,19 +91,34 @@ pub struct FileMap {
     pub backed_file: Option<Shared<File>>,
     /// The views by their base address.
     pub views: IndexMap<u64, MapView>,
+    /// The pages of a mapping without a file that removed views wrote, by their offset.
+    pages: BTreeMap<u64, Vec<u8>>,
     pub size: u64,
     pub prot: u32,
 }
 
 impl FileMap {
     pub fn new(name: Option<String>, size: u64, prot: u32, backed_file: Option<Shared<File>>) -> Self {
-        Self { name, backed_file, views: IndexMap::new(), size, prot }
+        Self { name, backed_file, views: IndexMap::new(), pages: BTreeMap::new(), size, prot }
     }
 
     pub fn add_view(&mut self, base: u64, offset: u64, size: u64, protect: u32) {
         let view = MapView { base, offset, size, protect, process: None };
         self.views.insert(base, view);
     }
+}
+
+/// Where and how to map a view. `base_address` is 0 for any free address.
+pub struct ViewRequest {
+    pub offset: u64,
+    pub size: u64,
+    pub base_address: u64,
+    pub perms: u32,
+    /// The guest changes only its own copy of the view.
+    pub is_copy: bool,
+    pub process: Option<Shared<Process>>,
+    /// Get the tag of the memory from the file name and the base address.
+    pub get_tag: fn(Option<&str>, u64) -> String,
 }
 
 /// Get the views of a mapping that show writes through the other views.
@@ -290,6 +312,40 @@ impl File {
         }
     }
 
+    /// Extend the file with zeros to `size` bytes. A longer file keeps its size.
+    fn extend(&mut self, size: u64) -> Result<()> {
+        let buffer = self.get_buffer()?;
+        let mut buffer = buffer.borrow_mut();
+        let size = buffer.len().max(usize::try_from(size).unwrap_or(0));
+        buffer.resize(size, 0);
+        Ok(())
+    }
+
+    /// Write the pages of a view of `view_size` bytes at their offsets, without a change of the file size. A view that
+    /// changed counts as a write of all its bytes.
+    fn write_pages<'a>(
+        &mut self,
+        view_size: u64,
+        pages: impl Iterator<Item = (u64, &'a [u8])>,
+    ) -> Result<()> {
+        let buffer = self.get_buffer()?;
+        let mut buffer = buffer.borrow_mut();
+        let mut is_changed = false;
+        for (offset, page) in pages {
+            let start = usize::try_from(offset).map_or(buffer.len(), |start| start.min(buffer.len()));
+            let target = &mut buffer[start..];
+            let size = page.len().min(target.len());
+            if target[..size] != page[..size] {
+                target[..size].copy_from_slice(&page[..size]);
+                is_changed = true;
+            }
+        }
+        if is_changed {
+            self.count_written(view_size.min(buffer.len() as u64) as usize);
+        }
+        Ok(())
+    }
+
     pub fn remove_data(&mut self) -> Result<()> {
         self.get_buffer()?.borrow_mut().clear();
         self.pos = 0;
@@ -390,6 +446,11 @@ impl FileManager {
     ) -> Option<u64> {
         let is_file = hfile != 0 && hfile as u32 != u32::MAX;
         let file = if is_file { Some(Self::get_file(emu, hfile)?) } else { None };
+        if let Some(file) = &file
+            && prot & WRITABLE_SECTION != 0
+        {
+            file.borrow_mut().extend(size.min(MAX_FILE_GROWTH)).ok()?;
+        }
         let mapping = Shared::new(FileMap::new(name, size, prot, file));
         emu.fileman.mappings.push(mapping.clone());
         Some(emu.new_handle(Object::FileMap(mapping)))
@@ -408,7 +469,8 @@ impl FileManager {
             return Ok(Err(ddk::STATUS_MAPPED_ALIGNMENT));
         }
         let end = match &mapping.backed_file {
-            Some(file) => file.borrow_mut().get_size()?.max(mapping.size),
+            Some(file) if mapping.size == 0 => file.borrow_mut().get_size()?,
+            Some(_) => mapping.size,
             None => mapping.size.checked_next_multiple_of(PAGE_SIZE).unwrap_or(mapping.size),
         };
         let is_image = mapping.prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
@@ -490,8 +552,74 @@ impl FileManager {
         Some(emu.new_handle(Object::FileMap(mapping)))
     }
 
+    /// Map a view of a mapping, and return its base address and its size, or the NTSTATUS of a failure.
+    ///
+    /// A view of an image has the layout of the image in memory. The guest can read, change and execute its own copy.
+    pub fn map_view(
+        emu: &mut WindowsEmulator,
+        mapping: &Shared<FileMap>,
+        request: ViewRequest,
+    ) -> Result<std::result::Result<(u64, u64), u32>> {
+        let ViewRequest { offset, size, base_address, mut perms, is_copy, process, get_tag } = request;
+        let mut size = match Self::get_view_size(mapping, offset, size, base_address)? {
+            Ok(size) => size,
+            Err(status) => return Ok(Err(status)),
+        };
+        let file = mapping.borrow().backed_file.clone();
+        let is_image = file.is_some() && mapping.borrow().prot & PAGE_PROTECTION_FLAGS::SEC_IMAGE != 0;
+        let mut data = Vec::new();
+        if let Some(file) = &file {
+            let buffer = file.borrow_mut().get_buffer()?;
+            let buffer = buffer.borrow();
+            let start = usize::try_from(offset).map_or(buffer.len(), |start| start.min(buffer.len()));
+            let end = usize::try_from(size.next_multiple_of(PAGE_SIZE)).unwrap_or(usize::MAX);
+            data = buffer[start..start.saturating_add(end).min(buffer.len())].to_vec();
+        }
+        if is_image {
+            perms = PERM_MEM_RWX;
+            if let Ok(pe) = Pe::parse(&data) {
+                (data, size) = (pe.mapped, pe.headers.image_size);
+            }
+        }
+
+        let range = if base_address == 0 {
+            emu.get_valid_ranges(size, None, Some(ALLOCATION_GRANULARITY))
+        } else {
+            emu.get_valid_ranges(size, Some(base_address), None)
+        };
+        let (base, size) = match range {
+            Err(EmuError::OutOfMemory(_)) => return Ok(Err(ddk::STATUS_NO_MEMORY)),
+            range => range?,
+        };
+        if base_address != 0 && base != base_address {
+            return Ok(Err(ddk::STATUS_CONFLICTING_ADDRESSES));
+        }
+        let name = file.map(|file| winpath::basename(&file.borrow().path).replace('.', "_"));
+        let tag = get_tag(name.as_deref(), base);
+        let options = MapOptions {
+            base: Some(base),
+            perms,
+            tag: Some(&tag),
+            shared: !is_image && !is_copy,
+            process,
+            ..Default::default()
+        };
+        emu.mem_map(size, options)?;
+        emu.mem_write(base, &data)?;
+        let pages: Vec<_> = {
+            let mapping = mapping.borrow();
+            let pages = mapping.pages.range(offset..offset.saturating_add(size));
+            pages.map(|(start, page)| (base + (start - offset), page.clone())).collect()
+        };
+        for (address, page) in pages {
+            emu.mem_write(address, &page)?;
+        }
+        Self::add_view(emu, mapping, base, offset, size, perms)?;
+        Ok(Ok((base, size)))
+    }
+
     /// Add a view of a mapping at mapped memory. It has the same memory as the shared views that show the same bytes.
-    pub fn add_view(
+    fn add_view(
         emu: &mut WindowsEmulator,
         mapping: &Shared<FileMap>,
         base: u64,
@@ -519,10 +647,54 @@ impl FileManager {
         Ok(())
     }
 
-    /// Remove the view at the base address from its mapping. The memory stays mapped.
-    pub fn remove_view(emu: &mut WindowsEmulator, base: u64) -> Result<()> {
+    /// Unmap the view or the module at an address of the guest. Return false if there is none.
+    pub fn unmap_view(emu: &mut WindowsEmulator, address: u64) -> Result<bool> {
+        let map = emu.get_address_map(address).filter(|map| !map.borrow().free);
+        let Some(base) = map.map(|map| map.borrow().base) else { return Ok(false) };
         if let Some(mapping) = emu.fileman.get_mapping_from_addr(base) {
+            Self::save_views(emu, &mapping)?;
             mapping.borrow_mut().views.shift_remove(&base);
+        } else if emu.get_mod_from_addr(base).is_none() {
+            return Ok(false);
+        }
+        emu.mem_free(base)?;
+        Ok(true)
+    }
+
+    /// Get the mappings of a file, also those of the other handles of the file.
+    fn get_file_mappings(emu: &WindowsEmulator, file: &Shared<File>) -> Result<Vec<Shared<FileMap>>> {
+        let buffer = file.borrow_mut().get_buffer()?;
+        let is_same = |mapping: &&Shared<FileMap>| {
+            let mapping = mapping.borrow();
+            mapping.backed_file.as_ref().is_some_and(|file| file.borrow().data.as_ref() == Some(&buffer))
+        };
+        Ok(emu.fileman.mappings.iter().filter(is_same).cloned().collect())
+    }
+
+    /// Write the changes that the guest made through the views of files to the files.
+    pub fn save_file_views(emu: &WindowsEmulator) -> Result<()> {
+        for mapping in &emu.fileman.mappings {
+            if mapping.borrow().backed_file.is_some() {
+                Self::save_views(emu, mapping)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the pages of the shared views to the file of the mapping, or keep them if the mapping has no file.
+    fn save_views(emu: &WindowsEmulator, mapping: &Shared<FileMap>) -> Result<()> {
+        if mapping.borrow().prot & WRITABLE_SECTION == 0 {
+            return Ok(());
+        }
+        let views = get_shared_views(emu, mapping);
+        let mapping = &mut *mapping.borrow_mut();
+        for view in views {
+            let pages = emu.emu_eng.written_pages(view.base, view.size).into_iter().flatten();
+            let pages = pages.map(|(address, page)| (view.offset + (address - view.base), page));
+            match &mapping.backed_file {
+                Some(file) => file.borrow_mut().write_pages(view.size, pages)?,
+                None => mapping.pages.extend(pages.map(|(offset, page)| (offset, page.to_vec()))),
+            }
         }
         Ok(())
     }
@@ -693,6 +865,7 @@ impl FileManager {
         size: u64,
         buffer: u64,
     ) -> Result<Vec<u8>> {
+        Self::save_file_views(emu)?;
         let data = file.borrow_mut().get_data(size)?;
         let path = file.borrow().path.clone();
         let details =
@@ -712,10 +885,21 @@ impl FileManager {
         buffer: u64,
         at_end: bool,
     ) -> Result<()> {
+        Self::save_file_views(emu)?;
         if at_end {
             file.borrow_mut().add_data(data)?;
         } else {
             file.borrow_mut().write_data(data)?;
+        }
+        for mapping in Self::get_file_mappings(emu, file)? {
+            for view in get_shared_views(emu, &mapping) {
+                let contents = file.borrow_mut().get_buffer()?;
+                let contents = contents.borrow();
+                let start =
+                    usize::try_from(view.offset).map_or(contents.len(), |start| start.min(contents.len()));
+                let size = usize::try_from(view.size).unwrap_or(usize::MAX).min(contents.len() - start);
+                emu.mem_write(view.base, &contents[start..start + size])?;
+            }
         }
         let path = file.borrow().path.clone();
         let details = AccessDetails { data, buffer, size: Some(data.len() as u64), ..Default::default() };

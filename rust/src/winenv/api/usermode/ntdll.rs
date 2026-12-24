@@ -15,7 +15,7 @@ use crate::{
         api_registry::SymbolRef,
         common::normalize_dll_name,
         guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult},
-        objman::Process,
+        objman::{Process, Thread},
         seh,
         winemu::WindowsEmulator,
     },
@@ -250,6 +250,40 @@ impl Ntdll {
     #[apihook("NtContinue", argc = 2)]
     pub fn NtContinue(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
         seh::restore_context(emu, argv[0])
+    }
+
+    // NTSTATUS NtAlertResumeThread(HANDLE ThreadHandle, PULONG PreviousSuspendCount);
+    #[apihook("NtAlertResumeThread", argc = 2)]
+    fn NtAlertResumeThread(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> {
+        Ntoskrnl::ZwResumeThread(emu, argv, ctx)
+    }
+
+    // NTSTATUS NtTerminateThread(HANDLE ThreadHandle, NTSTATUS ExitStatus);
+    /// NULL is the current thread.
+    #[apihook("NtTerminateThread", argc = 2)]
+    fn NtTerminateThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+        let &[ThreadHandle, ExitStatus] = argv else { unreachable!() };
+        let thread =
+            if ThreadHandle == 0 { emu.get_current_thread() } else { emu.get_handle_object(ThreadHandle) };
+        let Some(thread) = thread else { return Ok(ddk::STATUS_INVALID_HANDLE) };
+        emu.terminate_thread(&thread, ExitStatus & 0xFFFF_FFFF);
+        Ok(ddk::STATUS_SUCCESS)
+    }
+
+    // NTSTATUS NtQueueApcThread(
+    //     HANDLE ThreadHandle, PPS_APC_ROUTINE ApcRoutine, PVOID ApcArgument1, PVOID ApcArgument2, PVOID ApcArgument3);
+    /// The routine gets only its first argument.
+    #[apihook("NtQueueApcThread", argc = 5)]
+    fn NtQueueApcThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
+        let &[ThreadHandle, ApcRoutine, ApcArgument1, ..] = argv else { unreachable!() };
+        let Some(thread) = emu.get_handle_object::<Shared<Thread>>(ThreadHandle) else {
+            return Ok(ddk::STATUS_INVALID_HANDLE);
+        };
+        if thread.borrow().exit_code.is_some() {
+            return Ok(ddk::STATUS_UNSUCCESSFUL);
+        }
+        emu.queue_apc(&thread, ApcRoutine, ApcArgument1)?;
+        Ok(ddk::STATUS_SUCCESS)
     }
 
     // NTSTATUS NtYieldExecution();

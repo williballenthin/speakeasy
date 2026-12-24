@@ -1038,11 +1038,32 @@ impl WindowsEmulator {
         Ok(count)
     }
 
+    /// Add a run for an APC of `thread`. Return false if the emulator has too many runs.
+    ///
+    /// The APC runs as a new thread in the process of the target thread, and not when the target thread waits. The APC
+    /// of a suspended thread runs after the resume of the thread, before the thread.
+    pub fn queue_apc(&mut self, thread: &Shared<Thread>, address: u64, parameter: u64) -> Result<bool> {
+        let process = thread.borrow().process.clone();
+        let is_suspended = self.curr_thread.as_ref() != Some(thread) && thread.borrow().suspend_count > 0;
+        let apc = self.create_thread(address, parameter, process.as_ref(), Some("apc"), is_suspended)?;
+        let Some((_, apc)) = apc else { return Ok(false) };
+        if is_suspended {
+            // The run of the APC waits for the resume of the target, not for a resume of its own thread.
+            apc.borrow_mut().suspend_count = 0;
+            thread.borrow_mut().pending_apcs.push(apc);
+        }
+        Ok(true)
+    }
+
     /// Set the exit code of `thread`, and remove its suspended runs. A thread that ended keeps its exit code.
     ///
     /// A queued run stays, because on Windows the thread runs from its creation and not only after the current run.
+    /// The run of the current thread ends.
     pub fn terminate_thread(&mut self, thread: &Shared<Thread>, exit_code: u64) {
         thread.borrow_mut().exit_code.get_or_insert(exit_code);
+        if self.curr_thread.as_ref() == Some(thread) {
+            self.end_run(None, false);
+        }
         let mut ended = std::mem::take(&mut thread.borrow_mut().pending_apcs);
         ended.push(thread.clone());
         self.suspended_runs

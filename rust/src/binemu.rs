@@ -80,23 +80,6 @@ pub struct DynCodeWatches {
     entries: Vec<(u64, u64)>,
 }
 
-/// Get the start and end offsets of each run of pages in data that are not all zeros.
-pub fn get_spans_between_zero_pages(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (index, page) in data.chunks(PAGE_SIZE as usize).enumerate() {
-        if page.iter().all(|byte| *byte == 0) {
-            continue;
-        }
-        let start = index * PAGE_SIZE as usize;
-        let end = start + page.len();
-        match spans.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            _ => spans.push((start, end)),
-        }
-    }
-    spans
-}
-
 /// Get the offset and the text of each ANSI string of at least 4 characters in a buffer.
 pub fn get_ansi_strings(data: &[u8]) -> Vec<(usize, String)> {
     static PATTERN: LazyLock<Regex> =
@@ -620,6 +603,28 @@ impl WindowsEmulator {
         self.ptr_size
     }
 
+    /// Get the offset and the data of each run of pages in mapped memory that are not all zeros.
+    fn get_written_spans(&self, address: u64, size: u64) -> Vec<(usize, Vec<u8>)> {
+        let mut spans: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (start, page) in self.emu_eng.written_pages(address, size).into_iter().flatten() {
+            if page.iter().all(|byte| *byte == 0) {
+                continue;
+            }
+            let offset = (start - address) as usize;
+            match spans.last_mut() {
+                Some((start, data)) if *start + data.len() == offset => data.extend(page),
+                _ => spans.push((offset, page.to_vec())),
+            }
+        }
+        // The last character of a UTF-16 string can end with the first byte of the zero page after the span.
+        for (start, data) in &mut spans {
+            if ((*start + data.len()) as u64) < size {
+                data.push(0);
+            }
+        }
+        spans
+    }
+
     /// Get the ANSI and UTF-16 strings of the stacks and of the memory that API handlers allocated.
     pub(crate) fn get_mem_strings_of_maps(&mut self) -> Result<MemStrings> {
         let mut ansi_strings = IndexSet::new();
@@ -632,13 +637,10 @@ impl WindowsEmulator {
                 }
                 (map.base, map.size)
             };
-            let data = self.mem_read(base, size as usize - 1)?;
-            for (start, end) in get_spans_between_zero_pages(&data) {
-                // The last character of a UTF-16 string can end with the first byte of the next page.
-                let part = &data[start..(end + 1).min(data.len())];
+            for (start, part) in self.get_written_spans(base, size - 1) {
                 ansi_strings
-                    .extend(get_ansi_strings(part).into_iter().map(|(offset, text)| (start + offset, text)));
-                let strings = get_unicode_strings(part);
+                    .extend(get_ansi_strings(&part).into_iter().map(|(offset, text)| (start + offset, text)));
+                let strings = get_unicode_strings(&part);
                 unicode_strings.extend(strings.into_iter().map(|(offset, text)| (start + offset, text)));
             }
         }
