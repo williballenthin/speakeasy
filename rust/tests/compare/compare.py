@@ -106,7 +106,7 @@ def compare_reports(expected: dict, actual: dict) -> list[tuple[str, str]]:
             differences.append((group, text))
             continue
         for key in [*a, *(key for key in b if key not in a)]:
-            found = key != "events" and find_difference(a.get(key), b.get(key), key)
+            found = key not in {"events", *COUNTS} and find_difference(a.get(key), b.get(key), key)
             if found:
                 text = f"run {index} {found[0]}\n    python: {shorten(found[1])}\n    rust:   {shorten(found[2])}"
                 differences.append((f"run.{key}", text))

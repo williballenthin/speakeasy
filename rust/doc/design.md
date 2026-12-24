@@ -68,7 +68,7 @@ Where Unicorn does not follow the manual of the processor, the engine follows th
 
 The text of an instruction in the report and in the log is the output of Zydis, for example `call [0x00403030]`. Python uses Capstone, which gives `call dword ptr [0x403030]`.
 
-The number of instructions and the numbers of memory accesses in the report are not those of the Python version. Unicorn counts some instructions two times when they change their own code, and splits an access of 16 bytes. The report has no accesses to the descriptor table, which the processor reads when a segment register changes. The coverage omits an instruction that the run only reaches but does not execute, such as the one after `int 0x29`. The time stamp counter gets one tick for each instruction, at a rate of 1 GHz, so that two runs of a sample give the same report.
+The number of instructions and the numbers of memory accesses in the report are not those of the Python version. Unicorn counts some instructions two times when they change their own code, and splits an access of 16 bytes. An access that faults does not count. The report has no accesses to the descriptor table, which the processor reads when a segment register changes. The coverage omits an instruction that the run only reaches but does not execute, such as the one after `int 0x29`. The time stamp counter gets one tick for each instruction, at a rate of 1 GHz, so that two runs of a sample give the same report.
 
 The text of the help, of the errors of the command line and of the errors of the config comes from `clap`, `serde` and `serde_json`. The exit codes are the same as in Python. An error of the config gives the path of the first wrong field, and the log has no colors and no line wrapping.
 

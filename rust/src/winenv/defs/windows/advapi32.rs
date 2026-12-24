@@ -53,7 +53,7 @@ const OWN_PROCESS: u32 = ENUM_SERVICE_TYPE::SERVICE_WIN32_OWN_PROCESS;
 const RUNNING: u32 = SERVICE_STATUS_CURRENT_STATE::SERVICE_RUNNING;
 const STOPPED: u32 = SERVICE_STATUS_CURRENT_STATE::SERVICE_STOPPED;
 
-// Win32 services that EnumServicesStatus reports: (name, display name, type, state)
+// Win32 services of a Windows installation, which EnumServicesStatus reports and OpenService opens: (name, display name, type, state)
 pub const EMULATED_SERVICES: &[(&str, &str, u32, u32)] = &[
     ("Dhcp", "DHCP Client", SHARE_PROCESS, RUNNING),
     ("Dnscache", "DNS Client", SHARE_PROCESS, RUNNING),
@@ -62,12 +62,33 @@ pub const EMULATED_SERVICES: &[(&str, &str, u32, u32)] = &[
     ("LanmanWorkstation", "Workstation", SHARE_PROCESS, RUNNING),
     ("Schedule", "Task Scheduler", SHARE_PROCESS, RUNNING),
     ("Winmgmt", "Windows Management Instrumentation", SHARE_PROCESS, RUNNING),
+    ("BFE", "Base Filtering Engine", SHARE_PROCESS, RUNNING),
+    ("BITS", "Background Intelligent Transfer Service", SHARE_PROCESS, RUNNING),
+    ("CertPropSvc", "Certificate Propagation", SHARE_PROCESS, RUNNING),
+    ("CryptSvc", "Cryptographic Services", SHARE_PROCESS, RUNNING),
+    ("EventSystem", "COM+ Event System", SHARE_PROCESS, RUNNING),
+    ("gpsvc", "Group Policy Client", SHARE_PROCESS, RUNNING),
+    ("iphlpsvc", "IP Helper", SHARE_PROCESS, RUNNING),
+    ("MpsSvc", "Windows Firewall", SHARE_PROCESS, RUNNING),
+    ("ProfSvc", "User Profile Service", SHARE_PROCESS, RUNNING),
+    ("SENS", "System Event Notification Service", SHARE_PROCESS, RUNNING),
+    ("ShellHWDetection", "Shell Hardware Detection", SHARE_PROCESS, RUNNING),
+    ("Themes", "Themes", SHARE_PROCESS, RUNNING),
+    ("WinDefend", "Windows Defender", OWN_PROCESS, RUNNING),
+    ("wscsvc", "Security Center", SHARE_PROCESS, RUNNING),
+    ("wuauserv", "Windows Update", SHARE_PROCESS, RUNNING),
     ("Fax", "Fax", OWN_PROCESS, STOPPED),
     ("RemoteRegistry", "Remote Registry", SHARE_PROCESS, STOPPED),
     ("SNMPTRAP", "SNMP Trap", OWN_PROCESS, STOPPED),
     ("TapiSrv", "Telephony", SHARE_PROCESS, STOPPED),
     ("WebClient", "WebClient", SHARE_PROCESS, STOPPED),
     ("seclogon", "Secondary Logon", SHARE_PROCESS, STOPPED),
+    ("AeLookupSvc", "Application Experience", SHARE_PROCESS, STOPPED),
+    ("Browser", "Computer Browser", SHARE_PROCESS, STOPPED),
+    ("TrustedInstaller", "Windows Modules Installer", OWN_PROCESS, STOPPED),
+    ("VSS", "Volume Shadow Copy", OWN_PROCESS, STOPPED),
+    ("swprv", "Microsoft Software Shadow Copy Provider", OWN_PROCESS, STOPPED),
+    ("wbengine", "Block Level Backup Engine Service", OWN_PROCESS, STOPPED),
 ];
 
 emu_struct! {
