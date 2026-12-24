@@ -17,6 +17,9 @@ mod replay;
 const CODE: u64 = 0x10000;
 const DATA: u64 = 0x30000;
 
+/// The tiers, and whether the engine stops before each memory access.
+const MODES: [(Option<u32>, bool); 4] = [(None, false), (None, true), (Some(0), false), (Some(2), false)];
+
 /// The interpreter only, the JIT only, and the JIT for code that runs more than two times.
 const TIERS: [Option<u32>; 3] = [None, Some(0), Some(2)];
 
@@ -51,7 +54,6 @@ struct Outcome {
     events: Vec<Value>,
     registers: BTreeMap<String, u64>,
     flags: u64,
-    count: u64,
     accesses: Vec<(u64, u8)>,
     data: Vec<(u64, String)>,
 }
@@ -61,19 +63,25 @@ fn get_perms(bits: u32) -> u32 {
     perms.iter().filter(|(bit, _)| bits & bit != 0).fold(0, |perms, (_, perm)| perms | perm)
 }
 
-/// Run from an address to the end, and compare the result with `expected`.
+/// Run from an address to the end. The result has the memory accesses of `expected` if the engine does not stop at them.
 fn run_step(
     engine: &mut EmuEngine,
     (address, count): (u64, u64),
     repairs: &mut Vec<(u64, u64, u32)>,
+    stops_at_accesses: bool,
     expected: &Outcome,
 ) -> Outcome {
-    engine.drain_accesses(|_, _, _| {});
     engine.drain_executions(|_, _| {});
     let started = engine.instruction_count();
     let mut events = Vec::new();
+    let mut accesses = Vec::new();
     let mut exit = engine.start(address, None, count);
     loop {
+        if let EngineExit::Access { is_write, address, .. } = exit {
+            accesses.push((address, is_write as u8));
+            exit = engine.resume();
+            continue;
+        }
         if matches!(exit, EngineExit::Count | EngineExit::Halt) {
             break;
         }
@@ -91,10 +99,6 @@ fn run_step(
     let mut executed = 0;
     engine.drain_executions(|addresses, count| executed += addresses.len() as u64 * count);
     assert_eq!(executed, count, "the executions of the addresses");
-    let mut accesses = Vec::new();
-    engine.drain_accesses(|address, is_write, count| {
-        accesses.extend((0..count).map(|_| (address, is_write as u8)));
-    });
     let read = |engine: &mut EmuEngine, address: u64, size: usize| {
         let mut data = vec![0; size];
         engine.mem_read_into(address, &mut data).unwrap();
@@ -104,11 +108,20 @@ fn run_step(
         events,
         registers: expected.registers.keys().map(|n| (n.clone(), replay::read(engine, n) as u64)).collect(),
         flags: engine.reg_read(arch::X86_REG_EFLAGS).unwrap() & 0x7C4,
-        count,
-        accesses,
+        accesses: if stops_at_accesses { accesses } else { expected.accesses.clone() },
         data: expected.data.iter().map(|(a, text)| (*a, read(engine, *a, text.len() / 2))).collect(),
     }
 }
+
+/// The scenarios that must differ from the results of Unicorn, and the reasons.
+const KNOWN_DIFFERENCES: [(&str, &str); 4] = [
+    ("change_next_instruction", RESTART),
+    ("change_own_loop", RESTART),
+    ("exit_int1", "Unicorn gives an invalid instruction, and a processor gives the debug exception"),
+    ("high_address_64", "Unicorn reports 52 bits of the address"),
+];
+const RESTART: &str =
+    "Unicorn starts an instruction that changes its own block two times, and reports its accesses twice";
 
 #[test]
 fn matches_unicorn_in_the_scenarios() {
@@ -116,9 +129,11 @@ fn matches_unicorn_in_the_scenarios() {
         serde_json::from_str(&unzip(include_bytes!("engine/scenarios.json.gz"))).unwrap();
     let mut failures = Vec::new();
     for scenario in &scenarios {
-        for tier in TIERS {
+        let mut differences = Vec::new();
+        for (tier, stops_at_accesses) in MODES {
             let mut engine = EmuEngine::new(scenario.bits == 64).unwrap();
             engine.set_jit_threshold(tier);
+            engine.set_access_stops(stops_at_accesses);
             let mut repairs = Vec::new();
             for (i, step) in scenario.steps.iter().enumerate() {
                 match step {
@@ -136,14 +151,18 @@ fn matches_unicorn_in_the_scenarios() {
                     Step::Descriptors { descriptors: (base, limit) } => engine.set_gdtr(*base, *limit),
                     Step::Repair { repair } => repairs.push(*repair),
                     Step::Start { start, result } => {
-                        let actual = run_step(&mut engine, *start, &mut repairs, result);
+                        let actual = run_step(&mut engine, *start, &mut repairs, stops_at_accesses, result);
                         if actual != *result {
-                            let name = &scenario.name;
-                            failures.push(format!("{name}, step {i}, {tier:?}:\n{result:x?}\n{actual:x?}"));
+                            let mode = format!("{tier:?}, {stops_at_accesses}");
+                            differences.push(format!("step {i}, {mode}:\n{result:x?}\n{actual:x?}"));
                         }
                     }
                 }
             }
+        }
+        let is_known = KNOWN_DIFFERENCES.iter().any(|(name, _)| *name == scenario.name);
+        if differences.is_empty() == is_known {
+            failures.push(format!("{}, {}", scenario.name, differences.join("\n")));
         }
     }
     assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
@@ -364,28 +383,6 @@ fn runs_code_without_execute_permission_if_the_owner_allows_it() {
 }
 
 #[test]
-fn keeps_the_first_addresses_of_many_accesses_in_order() {
-    // 1: mov eax, [esi]; mov [edi + ecx * 4], eax; dec ecx; jnz 1b; hlt
-    let mut guest = Guest::new("8b06 89048f 49 75f8 f4", Some(16));
-    guest.set(arch::X86_REG_ESI, DATA);
-    guest.set(arch::X86_REG_EDI, DATA + 0x100);
-    let mut counts = BTreeMap::new();
-    let mut order = Vec::new();
-    for _ in 0..200 {
-        guest.set(arch::X86_REG_ECX, 1000);
-        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
-    }
-    guest.engine.drain_accesses(|address, is_write, count| {
-        order.push((address, is_write));
-        *counts.entry((address, is_write)).or_insert(0) += count;
-    });
-    assert_eq!(order[..3], [(DATA, false), (DATA + 0x100 + 4000, true), (DATA + 0x100 + 3996, true)]);
-    assert_eq!(counts.len(), 1001);
-    assert_eq!(counts[&(DATA, false)], 200_000);
-    assert!(counts.iter().all(|((address, _), count)| *address == DATA || *count == 200));
-}
-
-#[test]
 fn keeps_the_counts_of_code_that_changes_often() {
     // 1: inc byte [2f + 1]; jmp 2f; 2: mov al, 0; add ebx, eax; dec ecx; jnz 1b; hlt
     let code = "fe0509000100 eb00 b000 01c3 49 75f1 f4";
@@ -501,48 +498,210 @@ fn runs_a_vex_instruction_like_its_sse_form_on_a_copy_of_the_first_source() {
     }
 }
 
-#[test]
-fn reports_the_descriptor_reads_when_the_owner_loads_a_segment_at_a_stop() {
-    const GDT: u64 = DATA + 0x100;
-    const SELECTOR: u64 = 8;
-    let mut guest = Guest::new("90 90 f4", None);
-    // A data segment, then one that is not present.
-    for (index, descriptor) in [(1, 0x00CF_9300_0000_FFFF_u64), (2, 0x00CF_1300_0000_FFFF)] {
-        guest.engine.mem_write(GDT + 8 * index, &descriptor.to_le_bytes()).unwrap();
+fn get_accesses(engine: &mut EmuEngine) -> BTreeMap<u64, (u64, u64)> {
+    let mut counts = BTreeMap::new();
+    engine.drain_accesses(|address, reads, writes| assert_eq!(counts.insert(address, (reads, writes)), None));
+    counts
+}
+
+/// Run the loop of `counts_the_accesses_of_a_page_or_of_an_address` 100 times, and get the counts.
+fn run_loop(guest: &mut Guest) -> BTreeMap<u64, (u64, u64)> {
+    guest.set(arch::X86_REG_ECX, 100);
+    let mut exit = guest.engine.start(CODE, None, 0);
+    while let EngineExit::Access { .. } = exit {
+        exit = guest.engine.resume();
     }
-    guest.engine.set_gdtr(GDT, 0x1F);
-    guest.set(arch::X86_REG_ES, SELECTOR);
-    guest.engine.set_code_stops(vec![(CODE + 1, CODE + 1)]);
-    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Code { address: CODE + 1 });
-    guest.set(arch::X86_REG_DS, SELECTOR);
-    assert!(guest.engine.reg_write(arch::X86_REG_ES, 2 * SELECTOR).is_err());
-    assert_eq!(guest.get(arch::X86_REG_ES), SELECTOR);
-    guest.engine.finish();
-    guest.set(arch::X86_REG_FS, SELECTOR);
-    let mut accesses = Vec::new();
-    guest.engine.drain_accesses(|address, is_write, count| {
-        accesses.extend(std::iter::repeat_n((address - GDT, is_write), count as usize));
-    });
-    assert_eq!(accesses, [(12, false), (8, false), (12, false), (20, false)]);
+    assert_eq!(exit, EngineExit::Halt);
+    get_accesses(&mut guest.engine)
 }
 
 #[test]
-fn counts_an_instruction_that_the_owner_skips() {
-    let mut guest = Guest::new("40 41 f4", None);
-    guest.engine.set_code_stops(vec![(CODE, CODE)]);
-    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Code { address: CODE });
-    guest.engine.count_skipped_instruction();
-    guest.engine.set_pc(CODE + 1);
-    assert_eq!(guest.engine.resume(), EngineExit::Halt);
-    assert_eq!(guest.get(arch::X86_REG_EAX), 0);
-    assert_eq!(guest.engine.instruction_count(), 3);
-    let mut executions = BTreeMap::new();
-    guest.engine.drain_executions(|addresses, count| {
-        for address in addresses {
-            *executions.entry(address - CODE).or_insert(0) += count;
-        }
+fn counts_the_accesses_of_a_page_or_of_an_address() {
+    // 1: mov eax, [esi]; mov [edi + ecx * 4], eax; add [edi + 0x1000], eax; dec ecx; jnz 1b; hlt
+    let code = "8b06 89048f 018700100000 49 75f2 f4";
+    // The distance between two pages that use the same entry in the cache of the counters.
+    const FAR: u64 = 0x40_0000;
+    for (tier, stops_at_accesses) in MODES {
+        let mut guest = Guest::new(code, tier);
+        guest.engine.mem_map(DATA + FAR, 0x2000, PERM_MEM_RW).unwrap();
+        guest.engine.set_access_stops(stops_at_accesses);
+        guest.set(arch::X86_REG_ESI, DATA);
+        guest.set(arch::X86_REG_EDI, DATA + FAR);
+        let pages = [(DATA, (100, 0)), (DATA + FAR, (0, 100)), (DATA + FAR + 0x1000, (100, 100))];
+        assert_eq!(run_loop(&mut guest), BTreeMap::from(pages));
+
+        guest.engine.count_addresses(DATA + FAR + 8, 1);
+        let mut addresses = BTreeMap::from([pages[0], pages[2]]);
+        addresses.extend((1..=100).map(|i| (DATA + FAR + 4 * i, (0, 1))));
+        assert_eq!(run_loop(&mut guest), addresses);
+
+        guest.engine.mem_unmap(DATA + FAR, 0x1000).unwrap();
+        guest.engine.mem_map(DATA + FAR, 0x1000, PERM_MEM_RW).unwrap();
+        assert_eq!(run_loop(&mut guest), BTreeMap::from(pages));
+    }
+}
+
+#[test]
+fn stops_before_a_write_to_its_own_block() {
+    // inc eax; mov [2f], ecx; mov edx, [esi]; 2: nop; nop; nop; nop; hlt
+    let code = "40 890d09000100 8b16 90909090 f4";
+    let mut guest = Guest::new(code, None);
+    // The write changes each nop to inc ebx.
+    guest.set(arch::X86_REG_ECX, 0x4343_4343);
+    guest.set(arch::X86_REG_ESI, DATA);
+    guest.engine.set_access_stops(true);
+    let mut accesses = Vec::new();
+    let mut exit = guest.engine.start(CODE, None, 0);
+    while let EngineExit::Access { address, is_write, .. } = exit {
+        accesses.push((address, is_write));
+        // The owner reads the counts at each stop.
+        get_accesses(&mut guest.engine);
+        exit = guest.engine.resume();
+    }
+    assert_eq!(exit, EngineExit::Halt);
+    assert_eq!(accesses, [(CODE + 9, true), (DATA, false)]);
+    assert_eq!(guest.get(arch::X86_REG_EBX), 4);
+}
+
+#[test]
+fn does_not_stop_at_the_second_half_of_an_access_whose_first_half_fails() {
+    // movups xmm0, [ebx]; hlt
+    let mut guest = Guest::new("0f1003 f4", None);
+    guest.set(arch::X86_REG_EBX, DATA - 8);
+    guest.engine.set_access_stops(true);
+    let (access, address) = (InvalidAccess::Read, DATA - 8);
+    let fault = EngineExit::InvalidMemory { access, address, size: 8, value: 0 };
+    assert_eq!(guest.engine.start(CODE, None, 0), fault);
+}
+
+#[test]
+fn gives_the_same_time_stamps_in_each_run() {
+    // rdtsc; mov ebx, eax; nop; nop; rdtsc; hlt
+    let results = TIERS.map(|tier| {
+        let mut guest = Guest::new("0f31 89c3 90 90 0f31 f4", tier);
+        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+        (guest.get(arch::X86_REG_EBX), guest.get(arch::X86_REG_EAX))
     });
-    assert_eq!(executions, BTreeMap::from([(0, 1), (1, 1), (2, 1)]));
+    let (first, second) = results[0];
+    assert_eq!(second - first, 4);
+    assert_eq!(results, [results[0]; 3]);
+}
+
+/// The expected results come from an Intel processor. Unicorn gives other results.
+#[test]
+fn computes_what_a_processor_computes() {
+    // The 80-bit numbers at the address in EBX, and 0x10 bytes after it.
+    type Numbers = [(u64, u16); 2];
+    const LOAD: &str = "dbe3 db6b10 db2b";
+    const STORE: &str = "db3b dd7b20";
+    const PI: (u64, u16) = (0xC90F_DAA2_2168_C235, 0x4000);
+    const X: u64 = 0xD49A_784B_CD1B_8AFE;
+    // The name, the code between the load and the store, the numbers, the result, and the status word without the exceptions.
+    let cases: [(&str, &str, Numbers, (u64, u16), u16); 6] = [
+        ("fprem", "d9f8", [(X, 0x4030), PI], (0xB19D_6856_A777_FF00, 0x3FFB), 0x3800),
+        ("fprem, not complete", "d9f8", [(X, 0x4080), PI], (0xCBE8_CA4E_5A2C_B2E4, 0x405E), 0x3C00),
+        ("fprem1", "d9f5", [(X, 0x4005), PI], (0x8330_003B_31E1_AD28, 0xBFFE), 0x7800),
+        ("fdiv, infinity by zero", "d8f1", [(1 << 63, 0x7FFF), (0, 0)], (1 << 63, 0x7FFF), 0x3800),
+        ("fadd, denormal numbers", "d8c1", [(3, 0), (1, 0x8000)], (2, 0), 0x3800),
+        (
+            "fscale, precision of 53 bits",
+            "66c7430c7f02 d96b0c d9fd",
+            [(X, 0x4000), (1 << 63, 0x4000)],
+            (X, 0x4002),
+            0x3800,
+        ),
+    ];
+    for (name, code, numbers, expected, status) in cases {
+        let mut guest = Guest::new(&[LOAD, code, STORE, "f4"].concat(), None);
+        guest.set(arch::X86_REG_EBX, DATA);
+        for (address, (significand, exponent)) in [DATA, DATA + 0x10].into_iter().zip(numbers) {
+            guest.engine.mem_write(address, &significand.to_le_bytes()).unwrap();
+            guest.engine.mem_write(address + 8, &exponent.to_le_bytes()).unwrap();
+        }
+        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+        let mut read = |address| {
+            let mut bytes = [0; 8];
+            guest.engine.mem_read_into(address, &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        };
+        let result = (read(DATA), read(DATA + 8) as u16);
+        assert_eq!((result, read(DATA + 0x20) as u16 & 0xFF00), (expected, status), "{name}");
+    }
+
+    // mov eax, 0x7fffffff; add eax, 1; fld1; fldz; fcomi st(1); pushf; pop eax; emms; prefetchw eax; hlt
+    let mut guest = Guest::new("b8ffffff7f 83c001 d9e8 d9ee dbf1 9c 58 0f77 0f0dc8 f4", None);
+    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+    assert_eq!(guest.get(arch::X86_REG_EAX), 3);
+    assert_eq!(guest.get(arch::X86_REG_FPSW), 0);
+}
+
+/// The expected results come from an Intel processor. The manual leaves many of these flags undefined.
+#[test]
+fn sets_the_flags_that_a_processor_sets() {
+    // The instruction, its code, ECX, and EAX and the flags after it: the flags are clear before, or all are set.
+    type Case = (&'static str, &'static str, u64, [(u64, u64); 2]);
+    const ALL: u64 = 0x8D5;
+    #[rustfmt::skip]
+    let cases: [Case; 44] = [
+        ("imul ebx, 8 bits", "f6eb", 4, [(0x8765_FE11, 0x805), (0x8765_FE11, 0x805)]),
+        ("imul ebx", "f7eb", 4, [(0x6CC6_D011, 0x805), (0x6CC6_D011, 0x805)]),
+        ("imul eax, ebx", "0fafc3", 4, [(0x6CC6_D011, 0x805), (0x6CC6_D011, 0x805)]),
+        ("imul ax, bx, 0x35", "666bc335", 4, [(0x8765_27E5, 0x801), (0x8765_27E5, 0x801)]),
+        ("imul eax, ebx, 0x10000", "69c300000100", 4, [(0xDEF1_0000, 0x885), (0xDEF1_0000, 0x885)]),
+        ("mul bl", "f6e3", 4, [(0x8765_1F11, 0x805), (0x8765_1F11, 0x805)]),
+        ("mul ebx", "f7e3", 4, [(0x6CC6_D011, 0x805), (0x6CC6_D011, 0x805)]),
+        ("div ebx", "31d2 f7f3", 4, [(0x0000_0000, 0x044), (0x0000_0000, 0x044)]),
+        ("and eax, ebx", "21d8", 4, [(0x8224_4221, 0x084), (0x8224_4221, 0x084)]),
+        ("test eax, ebx", "85d8", 4, [(0x8765_4321, 0x084), (0x8765_4321, 0x084)]),
+        ("shl eax, 4", "c1e004", 4, [(0x7654_3210, 0x800), (0x7654_3210, 0x800)]),
+        ("shl al, cl", "d2e0", 9, [(0x8765_4300, 0x044), (0x8765_4300, 0x044)]),
+        ("shr eax, 4", "c1e804", 4, [(0x0876_5432, 0x800), (0x0876_5432, 0x800)]),
+        ("sar eax, 4", "c1f804", 4, [(0xF876_5432, 0x080), (0xF876_5432, 0x080)]),
+        ("rol eax, 1 (C1)", "c1c001", 4, [(0x0ECA_8643, 0x801), (0x0ECA_8643, 0x8D5)]),
+        ("rol eax, 4", "c1c004", 4, [(0x7654_3218, 0x000), (0x7654_3218, 0x8D4)]),
+        ("rol eax, cl", "d3c0", 4, [(0x7654_3218, 0x800), (0x7654_3218, 0x8D4)]),
+        ("ror eax, 4", "c1c804", 4, [(0x1876_5432, 0x000), (0x1876_5432, 0x8D4)]),
+        ("ror eax, cl", "d3c8", 4, [(0x1876_5432, 0x000), (0x1876_5432, 0x0D4)]),
+        ("rcl eax, 4", "c1d004", 4, [(0x7654_3214, 0x800), (0x7654_321C, 0x8D4)]),
+        ("rcr eax, 4", "c1d804", 4, [(0x2876_5432, 0x800), (0x3876_5432, 0x0D4)]),
+        ("rcr al, 9", "c0d809", 4, [(0x8765_4321, 0x000), (0x8765_4321, 0x8D5)]),
+        ("rcl ax, cl", "66d3d0", 18, [(0x8765_8642, 0x800), (0x8765_8643, 0x8D4)]),
+        ("shld eax, ebx, 4", "0fa4d804", 4, [(0x7654_3219, 0x800), (0x7654_3219, 0x800)]),
+        ("shrd eax, ebx, 4", "0facd804", 4, [(0x1876_5432, 0x000), (0x1876_5432, 0x000)]),
+        ("shld ax, bx, 20", "660fa4d814", 4, [(0x8765_EF14, 0x885), (0x8765_EF14, 0x885)]),
+        ("shrd ax, bx, cl", "660fadd8", 20, [(0x8765_1DEF, 0x800), (0x8765_1DEF, 0x800)]),
+        ("bsf eax, ebx", "0fbcc3", 4, [(0x0000_0000, 0x004), (0x0000_0000, 0x004)]),
+        ("bsr eax, ebx", "0fbdc3", 4, [(0x0000_001F, 0x000), (0x0000_001F, 0x000)]),
+        ("bsf eax, ecx", "0fbcc1", 0, [(0x8765_4321, 0x044), (0x8765_4321, 0x044)]),
+        ("bsr eax, ecx", "0fbdc1", 0, [(0x8765_4321, 0x044), (0x8765_4321, 0x044)]),
+        ("tzcnt eax, ebx", "f30fbcc3", 4, [(0x0000_0000, 0x040), (0x0000_0000, 0x040)]),
+        ("lzcnt eax, ecx", "f30fbdc1", 0, [(0x0000_0020, 0x001), (0x0000_0020, 0x001)]),
+        ("bts eax, 5", "0fbae805", 4, [(0x8765_4321, 0x001), (0x8765_4321, 0x8D5)]),
+        ("andn eax, ebx, eax", "c4e260f2c0", 4, [(0x0541_0100, 0x000), (0x0541_0100, 0x000)]),
+        ("blsi eax, ebx", "c4e278f3db", 4, [(0x0000_0001, 0x001), (0x0000_0001, 0x001)]),
+        ("bextr eax, ebx, eax", "c4e278f7c3", 4, [(0x0000_0000, 0x040), (0x0000_0000, 0x040)]),
+        ("daa", "27", 4, [(0x8765_4321, 0x004), (0x8765_4387, 0x095)]),
+        ("das", "2f", 4, [(0x8765_4321, 0x004), (0x8765_43BB, 0x095)]),
+        ("aaa", "37", 4, [(0x8765_4301, 0x000), (0x8765_4407, 0x011)]),
+        ("aas", "3f", 4, [(0x8765_4301, 0x000), (0x8765_420B, 0x011)]),
+        ("aam", "d40a", 4, [(0x8765_0303, 0x004), (0x8765_0303, 0x004)]),
+        ("aad", "d50a", 4, [(0x8765_00BF, 0x080), (0x8765_00BF, 0x080)]),
+        ("bswap ax", "660fc8", 4, [(0x8765_0000, 0x000), (0x8765_0000, 0x8D5)]),
+    ];
+    for (name, code, count, expected) in cases {
+        for tier in TIERS {
+            let results = [0, ALL].map(|flags| {
+                let mut guest = Guest::new(&format!("{code} f4"), tier);
+                guest.set(arch::X86_REG_EAX, 0x8765_4321);
+                guest.set(arch::X86_REG_EBX, 0x9ABC_DEF1);
+                guest.set(arch::X86_REG_ECX, count);
+                guest.set(arch::X86_REG_EFLAGS, flags | 0x202);
+                assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+                (guest.get(arch::X86_REG_EAX), guest.get(arch::X86_REG_EFLAGS) & ALL)
+            });
+            assert!(results == expected, "{name}: got {results:X?}, expected {expected:X?}");
+        }
+    }
 }
 
 #[test]

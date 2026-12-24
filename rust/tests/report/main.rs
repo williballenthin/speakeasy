@@ -377,7 +377,6 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     run.count_region_access(AccessKind::Read, 0x402000, 16, true, 1);
     assert!(run.count_cached_region_access(AccessKind::Read, 0x40200F, 2));
     assert!(!run.count_cached_region_access(AccessKind::Read, 0x402010, 1));
-    assert!(!run.count_cached_region_access(AccessKind::Exec, 0x402000, 1));
     run.count_region_access(AccessKind::Exec, 0x401000, 16, true, 76);
     run.count_region_access(AccessKind::Exec, 0x401000, 16, false, 1);
     run.count_symbol_access(AccessKind::Read, 0x77002000, 0, || Some("kernel32.b".to_string()));

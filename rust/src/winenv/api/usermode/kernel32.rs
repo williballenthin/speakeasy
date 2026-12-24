@@ -8,6 +8,7 @@ use speakeasy_macros::api_handler;
 use crate::{
     common::{PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_WRITE},
     emu_struct::EmuStruct,
+    engines::icicle_eng::TSC_FREQUENCY,
     errors::{EmuError, Result},
     memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE},
     pe::Pe,
@@ -92,9 +93,6 @@ const FILE_MAP_EXECUTE: u64 = 0x0020;
 const FILE_MAP_ALL_ACCESS: u64 = 0xF001F;
 
 const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
-
-/// The time stamp counter counts nanoseconds, as a 1 GHz processor does.
-const TSC_FREQUENCY: u64 = 1_000_000_000;
 
 pub const PROCESSOR_COUNT: u32 = 2;
 const ALL_PROCESSOR_GROUPS: u64 = 0xFFFF;

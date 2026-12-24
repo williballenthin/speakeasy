@@ -56,7 +56,7 @@ pub struct Value {
 }
 
 const QUIET: u64 = 1 << 62;
-const DEFAULT_NAN: Value = Value { sign: true, class: Class::Nan { payload: QUIET } };
+pub const DEFAULT_NAN: Value = Value { sign: true, class: Class::Nan { payload: QUIET } };
 
 /// A 32-bit or 64-bit format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,16 +90,16 @@ fn shift_right_sticky(value: u128, count: u32) -> u128 {
 }
 
 impl Value {
-    fn zero(sign: bool) -> Self {
+    pub fn zero(sign: bool) -> Self {
         Self { sign, class: Class::Zero }
     }
 
-    fn infinity(sign: bool) -> Self {
+    pub fn infinity(sign: bool) -> Self {
         Self { sign, class: Class::Infinity }
     }
 
     /// Get the value `significand * 2^(exponent - 127)`.
-    fn normalized(sign: bool, exponent: i32, significand: u128) -> Self {
+    pub fn normalized(sign: bool, exponent: i32, significand: u128) -> Self {
         if significand == 0 {
             return Self::zero(sign);
         }
@@ -122,29 +122,26 @@ impl Value {
         self.class == Class::Zero
     }
 
+    pub fn is_finite(&self) -> bool {
+        matches!(self.class, Class::Zero | Class::Finite { .. })
+    }
+
     pub fn negated(self) -> Self {
         Self { sign: !self.sign, ..self }
     }
 
-    fn quieted(self) -> Self {
-        match self.class {
-            Class::Nan { payload } => Self { class: Class::Nan { payload: payload | QUIET }, ..self },
-            _ => self,
-        }
-    }
-
-    /// Get the result of an operation with a NaN operand: the quiet NaN if the other one signals, and otherwise the NaN
-    /// with the larger significand.
+    /// Get the result of an x87 operation with a NaN operand: the quiet NaN if the other one signals, and otherwise the
+    /// NaN with the larger significand.
     fn pick_nan(self, other: Self) -> Self {
         let (Class::Nan { payload: a }, Class::Nan { payload: b }) = (self.class, other.class) else {
-            return if self.is_nan() { self.quieted() } else { other.quieted() };
+            return if self.is_nan() { self } else { other };
         };
         let is_first = match (a & QUIET != 0, b & QUIET != 0) {
             (true, false) => true,
             (false, true) => false,
             _ => a > b || a == b && self.sign <= other.sign,
         };
-        if is_first { self.quieted() } else { other.quieted() }
+        if is_first { self } else { other }
     }
 
     pub fn add(self, other: Self, rounding: Rounding) -> Self {
@@ -213,8 +210,7 @@ impl Value {
 
     pub fn sqrt(self) -> Self {
         match self.class {
-            Class::Nan { .. } => self.quieted(),
-            Class::Zero => self,
+            Class::Nan { .. } | Class::Zero => self,
             _ if self.sign => DEFAULT_NAN,
             Class::Infinity => self,
             Class::Finite { exponent, significand } => {
@@ -267,7 +263,7 @@ impl Value {
 
     /// Round to an integral value.
     pub fn round(self, rounding: Rounding) -> Self {
-        let Class::Finite { exponent, .. } = self.class else { return self.quieted() };
+        let Class::Finite { exponent, .. } = self.class else { return self };
         if exponent >= 127 {
             return self;
         }
@@ -310,7 +306,7 @@ impl Value {
             Class::Finite { exponent, significand } => {
                 Self { class: Class::Finite { exponent: exponent + power, significand }, ..self }
             }
-            _ => self.quieted(),
+            _ => self,
         }
     }
 }
@@ -361,7 +357,7 @@ impl Format {
         Value { sign, class }
     }
 
-    /// Round and pack a value. `flushes` replaces a result that is too small for a normal number with zero.
+    /// Round and pack a value. A NaN becomes quiet. `flushes` replaces a result that is too small for a normal number with zero.
     pub fn pack(self, value: Value, rounding: Rounding, flushes: bool) -> u64 {
         let sign = (value.sign as u64) << self.sign_shift();
         let infinity = ((1_u64 << self.exponent_bits) - 1) << self.fraction_bits;
@@ -369,12 +365,7 @@ impl Format {
             Class::Zero => return sign,
             Class::Infinity => return sign | infinity,
             Class::Nan { payload } => {
-                let fraction = payload >> (63 - self.fraction_bits);
-                return if fraction == 0 {
-                    1 << self.sign_shift() | infinity | 1 << (self.fraction_bits - 1)
-                } else {
-                    sign | infinity | fraction
-                };
+                return sign | infinity | (payload | QUIET) >> (63 - self.fraction_bits);
             }
             Class::Finite { exponent, significand } => (exponent + self.bias(), significand),
         };
@@ -442,14 +433,14 @@ impl F80 {
         Value { sign, class }
     }
 
-    /// Round and pack a value. The precision does not limit the exponent.
+    /// Round and pack a value. A NaN becomes quiet. The precision does not limit the exponent.
     pub fn pack(value: Value, control: Control) -> Self {
         let pack =
             |exponent: u16, significand: u64| Self::new((value.sign as u16) << 15 | exponent, significand);
         let (exponent, significand) = match value.class {
             Class::Zero => return pack(0, 0),
             Class::Infinity => return pack(0x7FFF, 1 << 63),
-            Class::Nan { payload } => return pack(0x7FFF, 1 << 63 | payload),
+            Class::Nan { payload } => return pack(0x7FFF, 1 << 63 | QUIET | payload),
             Class::Finite { exponent, significand } => (exponent + 0x3FFF, significand),
         };
         let shift = 64 - control.precision;
@@ -477,7 +468,7 @@ impl F80 {
     }
 
     pub fn from_f64(value: f64) -> Self {
-        Self::from_value(F64.unpack(value.to_bits()).quieted())
+        Self::from_value(F64.unpack(value.to_bits()))
     }
 
     pub fn to_f64(self, rounding: Rounding) -> f64 {

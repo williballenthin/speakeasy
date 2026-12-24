@@ -38,12 +38,14 @@ class Scenario:
     def __init__(self, name, bits, code, **registers):
         self.name, self.bits, self.steps = name, bits, []
         self.emu = emu = uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_32 if bits == 32 else uc.UC_MODE_64)
-        emu.hook_add(uc.UC_HOOK_CODE, self.on_code)
         emu.hook_add(uc.UC_HOOK_MEM_VALID, self.on_access)
         emu.hook_add(uc.UC_HOOK_MEM_INVALID, self.on_invalid)
         emu.hook_add(uc.UC_HOOK_INTR, self.on_interrupt)
         emu.hook_add(uc.UC_HOOK_INSN_INVALID, self.on_undefined)
-        self.count, self.accesses, self.events, self.repairs = 0, [], [], []
+        self.accesses, self.events, self.repairs = [], [], []
+        # The state of a new Windows thread. The registers of Unicorn are zero at first.
+        for register, value in (("FPCW", 0x27F), ("FPTAG", 0xFFFF), ("MXCSR", 0x1F80)):
+            emu.reg_write(getattr(u, "UC_X86_REG_" + register), value)
         self.map(CODE, 0x1000, ALL)
         self.map(DATA, 0x2000, READ | WRITE)
         self.map(STACK - 0xF000, 0x10000, READ | WRITE)
@@ -52,11 +54,12 @@ class Scenario:
         for register, value in registers.items():
             self.set(register, value)
 
-    def on_code(self, *_):
-        self.count += 1
-
-    def on_access(self, _emu, access, address, _size, _value, _data):
-        self.accesses.append([address, int(access == uc.UC_MEM_WRITE)])
+    def on_access(self, emu, access, address, _size, _value, _data):
+        # Unicorn also calls this function for a write that fails.
+        self.last_access = address
+        needed = WRITE if access == uc.UC_MEM_WRITE else READ
+        if any(begin <= address <= end and perms & needed for begin, end, perms in emu.mem_regions()):
+            self.accesses.append([address, int(access == uc.UC_MEM_WRITE)])
 
     def on_invalid(self, _emu, access, address, size, value, _data):
         if self.has_failed:
@@ -68,6 +71,8 @@ class Scenario:
             if base <= address < base + size:
                 self.repairs.remove(repair)
                 self.emu.mem_map(base, size, permissions)
+                if access == uc.UC_MEM_WRITE_UNMAPPED and self.last_access == address:
+                    self.accesses.append([address, 1])
                 return True
         self.has_failed = True
         return False
@@ -114,7 +119,7 @@ class Scenario:
 
     def run(self, count=0, start=CODE):
         """Run, and record the result."""
-        self.count, self.accesses, self.events, self.has_failed = 0, [], [], False
+        self.accesses, self.events, self.has_failed = [], [], False
         try:
             self.emu.emu_start(start, 1 << 63, count=count)
         except uc.UcError:
@@ -122,10 +127,7 @@ class Scenario:
         registers = {n: self.emu.reg_read(getattr(u, "UC_X86_REG_" + n)) for n in GENERAL[self.bits] + CONTROL}
         result = {"events": self.events, "registers": registers}
         result["flags"] = self.emu.reg_read(u.UC_X86_REG_EFLAGS) & REPORTED_FLAGS
-        # Unicorn also calls the hook for a write to memory that is not mapped.
-        regions = list(self.emu.mem_regions())
-        accesses = [a for a in self.accesses if any(begin <= a[0] <= end for begin, end, _ in regions)]
-        result |= {"count": self.count, "accesses": accesses}
+        result["accesses"] = self.accesses
         result["data"] = [[a, bytes(self.emu.mem_read(a, 0x40)).hex()] for a in (DATA, DATA + 0x1000, STACK - 0x20)]
         self.steps.append({"start": [start, count], "result": result})
 
@@ -219,60 +221,6 @@ def make_scenarios():
     add("change_next_block", "c6050a00010042eb00b011f4").run()
     # 1: mov al, 0x11; add ebx, eax; inc byte [1b + 1]; dec ecx; jnz 1b; hlt
     add("change_own_loop", "b01101c3fe0501000100 4975f3f4", ECX=300).run()
-    # A write to another mapping can look like a change of the block that runs, see `ram_layout.rs`. Each page of the
-    # second mapping gets a write to the offset of the code.
-    # 1: movups [edi], xmm0; rep movsb; add edi, 0xfef; mov cl, 2; dec edx; jnz 1b; hlt
-    for name in ("two_mappings", "data_mapping", "removed_mapping", "changed_mapping"):
-        scenario = add(f"write_to_{name}", "f4", EDI=0x80100, ESI=DATA, ECX=2, EDX=24)
-        scenario.map(0x70000, 0x8000, READ | WRITE | EXEC)
-        if name == "removed_mapping":
-            scenario.map(0x40000, 0x3000, READ | WRITE)
-            scenario.unmap(0x41000, 0x1000)
-        scenario.map(0x80000, 0x20000, READ | WRITE | (EXEC if name != "data_mapping" else 0))
-        if name == "changed_mapping":
-            scenario.protect(0x84000, 0x2000, READ | WRITE)
-            scenario.protect(0x84000, 0x2000, READ | WRITE | EXEC)
-        code = "0f1107 f3a4 81c7fe0f0000 b102 4a 75f0 f4"
-        scenario.write(0x73100, bytes.fromhex(code))
-        scenario.run(start=0x73100)
-    # Unicorn does not report memory accesses from the second start of an instruction whose write is not aligned, until
-    # the next start of the emulation. All writes store the bytes of `nop` over `nop` instructions.
-    writes = {
-        "aligned": "890d20000100",
-        "byte": "880d21000100",
-        "word": "66890d21000100",
-        "word_in_dword": "66890d22000100",
-        "dword": "890d21000100",
-        "add": "8325 21000100 ff",
-        "mmx": "0f6f0e 0f7f0d24000100",
-        "sse": "0f100e 0f110d20000100",
-        "sse_unaligned": "0f100e 0f110d21000100",
-        "x87": "db2e db3d21000100",
-        "movsd": "a5",
-        "rep_movsd": "f3a5",
-        "push": "87fc 51 87fc",
-    }
-    ends = {"plain": "8b06f4", "undefined": "0f0b", "interrupt": "cc", "fault": "8b2d00000500"}
-    for name, write in writes.items():
-        for end, code in ends.items():
-            # <write>; mov eax, [esi]; push eax; <nops>; pop ebx; <end>
-            code = bytes.fromhex(write + "8b0650").ljust(0x30, b"\x90") + bytes.fromhex("5b" + code)
-            registers = {"EDI": CODE + (0x25 if name == "push" else 0x21), "ECX": 2 if name == "rep_movsd" else 0x90909090}
-            scenario = add(f"quiet_{name}_{end}", code.hex(), ESI=DATA, **registers)
-            scenario.write(DATA, b"\x90" * 0x20)
-            scenario.run()
-            # The second start shows the accesses again.
-            scenario.run(start=CODE + 8)
-    # The number of instructions ends before the second start of the instruction that changes its own block.
-    # inc eax; <write>; <nops>
-    for name, write in {"store": "890f", "push": "51", "movsd": "a5", "xchg": "870f", "rep_stosd": "f3ab"}.items():
-        for count in range(1, 7):
-            code = bytes.fromhex("40" + write).ljust(0x30, b"\x90")
-            ecx = 3 if name == "rep_stosd" else 0x41424344
-            scenario = add(f"limit_{name}_{count}", code.hex(), EDI=CODE + 0x20, ESI=DATA, ECX=ecx)
-            if name == "push":
-                scenario.set("ESP", CODE + 0x24)
-            scenario.run(count)
     # A loop that writes data next to its code.
     add("write_next_to_loop", "880f474975faf4", EDI=CODE + 0x800, ECX=300).run()
     # 1: xor byte [esi], 0x55; inc esi; dec ecx; jnz 1b; jmp decoded
@@ -380,9 +328,7 @@ def make_scenarios():
     scenario.run(start=CODE + 0xFFB)
     scenario.write(CODE + 0x1001, bytes.fromhex("ff"))
     scenario.run(start=CODE + 0xFFB)
-    for count in (1, 2):
-        # A jump to memory that is not mapped, at the end of the count.
-        add(f"jump_unmapped_{count}", "e9fbff0700f4").run(count)
+    add("jump_unmapped", "e9fbff0700f4").run()
     add("jump_not_executable", "e9fbff0100f4").run()
 
     # mov fs, ax; mov ecx, fs:[8]; hlt, with the segments of a thread at two addresses.

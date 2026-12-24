@@ -10,6 +10,7 @@ use crate::{
     bail,
     common::{HookId, PERM_MEM_EXEC},
     errors::Result,
+    memmgr::PAGE_SIZE,
     shared::Shared,
     util::winpath,
     windows::{
@@ -306,6 +307,12 @@ impl WindowsEmulator {
         }
         let (exports, is_synthetic, base, size) = {
             let module = module.borrow();
+            // The report has the counts of each symbol and of each section.
+            let sections = module.sections.iter().map(|section| section.virtual_address);
+            let shared_pages = sections.filter(|rva| !rva.is_multiple_of(PAGE_SIZE));
+            for rva in module.image.exports.rvas.iter().copied().chain(shared_pages) {
+                self.emu_eng.count_addresses(module.base + rva, 1);
+            }
             let image = &module.image;
             (image.exports.clone(), image.source == ImageSource::Synthetic, module.base, module.image_size)
         };
@@ -427,6 +434,7 @@ impl WindowsEmulator {
         data.extend(encode_api_stub(arch, address, trap));
         data.resize(API_SLOT_SIZE as usize, 0xCC);
         self.mem_write(slot, &data)?;
+        self.emu_eng.count_addresses(address, 1);
         let registry = &mut self.api_registry;
         registry.entries.insert(address, entry.clone());
         registry.dynamic_traps.insert(trap, entry.clone());

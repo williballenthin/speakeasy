@@ -27,7 +27,7 @@ Unicorn calls the hooks of the emulator while guest code runs. The Rust engine c
 
 An API handler that calls guest code is a generator in Python. In Rust, the handler returns `HandlerResult::Call` with a function that uses a coroutine object to run the guest and to wait for its result. `windows/guest_callbacks.rs` keeps the frames as in Python.
 
-The counts of instructions, blocks and memory accesses need no hook. The engine adds p-code to each translated block that counts the runs of the block and appends the address of each memory access to a buffer.
+The counts of instructions, blocks and memory accesses need no hook. The engine adds p-code to each translated block that counts the runs of the block, and calls a small function after each memory access that adds one to a counter of the page. The report needs the accesses of each memory region and of each symbol. A page that small allocations share, or that has symbols, therefore has a counter for each address, see `engines/access_counts.rs`.
 
 ## PE files
 
@@ -41,14 +41,16 @@ The counts of instructions, blocks and memory accesses need no hook. The engine 
 
 icicle supplies the lifter, the p-code interpreter and the JIT. `engines/vm.rs` has the code cache and the run loop. It runs a block in the interpreter first, and the JIT compiles the block when it is hot.
 
-The instruction semantics come from the SLEIGH specification of Ghidra in `deps/sleigh-x86`. The build script compiles the specification, and the binary contains the result. A specification for a decompiler does not need exact flags, faults or access orders, and malware and the report depend on them. So these modules correct it to the results of Unicorn:
+The instruction semantics come from the SLEIGH specification of Ghidra in `deps/sleigh-x86`. The build script compiles the specification, and the binary contains the result. A specification for a decompiler does not need exact flags, faults or access orders, and malware and the report depend on them. So these modules correct it to the results of a processor. A flag that the manual of Intel leaves undefined gets the value that an Intel processor gives, because packers depend on it.
 
 - `decode.rs` finds the instructions that need a special path and the encodings that are invalid.
 - `integer.rs`, `lift.rs` and `emit.rs` replace p-code whose flags, order of accesses or address computation differ.
 - `system.rs` runs the instructions that touch segments, descriptor tables, time stamps and other machine state.
 - `vector.rs`, `string_compare.rs`, `x87.rs` and `softfloat.rs` implement the vector and floating-point instructions that the specification leaves open.
 
-`tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, accesses and exits.
+An instruction counts once when it runs. A write to code takes effect from the next instruction. If an access fails, the registers have the values from before the instruction, and the instruction continues when the emulator repaired the memory.
+
+`tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, the order of accesses and exits. `replay.rs` has the list of the results of Unicorn that are wrong, with a reason for each. It does not compare the numbers of instructions and accesses with Unicorn.
 
 `tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
@@ -60,7 +62,11 @@ In kernel mode, the report gives the base of `KUSER_SHARED_DATA` as `0xfffff7800
 
 A run that Ctrl-C or the time limit of the parent process stops has a `per_run_time_limit` error, a return value and its final memory. The Python version omits them if a code or memory hook sees the stop first.
 
-Unicorn translates a whole block before it runs the block. When straight-line code runs into unmapped memory, Python therefore faults before the last instructions of the block, and the engine here runs them. The `cvtps2pd` instruction with a memory operand reads 8 bytes, and Unicorn reads 16.
+Unicorn translates a whole block before it runs the block. When straight-line code runs into unmapped memory, Python therefore faults before the last instructions of the block, and the engine here runs them.
+
+Where Unicorn does not follow the manual of the processor, the engine follows the manual. Examples are the `int1` instruction, the exact remainder of `fprem`, `cvtps2pd` with a memory operand of 8 bytes, and the flags of an x87 comparison. The flags that the manual leaves undefined, such as the zero flag of `imul`, are those of an Intel processor. The state of the x87 unit and of `MXCSR` at the start is the one that Windows gives to a thread.
+
+The number of instructions and the numbers of memory accesses in the report are not those of the Python version. Unicorn counts some instructions two times when they change their own code, and splits an access of 16 bytes. The time stamp counter gets one tick for each instruction, at a rate of 1 GHz, so that two runs of a sample give the same report.
 
 The text of the help, of the errors of the command line and of the errors of the config comes from `clap`, `serde` and `serde_json`. The exit codes are the same as in Python. An error of the config gives the path of the first wrong field, and the log has no colors and no line wrapping.
 

@@ -223,7 +223,8 @@ impl Patcher {
             Source::Specification => {
                 remove_repeated_loads(emitter.block);
                 self.replace_segment_operation(&mut emitter);
-                emitter.complete_integer();
+                emitter.complete_short_branch();
+                emitter.complete_flags();
             }
             Source::System => emitter.block.push((Op::Exception, (SYSTEM_INSTRUCTION, 0_u64))),
             Source::Nothing => {}
@@ -244,11 +245,9 @@ impl Patcher {
         if uses_mmx(&decoded) {
             let tags = if decoded.opcode == 0x77 { 0xFFFF } else { 0 };
             emitter.copy(self.x87.tags, Value::Const(tags, 2));
-            if decoded.opcode != 0x77 {
-                let status =
-                    emitter.compute(2, Op::IntAnd, self.x87.status, Value::Const(!x87::TOP_MASK as u64, 2));
-                emitter.copy(self.x87.status, status);
-            }
+            let status =
+                emitter.compute(2, Op::IntAnd, self.x87.status, Value::Const(!x87::TOP_MASK as u64, 2));
+            emitter.copy(self.x87.status, status);
         }
     }
 
@@ -529,7 +528,7 @@ impl Patcher {
             match x87::get_memory_use(decoded.opcode, decoded.reg()) {
                 Some(MemoryUse::Load(kind)) => {
                     emitter.copy(self.x87.operand, Value::Const(0, 16));
-                    for (offset, size) in get_accesses(kind, false) {
+                    for (offset, size) in get_accesses(kind) {
                         let at = emitter.offset(address, offset as u64);
                         let value = emitter.block.alloc_tmp(size);
                         emitter.load(value, at);
@@ -539,7 +538,7 @@ impl Patcher {
                 }
                 Some(MemoryUse::Store(kind)) => {
                     run(emitter);
-                    for (offset, size) in get_accesses(kind, true) {
+                    for (offset, size) in get_accesses(kind) {
                         let at = emitter.offset(address, offset as u64);
                         emitter.store(at, self.x87.result.slice(offset, size));
                     }
@@ -646,11 +645,9 @@ fn emit_vector_test(emitter: &mut Emitter) {
 }
 
 /// Get the offset and the size of each memory access of an x87 instruction, in their order.
-fn get_accesses(kind: MemoryKind, is_store: bool) -> Vec<(u8, u8)> {
+fn get_accesses(kind: MemoryKind) -> Vec<(u8, u8)> {
     match kind {
-        MemoryKind::F80 => vec![(0, 8), (8, 2)],
-        MemoryKind::Bcd if is_store => std::iter::once(9).chain(0..9).map(|offset| (offset, 1)).collect(),
-        MemoryKind::Bcd => (0..9).rev().chain([9]).map(|offset| (offset, 1)).collect(),
+        MemoryKind::F80 | MemoryKind::Bcd => vec![(0, 8), (8, 2)],
         kind => vec![(0, kind.size())],
     }
 }

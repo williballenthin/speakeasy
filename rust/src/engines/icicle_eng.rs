@@ -16,7 +16,6 @@ use icicle_cpu::{ValueSource, mem::perm};
 use pcode::VarNode;
 
 use super::{
-    access_counts::AccessCounts,
     softfloat::F80,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, Progress},
     vm::{Vm, VmExit},
@@ -29,10 +28,19 @@ use crate::{
 
 /// The number of instructions between two checks of the timeout.
 const FUEL_CHUNK: u64 = 1 << 20;
-/// The number of memory accesses that the engine keeps in their order.
-const ORDERED_ACCESSES: usize = 1 << 16;
+
+/// The number of ticks of the time stamp counter in a second. An instruction takes one tick, so that a guest gets the
+/// same values in each run.
+pub const TSC_FREQUENCY: u64 = 1_000_000_000;
+
+/// The control words that Windows gives to a new thread. The x87 unit rounds to 53 bits.
+const INITIAL_X87_CONTROL: u128 = 0x27F;
+const INITIAL_MXCSR: u128 = 0x1F80;
 
 const MSR_TSC: u32 = 0x10;
+/// The extended feature enable register, and its bits for active 64-bit mode.
+const MSR_EFER: u32 = 0xC000_0080;
+const LONG_MODE: u64 = 0x500;
 const MSR_FS_BASE: u32 = 0xC000_0100;
 const MSR_GS_BASE: u32 = 0xC000_0101;
 
@@ -75,7 +83,7 @@ pub enum EngineExit {
     Code {
         address: u64,
     },
-    /// The guest is about to access mapped memory, see `stop_at_accesses`.
+    /// The guest is about to access mapped memory, see `set_access_stops`.
     Access {
         is_write: bool,
         address: u64,
@@ -143,13 +151,6 @@ pub struct EmuEngine {
     reported_block: Option<u64>,
     /// The instruction that ran before the PC. The caller can change it, for code that the engine does not run.
     pub previous_address: u64,
-    /// The memory accesses since the last call of `drain_accesses`, without those that the VM still has. It is empty
-    /// if `access_counts` has them.
-    accesses: Vec<(u64, bool)>,
-    /// Whether the caller handles an exit, and can continue after it.
-    is_in_callback: bool,
-    /// The number of accesses for each address, if there are more than `ORDERED_ACCESSES`.
-    access_counts: AccessCounts,
     pub(super) progress: Progress,
 }
 
@@ -190,19 +191,6 @@ const SEGMENT_REGISTERS: [arch::Register; 6] = [
     arch::X86_REG_FS,
     arch::X86_REG_GS,
 ];
-
-/// Read the time stamp counter of the host.
-fn read_host_tsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    // Safety: each x86-64 processor has the instruction.
-    return unsafe { std::arch::x86_64::_rdtsc() };
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        use std::sync::OnceLock;
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
-    }
-}
 
 fn is_in(ranges: &[(u64, u64)], address: u64) -> bool {
     ranges.iter().any(|(begin, end)| *begin <= address && address <= *end)
@@ -312,7 +300,7 @@ impl EmuEngine {
             is_64bit,
             gdtr: DescriptorTable::default(),
             idtr: DescriptorTable::default(),
-            msrs: HashMap::new(),
+            msrs: if is_64bit { HashMap::from([(MSR_EFER, LONG_MODE)]) } else { HashMap::new() },
             tsc_offset: 0,
             random_state: 0,
             exit_event: None,
@@ -326,9 +314,6 @@ impl EmuEngine {
             reported_code: None,
             reported_block: None,
             previous_address: 0,
-            accesses: Vec::new(),
-            is_in_callback: false,
-            access_counts: AccessCounts::default(),
             progress: Progress::default(),
             vm,
         };
@@ -336,13 +321,14 @@ impl EmuEngine {
         Ok(engine)
     }
 
-    /// Give each register the value that it has in a new instance of Unicorn.
+    /// Give the registers the values of a new Windows thread.
     pub fn reset_registers(&mut self) {
         for i in 0..self.general.len() {
             self.write_varnode(self.general[i], 0);
         }
-        self.x87.start(&mut self.vm.cpu);
-        self.write_varnode(self.mxcsr, 0);
+        self.x87.reset(&mut self.vm.cpu);
+        self.write_varnode(self.x87.control, INITIAL_X87_CONTROL);
+        self.write_varnode(self.mxcsr, INITIAL_MXCSR);
         self.write_flags(2);
         self.set_pc(0);
     }
@@ -517,7 +503,7 @@ impl EmuEngine {
             arch::X86_REG_EIP | arch::AMD64_REG_RIP => self.set_pc(value as u64),
             arch::X86_REG_EFLAGS => self.write_flags(value as u64),
             arch::X86_REG_FPSW => self.write_varnode(self.x87.status, value),
-            arch::X86_REG_FPCW => self.x87.write_control(&mut self.vm.cpu, value as u16),
+            arch::X86_REG_FPCW => self.write_varnode(self.x87.control, value),
             arch::X86_REG_FPTAG => self.x87.write_tags(&mut self.vm.cpu, value as u16),
             arch::X86_REG_FP0..arch::X86_REG_FPCW => {
                 let index = (register - arch::X86_REG_FP0) as usize;
@@ -575,22 +561,7 @@ impl EmuEngine {
             MSR_TSC => self.read_tsc(),
             MSR_FS_BASE => self.read_varnode(self.segment_bases[0]) as u64,
             MSR_GS_BASE => self.read_varnode(self.segment_bases[1]) as u64,
-            _ => self.msrs.get(&index).copied().unwrap_or_else(|| self.get_initial_msr(index)),
-        }
-    }
-
-    /// Get the value of a model-specific register from after the start of Unicorn's processor.
-    fn get_initial_msr(&self, index: u32) -> u64 {
-        match index {
-            0x8B => 0x1_0000_0000,
-            0xFE => 0x508,
-            0x179 => 0x100_010A,
-            0x17B => u64::MAX,
-            0x198 => 0x400_0000_03E8,
-            0x277 => 0x0007_0406_0007_0406,
-            0x400..=0x424 if index & 3 == 0 => u64::MAX,
-            0xC000_0080 if self.is_64bit => 0x500,
-            _ => 0,
+            _ => self.msrs.get(&index).copied().unwrap_or(0),
         }
     }
 
@@ -608,7 +579,7 @@ impl EmuEngine {
     }
 
     pub(super) fn read_tsc(&self) -> u64 {
-        read_host_tsc().wrapping_add(self.tsc_offset)
+        self.instruction_count().wrapping_add(self.tsc_offset)
     }
 
     pub fn pc(&self) -> u64 {
@@ -616,17 +587,11 @@ impl EmuEngine {
     }
 
     pub fn set_pc(&mut self, pc: u64) {
-        self.vm.end_quiet();
-        self.move_pc(pc);
-    }
-
-    /// Move the PC as the result of an instruction.
-    pub(super) fn move_pc(&mut self, pc: u64) {
         self.progress = Progress::default();
         self.vm.set_pc(if self.is_64bit { pc } else { pc & 0xFFFF_FFFF });
     }
 
-    // Stops and records
+    // Stops and counts
 
     /// Stop before each instruction in these ranges, with inclusive ends.
     pub fn set_code_stops(&mut self, ranges: Vec<(u64, u64)>) {
@@ -672,53 +637,15 @@ impl EmuEngine {
         self.vm.last_instruction()
     }
 
-    /// Hand the addresses of the memory accesses since the last call to `consume`, with whether it is a write and the
-    /// number of accesses. The addresses come in the order of the accesses, but if there are more than
-    /// `ORDERED_ACCESSES`, each address comes once, in the order of the first accesses.
-    pub fn drain_accesses(&mut self, mut consume: impl FnMut(u64, bool, u64)) {
-        self.collect_accesses();
-        self.access_counts.drain(&mut consume);
-        for (address, is_write) in self.accesses.drain(..) {
-            consume(address, is_write, 1);
-        }
+    /// Hand the counts of memory accesses since the last call to `consume`: an address, the reads and the writes. The
+    /// address is the start of a page, but for the pages of `count_addresses` it is the address of the accesses.
+    pub fn drain_accesses(&mut self, consume: impl FnMut(u64, u64, u64)) {
+        self.vm.drain_accesses(consume);
     }
 
-    /// Take the memory accesses of the VM.
-    fn collect_accesses(&mut self) {
-        let (accesses, counts) = (&mut self.accesses, &mut self.access_counts);
-        if counts.is_empty() {
-            self.vm.drain_accesses(|address, is_write| accesses.push((address, is_write)));
-            if accesses.len() > ORDERED_ACCESSES {
-                accesses.drain(..).for_each(|(address, is_write)| counts.add(address, is_write));
-            }
-        } else {
-            self.vm.drain_accesses(|address, is_write| counts.add(address, is_write));
-        }
-    }
-
-    /// Record an access that the caller causes. Unicorn reports these only between an exit and the next `resume`.
-    pub(super) fn record_callback_access(&mut self, address: u64, is_write: bool) {
-        if self.is_in_callback {
-            self.record_access(address, is_write);
-        }
-    }
-
-    /// Record a memory access of an instruction that `system` runs.
-    pub(super) fn record_access(&mut self, address: u64, is_write: bool) {
-        if self.vm.enable_trace && !self.vm.is_quiet() {
-            self.collect_accesses();
-            if self.access_counts.is_empty() {
-                self.accesses.push((address, is_write));
-            } else {
-                self.access_counts.add(address, is_write);
-            }
-        }
-    }
-
-    /// Count the instruction at the PC, which the caller does not run. In Unicorn, an instruction counts when its hook
-    /// starts, also if the hook then moves the PC.
-    pub fn count_skipped_instruction(&mut self) {
-        self.vm.count_skipped_instruction(self.pc());
+    /// Count the memory accesses in the pages of a range for each address, until the range is unmapped.
+    pub fn count_addresses(&mut self, address: u64, size: u64) {
+        self.vm.count_addresses(address, address + (size - 1));
     }
 
     /// Hand the addresses of instructions, and how often they ran since the last call, to `consume`.
@@ -726,7 +653,7 @@ impl EmuEngine {
         self.vm.drain_executions(consume);
     }
 
-    /// Record memory accesses and executed instructions, or not.
+    /// Count memory accesses and executed instructions, or not.
     pub fn enable_trace(&mut self, is_enabled: bool) {
         if self.vm.enable_trace != is_enabled {
             self.vm.enable_trace = is_enabled;
@@ -756,19 +683,6 @@ impl EmuEngine {
 
     /// Continue after the caller handled an exit of `start`. An instruction that `Code` reported runs now.
     pub fn resume(&mut self) -> EngineExit {
-        self.is_in_callback = false;
-        let exit = self.run_to_exit();
-        self.is_in_callback =
-            !matches!(exit, EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent);
-        exit
-    }
-
-    /// Tell the engine that the caller does not continue after the last exit.
-    pub fn finish(&mut self) {
-        self.is_in_callback = false;
-    }
-
-    fn run_to_exit(&mut self) -> EngineExit {
         let mut is_first = true;
         loop {
             if !std::mem::take(&mut is_first) || self.deadline.is_some() {
@@ -797,9 +711,7 @@ impl EmuEngine {
         let is_suspended = self.vm.is_suspended();
         if !is_suspended {
             if self.remaining == 0 {
-                // The processor fetches the next instruction before it counts it.
-                let fault = self.vm.find_fetch_fault(pc).map(|fault| self.convert_exit(fault));
-                return fault.unwrap_or(Some(EngineExit::Count));
+                return Some(EngineExit::Count);
             }
             if is_in(&self.code_stops, pc) && self.reported_code != Some(pc) {
                 self.reported_code = Some(pc);
@@ -813,7 +725,6 @@ impl EmuEngine {
         }
         self.vm.arm_trap_flag(self.vm.trap_flag());
         let before = self.vm.instruction_count();
-        self.vm.count_limit = before.saturating_add(self.remaining);
         let is_code_stop = is_in(&self.code_stops, pc);
         let mut exit = if self.stops_at_accesses
             || self.traps
@@ -822,7 +733,7 @@ impl EmuEngine {
         {
             self.vm.step(self.stops_at_accesses)
         } else {
-            self.vm.run(self.remaining.min(FUEL_CHUNK), self.remaining <= FUEL_CHUNK)
+            self.vm.run(self.remaining.min(FUEL_CHUNK))
         };
         if exit == VmExit::WatchedCode {
             self.count_instructions(before);
@@ -872,12 +783,7 @@ impl EmuEngine {
         let pc = self.pc();
         Some(match exit {
             VmExit::Fuel if self.traps && !self.vm.is_suspended() => EngineExit::Interrupt(DEBUG_EXCEPTION),
-            VmExit::Fuel | VmExit::WatchedCode => return None,
-            VmExit::TraceFull => {
-                self.collect_accesses();
-                return None;
-            }
-            VmExit::TrapFlag => return None,
+            VmExit::Fuel | VmExit::WatchedCode | VmExit::TrapFlag => return None,
             VmExit::WatchedWrite { address, size } => EngineExit::WatchedWrite { address, size: size as u32 },
             VmExit::BeforeAccess { address, size, is_write, value } => {
                 EngineExit::Access { is_write, address, size: size as u32, value }
@@ -889,16 +795,11 @@ impl EmuEngine {
                     (false, true) => InvalidAccess::PermRead,
                     (false, false) => InvalidAccess::Read,
                 };
-                EngineExit::InvalidMemory {
-                    access,
-                    address: self.mask_address(address),
-                    size: size as u32,
-                    value,
-                }
+                EngineExit::InvalidMemory { access, address, size: size as u32, value }
             }
             VmExit::Fetch { address, is_mapped } => {
                 let access = if is_mapped { InvalidAccess::PermExec } else { InvalidAccess::Exec };
-                EngineExit::InvalidMemory { access, address: self.mask_address(address), size: 1, value: 0 }
+                EngineExit::InvalidMemory { access, address, size: 1, value: 0 }
             }
             VmExit::DivideError => EngineExit::Interrupt(DIVIDE_ERROR),
             VmExit::Unsupported(code) => {
@@ -911,10 +812,5 @@ impl EmuEngine {
                 None => return None,
             },
         })
-    }
-
-    /// Without page tables, the processor uses 52 bits of an address.
-    pub(super) fn mask_address(&self, address: u64) -> u64 {
-        if self.is_64bit { address & 0xF_FFFF_FFFF_FFFF } else { address }
     }
 }

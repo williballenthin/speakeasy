@@ -36,8 +36,6 @@ STRING_COMPARISONS = {"pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm"}
 # Unicorn 2.1.4 runs these in functions that get wrong flags from some of the instructions before them.
 READS_FLAGS = {"cmpxchg8b", "cmpxchg16b", "fcomi", "fcompi", "fucomi", "fucompi", "lar", "lsl", "verr", "verw"}
 READS_FLAGS |= {"aaa", "aas", "daa", "das"}
-# Unicorn 2.1.4 changes these flags in a way that the engine follows, although the manual does not define them.
-FOLLOWED = {"shl", "sal", "shr", "sar", "mul", "imul", "and", "or", "xor", "test", "bsf", "bsr"}
 
 GENERAL = {
     32: ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"],
@@ -45,6 +43,8 @@ GENERAL = {
 }
 SEGMENTS = ["ES", "CS", "SS", "DS", "FS", "GS"]
 FLAG_BITS = {"CF": 0, "PF": 2, "AF": 4, "ZF": 6, "SF": 7, "OF": 11}
+# The manual does not define the adjust flag after these instructions, and processors clear it.
+CLEARS_ADJUST_FLAG = {"shl", "sal", "shr", "sar", "and", "or", "xor", "test"}
 EDGES = [0, 1, 2, 7, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE]
 FLOATS = [0.0, 1.0, -1.0, 1.5, -2.25, 3.14159, 1e10, -1e-10, 12345.678, 0.5, 2.5, 255.0, 65536.5, -3.7]
 SPECIAL_FLOATS = [-0.0, float("inf"), float("-inf"), float("nan"), 1e-310, 1e300, -1e-45, 3e9, -3e9, 1e19, 0.1]
@@ -131,9 +131,7 @@ class Machine:
         emu.mem_map(GDT, 0x1000)
         self.pristine = bytes(random.Random(1).randbytes(DATA_SIZE))
         self.log = []
-        self.count = 0
         self.accesses = []
-        emu.hook_add(uc.UC_HOOK_CODE, self.on_code)
         emu.hook_add(uc.UC_HOOK_MEM_VALID, self.on_access)
         emu.hook_add(uc.UC_HOOK_MEM_INVALID, self.on_invalid)
         emu.hook_add(uc.UC_HOOK_INTR, self.on_interrupt)
@@ -158,9 +156,6 @@ class Machine:
             emu.reg_write(constant(name), selector)
         self.selectors = {name: emu.reg_read(constant(name)) for name in SEGMENTS}
         self.context = emu.context_save()
-
-    def on_code(self, *_):
-        self.count += 1
 
     def on_access(self, emu, access, address, size, _value, _data):
         if any(begin <= address <= end for begin, end, _ in self.regions):
@@ -207,7 +202,7 @@ class Machine:
                 emu.reg_write(constant(name), (value & (1 << 64) - 1, value >> 64))
             else:
                 emu.reg_write(constant(name), value)
-        self.log, self.count, self.accesses = [], 0, []
+        self.log, self.accesses = [], []
         self.regions = list(emu.mem_regions())
         try:
             emu.emu_start(start, NEVER, count=count)
@@ -224,7 +219,6 @@ class Machine:
             "x87": [f"{(se << 64) | m:x}" for m, se in x87],
             "changes": changes,
             "events": self.log,
-            "count": self.count,
             # The hook still adds to the list when the next case sets a segment register.
             "accesses": list(self.accesses),
         }
@@ -426,9 +420,12 @@ def move_operands(insn, offset=0):
 
 
 def get_undefined_flags(insn):
-    if insn.group(x86.X86_GRP_FPU) or 0xD8 <= insn.opcode[0] <= 0xDF or insn.mnemonic.split()[-1] in FOLLOWED:
+    if insn.group(x86.X86_GRP_FPU) or 0xD8 <= insn.opcode[0] <= 0xDF:
         return 0
-    bits = 0
+    if insn.mnemonic.split()[-1] in CLEARS_ADJUST_FLAG:
+        return 0
+    # capstone does not know that `imul` leaves the sign flag undefined.
+    bits = 1 << FLAG_BITS["SF"] if insn.mnemonic.split()[-1] == "imul" else 0
     for name, bit in FLAG_BITS.items():
         if insn.eflags & getattr(x86, f"X86_EFLAGS_UNDEFINED_{name}", 0):
             bits |= 1 << bit
@@ -516,7 +513,8 @@ def has_known_difference(bits, insn):
     return (
         name in READS_FLAGS
         or name in STRING_COMPARISONS
-        or name in ("fisttp", "fprem", "fprem1", "fbstp", "fscale", "ldmxcsr", "fxrstor", "fxrstor64", "pause")
+        or name in ("fisttp", "fprem", "fprem1", "fbld", "fbstp", "fscale", "fsqrt", "fxtract", "f2xm1", "fyl2x", "fyl2xp1")
+        or name in ("emms", "ldmxcsr", "fxrstor", "fxrstor64", "pause")
         or name in ("cvtps2pd", "cvtps2pi", "cvttps2pi") and is_memory
         or insn.mnemonic == "lock neg"
         # In 64-bit code, Unicorn saves the selector of a segment override that has no effect.

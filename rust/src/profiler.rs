@@ -206,7 +206,7 @@ pub struct Run {
     pub sym_access: FxHashMap<u64, MemAccess>,
     /// The files that the guest dropped, up to the end of the run. `None` in kernel mode.
     pub dropped_files: Option<Vec<DroppedFile>>,
-    /// The access counts of each region, by the base of the region in the report. The caches hold indexes of this
+    /// The access counts of each region, by the base of the region in the report. The cache holds indexes of this
     /// map, so do not remove entries.
     pub region_access: IndexMap<u64, MemAccess>,
     /// The dynamic code regions where code ran, by base, in the order of the first time.
@@ -215,9 +215,7 @@ pub struct Run {
     pub thread: Option<Shared<Thread>>,
     pub stack: Option<MemAccess>,
     pub guest_callbacks: Vec<Shared<GuestCallbackFrame>>,
-    pub exec_cache: RegionCache,
-    pub read_cache: RegionCache,
-    pub write_cache: RegionCache,
+    pub region_cache: RegionCache,
 
     pub args: Vec<u64>,
     /// The registers to set at the start of the run.
@@ -315,7 +313,7 @@ impl Run {
     /// Count accesses at `address` if one of the last regions contains it, else return `false`.
     #[inline]
     pub fn count_cached_region_access(&mut self, kind: AccessKind, address: u64, count: u64) -> bool {
-        let Some(index) = self.get_region_cache(kind).get(address) else {
+        let Some(index) = self.region_cache.get(address) else {
             return false;
         };
         self.region_access[index].count(kind, count);
@@ -338,15 +336,7 @@ impl Run {
             .or_insert_with(|| MemAccess { base: Some(base), size, ..MemAccess::default() })
             .count(kind, count);
         if in_range {
-            self.get_region_cache(kind).push_front(base, base.saturating_add(size), index);
-        }
-    }
-
-    fn get_region_cache(&mut self, kind: AccessKind) -> &mut RegionCache {
-        match kind {
-            AccessKind::Read => &mut self.read_cache,
-            AccessKind::Write => &mut self.write_cache,
-            AccessKind::Exec => &mut self.exec_cache,
+            self.region_cache.push_front(base, base.saturating_add(size), index);
         }
     }
 }

@@ -1,8 +1,8 @@
 //! P-code for the integer instructions whose flags, order of memory accesses, or address computation the SLEIGH
 //! specification does not have right.
 //!
-//! Intel leaves some flags undefined, for example the adjust flag of the logic instructions. These flags get the
-//! values that Unicorn gives them.
+//! The manual of Intel leaves some flags undefined, for example the sign flag of a multiplication. The processors give
+//! them a stable value, and packers depend on it. So these flags get the values that an Intel processor gives.
 use icicle_cpu::{Cpu, ValueSource};
 use pcode::{BranchHint, Op, Value, VarNode};
 
@@ -32,7 +32,7 @@ pub enum IntegerInstruction {
     /// `cmpxchg8b`.
     CompareExchangeWide,
     Exchange,
-    /// `bswap` of a 16-bit register. Its result is undefined, and Unicorn gives zero.
+    /// `bswap` of a 16-bit register. Its result is undefined, and most processors give zero.
     SwapWord,
     String,
     TableLookup,
@@ -106,7 +106,7 @@ impl IntegerInstruction {
     }
 }
 
-/// Whether the adjust flag is undefined after the instruction, and the SLEIGH specification keeps it.
+/// Whether the instruction is `and`, `or`, `xor` or `test`.
 fn is_logic(decoded: &Decoded) -> bool {
     decoded.map == OpcodeMap::OneByte
         && match decoded.opcode {
@@ -141,24 +141,45 @@ pub fn is_short_pointer_branch(decoded: &Decoded) -> bool {
 }
 
 impl Emitter<'_> {
-    /// Complete the p-code of the SLEIGH specification for an integer instruction.
-    pub fn complete_integer(&mut self) {
+    /// Set the flags that the SLEIGH specification leaves as they are.
+    pub fn complete_flags(&mut self) {
         let flags = self.registers.flags;
-        if is_logic(&self.decoded) {
-            self.copy(flags.adjust, 0_u8);
-        } else if let Some((index, size)) = get_product(&self.decoded) {
+        if let Some((index, size)) = get_product(&self.decoded) {
             let product = self.register(index, size);
             self.set_result_flags(product);
-            self.copy(flags.adjust, 0_u8);
-        } else if is_short_pointer_branch(&self.decoded) {
-            let next = self.address + self.decoded.length as u64;
-            let target = next.wrapping_add(self.decoded.immediate as u64) & 0xFFFF;
-            for op in &mut self.block.instructions {
-                if let (Op::Branch(_), [condition, Value::Const(old, size)]) = (op.op, op.inputs.get())
-                    && old != next
-                {
-                    *op = (op.op, (condition, Value::Const(target, size))).into();
+            self.clear(&[flags.zero, flags.adjust]);
+        } else if is_logic(&self.decoded) {
+            self.clear(&[flags.adjust]);
+        } else if self.decoded.vex.is_some() && self.decoded.map == OpcodeMap::Map38 {
+            match (self.decoded.opcode, self.decoded.repeat) {
+                // `andn`, `blsr`, `blsmsk`, `blsi` and `bzhi`.
+                (0xF2 | 0xF3, _) | (0xF5, None) => self.clear(&[flags.adjust, flags.parity]),
+                // `bextr`.
+                (0xF7, None) if !self.decoded.has_operand_prefix => {
+                    self.clear(&[flags.adjust, flags.parity, flags.sign])
                 }
+                _ => {}
+            }
+        }
+    }
+
+    fn clear(&mut self, flags: &[VarNode]) {
+        flags.iter().for_each(|flag| self.copy(*flag, 0_u8));
+    }
+
+    /// Correct the target in the p-code of the SLEIGH specification for a branch that clears the upper half of the
+    /// instruction pointer.
+    pub fn complete_short_branch(&mut self) {
+        if !is_short_pointer_branch(&self.decoded) {
+            return;
+        }
+        let next = self.address + self.decoded.length as u64;
+        let target = next.wrapping_add(self.decoded.immediate as u64) & 0xFFFF;
+        for op in &mut self.block.instructions {
+            if let (Op::Branch(_), [condition, Value::Const(old, size)]) = (op.op, op.inputs.get())
+                && old != next
+            {
+                *op = (op.op, (condition, Value::Const(target, size))).into();
             }
         }
     }
@@ -235,12 +256,26 @@ impl Emitter<'_> {
         self.compute(1, Op::IntAnd, shifted.truncate(1), 1_u8)
     }
 
+    /// Get the overflow flag of a shift or a rotation: if the first of its steps by one bit changes the highest bit.
+    /// `incoming` is the bit that a step to the right moves to the highest bit.
+    fn get_shift_overflow(&mut self, value: VarNode, is_left: bool, incoming: impl Into<Value>) -> VarNode {
+        let bits = 8 * value.size;
+        let top = self.get_bit(value, bits - 1);
+        let next = if is_left { self.get_bit(value, bits - 2).into() } else { incoming.into() };
+        self.compute(1, Op::IntXor, top, next)
+    }
+
     /// Set the flags of a shift. `previous` is the operand after a shift by one bit less than `result`.
-    fn finish_shift(&mut self, count: Value, previous: VarNode, result: VarNode, is_left: bool) {
+    fn finish_shift(
+        &mut self,
+        count: Value,
+        previous: VarNode,
+        result: VarNode,
+        overflow: VarNode,
+        is_left: bool,
+    ) {
         let flags = self.registers.flags;
         let carry = self.get_bit(previous, if is_left { 8 * previous.size - 1 } else { 0 });
-        let changed = self.compute(result.size, Op::IntXor, previous, result);
-        let overflow = self.is_negative(changed);
         let (zero, sign) = (self.is_zero(result), self.is_negative(result));
         let parity = self.has_even_parity(result);
         self.set_shift_flags(
@@ -297,8 +332,11 @@ impl Emitter<'_> {
         let previous_count = self.subtract_one(count);
         let previous = self.compute(wide_size, op, wide, previous_count).truncate(size);
         let result = self.compute(wide_size, op, wide, count).truncate(size);
+        let incoming =
+            if op == Op::IntSignedRight { self.is_negative(value).into() } else { Value::from(0_u8) };
+        let overflow = self.get_shift_overflow(value, is_left, incoming);
         self.write(operand, result);
-        self.finish_shift(count, previous, result, is_left);
+        self.finish_shift(count, previous, result, overflow, is_left);
     }
 
     fn emit_rotate(&mut self, operand: Operand, value: VarNode, count: Value) {
@@ -312,11 +350,12 @@ impl Emitter<'_> {
         let high = self.compute(size, Op::IntLeft, value, left);
         let low = self.compute(size, Op::IntRight, value, right);
         let result = self.compute(size, Op::IntOr, high, low);
+        let carry = self.get_bit(result, if is_left { 0 } else { bits - 1 });
+        let lowest = self.get_bit(value, 0_u8);
+        let overflow = self.get_shift_overflow(value, is_left, lowest);
+        // A rotation by a constant keeps the overflow flag, but not a rotation by one bit.
+        let overflow = if matches!(count, Value::Const(2.., _)) { flags.overflow } else { overflow };
         self.write(operand, result);
-        let top = self.get_bit(result, bits - 1);
-        let (carry, other) =
-            if is_left { (self.get_bit(result, 0_u8), top) } else { (top, self.get_bit(result, bits - 2)) };
-        let overflow = self.compute(1, Op::IntXor, carry, other);
         self.set_shift_flags(count, &[(flags.carry, carry.into()), (flags.overflow, overflow.into())]);
     }
 
@@ -344,9 +383,8 @@ impl Emitter<'_> {
             Value::Const(..) => result,
             Value::Var(_) => self.select(result, value),
         };
+        let overflow = self.get_shift_overflow(value, is_left, flags.carry);
         self.write(operand, result);
-        let changed = self.compute(size, Op::IntXor, value, result);
-        let overflow = self.is_negative(changed);
         self.set_shift_flags(count, &[(flags.carry, new_carry.into()), (flags.overflow, overflow.into())]);
     }
 
@@ -378,7 +416,7 @@ impl Emitter<'_> {
             // the second operand.
             let half = 32_u8;
             let parts: &[(VarNode, u8)] = match (size, is_left) {
-                (2, _) => &[(value, 0), (filler, 16), (value, 32)],
+                (2, _) => &[(value, 0), (filler, 16), (value, half)],
                 (_, true) => &[(filler, 0), (value, half)],
                 (_, false) => &[(value, 0), (filler, half)],
             };
@@ -392,8 +430,10 @@ impl Emitter<'_> {
             let previous = self.compute(8, op, joined, previous_count).slice(start, size);
             (previous, self.compute(8, op, joined, count).slice(start, size))
         };
+        let incoming = self.get_bit(filler, 0_u8);
+        let overflow = self.get_shift_overflow(value, is_left, incoming);
         self.write(operand, result);
-        self.finish_shift(count, previous, result, is_left);
+        self.finish_shift(count, previous, result, overflow, is_left);
     }
 
     fn emit_bit_test(&mut self) {
@@ -458,13 +498,12 @@ impl Emitter<'_> {
         } else {
             self.convert(size, Op::IntCountLeadingZeroes, value)
         };
-        for flag in [flags.adjust, flags.overflow] {
-            self.copy(flag, 0_u8);
-        }
+        self.clear(&[flags.adjust, flags.overflow, flags.sign]);
         if is_count {
+            self.clear(&[flags.parity]);
             self.copy(flags.carry, is_zero);
-            self.set_result_flags(number);
-            self.copy(flags.parity, 0_u8);
+            let is_first = self.is_zero(number);
+            self.copy(flags.zero, is_first);
             return self.set_register(self.decoded.reg_index(), number);
         }
         let index = if is_forward {
@@ -472,12 +511,22 @@ impl Emitter<'_> {
         } else {
             self.compute(size, Op::IntSub, Value::Const(bits - 1, size), number)
         };
-        let old = self.register(self.decoded.reg_index(), size);
+        // The parity flag is that of the index, or of zero if the operand is zero.
+        let parity = self.has_even_parity(index);
+        self.block.push((flags.parity, Op::IntOr, parity, is_zero));
+        self.clear(&[flags.carry]);
+        self.copy(flags.zero, is_zero);
+        // If the operand is zero, the instruction does not write the register, also not the upper half.
+        let destination = self.decoded.reg_index();
+        let register = if size == 2 {
+            self.register(destination, 2)
+        } else {
+            self.registers.general[destination as usize]
+        };
+        let index = self.extend(index, register.size);
         self.set_condition(is_zero);
-        let result = self.select(old, index);
-        self.set_register(self.decoded.reg_index(), result);
-        self.copy(flags.carry, 0_u8);
-        self.set_result_flags(value);
+        let result = self.select(register, index);
+        self.copy(register, result);
     }
 
     fn emit_compare_exchange(&mut self) {
@@ -807,15 +856,13 @@ impl Emitter<'_> {
         self.copy(inputs.slice(0, 2), accumulator);
         self.copy(inputs.slice(2, 1), flags.carry);
         self.copy(inputs.slice(3, 1), flags.adjust);
-        let output = self.block.alloc_tmp(4);
+        let output = self.block.alloc_tmp(8);
         self.block.push((output, Op::PcodeOp(helper), (inputs, 0_u8)));
         self.copy(accumulator, output.slice(0, 2));
         self.copy(flags.carry, output.slice(2, 1));
         self.copy(flags.adjust, output.slice(3, 1));
-        if !matches!(self.decoded.opcode, 0x37 | 0x3F) {
-            self.set_result_flags(accumulator.truncate(1));
-            self.copy(flags.overflow, 0_u8);
-        }
+        self.copy(flags.overflow, output.slice(4, 1));
+        self.set_result_flags(accumulator.truncate(1));
     }
 }
 
@@ -844,13 +891,14 @@ pub fn compute_bits(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
 }
 
 /// Run `aaa`, `aas`, `aam`, `aad`, `daa` or `das`. The lower half of the input and of the output is AX, then come the
-/// carry flag and the adjust flag. The divisor of `aam` is not zero.
+/// carry flag, the adjust flag and, only in the output, the overflow flag. The divisor of `aam` is not zero.
 pub fn adjust_decimal(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
     let [opcode, base, ..] = cpu.args[0].to_le_bytes();
     let [al, ah, carry, adjust] = cpu.read::<u32>(inputs[0]).to_le_bytes();
     let (carry, adjust) = (carry != 0, adjust != 0);
     let is_low_digit_wrong = al & 0xF > 9 || adjust;
     let is_high_digit_wrong = al > 0x99 || carry;
+    let mut overflow = false;
     let result = match opcode {
         0x37 if is_low_digit_wrong => {
             [al.wrapping_add(6) & 0xF, ah.wrapping_add(1 + (al > 0xF9) as u8), 1, 1]
@@ -858,7 +906,12 @@ pub fn adjust_decimal(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
         0x3F if is_low_digit_wrong => [al.wrapping_sub(6) & 0xF, ah.wrapping_sub(1 + (al < 6) as u8), 1, 1],
         0x37 | 0x3F => [al & 0xF, ah, 0, 0],
         0xD4 => [al % base, al / base, 0, 0],
-        0xD5 => [ah.wrapping_mul(base).wrapping_add(al), 0, 0, 0],
+        0xD5 => {
+            let product = ah.wrapping_mul(base);
+            let (sum, carry) = product.overflowing_add(al);
+            overflow = (product as i8).checked_add(al as i8).is_none();
+            [sum, 0, carry as u8, (product ^ al ^ sum) >> 4 & 1]
+        }
         opcode => {
             let correction =
                 if is_low_digit_wrong { 6 } else { 0 } + if is_high_digit_wrong { 0x60 } else { 0 };
@@ -868,5 +921,5 @@ pub fn adjust_decimal(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
             [al, ah, (is_high_digit_wrong || borrows) as u8, is_low_digit_wrong as u8]
         }
     };
-    cpu.write_var::<u32>(output, u32::from_le_bytes(result));
+    cpu.write_var::<u64>(output, u32::from_le_bytes(result) as u64 | (overflow as u64) << 32);
 }

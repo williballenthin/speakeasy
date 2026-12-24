@@ -612,7 +612,6 @@ impl WindowsEmulator {
         let budget = if debugger.is_some() { self.config.limits.instructions } else { count };
         let mut limits = RunLimits::from_run(&run.borrow(), timeout, budget, self.execution_budget.as_ref());
         let result = self.execute_until_stop(address, &run, &mut limits, debugger, is_stepping);
-        self.emu_eng.finish();
         self.finish_current_run_execution(&run, &limits, debugger);
         result
     }

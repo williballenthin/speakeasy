@@ -49,7 +49,7 @@ const ACCESSED: u64 = 1 << 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemInstruction {
-    /// `int n` and `int3`: the interrupt number.
+    /// `int n`, `int1` and `int3`: the interrupt number.
     Interrupt(u8),
     Into,
     Halt,
@@ -153,8 +153,7 @@ pub fn is_ignored(decoded: &Decoded) -> bool {
             0x06 | 0x08 | 0x09 | 0x23 => true,
             0x22 => is_control_register(decoded.reg_index()),
             // hints, and the instructions of the MPX and CET extensions
-            0x0D | 0x18 => is_memory,
-            0x19..=0x1F => true,
+            0x0D | 0x18..=0x1F => true,
             0xAE if is_memory => reg == 7 && !decoded.has_operand_prefix,
             0xAE => reg >= 5,
             _ => false,
@@ -222,7 +221,7 @@ impl SystemInstruction {
         Some(match decoded.opcode {
             0xCC => Self::Interrupt(3),
             0xCD => Self::Interrupt(decoded.immediate as u8),
-            0xF1 => Self::Undefined,
+            0xF1 => Self::Interrupt(DEBUG_EXCEPTION as u8),
             0xCE if !is_64bit => Self::Into,
             0xF4 => Self::Halt,
             0xE4 | 0xE5 => Self::In(Some(decoded.immediate as u8), port_size),
@@ -353,9 +352,7 @@ pub(super) struct Progress {
     pub is_pending: bool,
     /// The number of the next memory access.
     next_access: usize,
-    /// The number of accesses in the record.
-    recorded: usize,
-    /// The number of accesses that the emulator saw before they happened.
+    /// The number of accesses that count already, and that the emulator saw if it wants to.
     announced: usize,
 }
 
@@ -440,11 +437,8 @@ impl EmuEngine {
         let Ok(decoded) = self.decode_at_pc() else { return };
         if decoded.is_port_string() {
             let address = self.read_general(DESTINATION_INDEX, decoded.address_size);
-            self.progress = Progress::default();
-            if let Err(exit) = self.guest_write(address, &value.to_le_bytes()[..size as usize]) {
-                log::debug!("0x{:x}: a string input failed: {exit:?}", self.pc());
-            }
-            self.progress = Progress::default();
+            // The instruction checked the destination before its exit.
+            self.vm.write(self.mask_pointer(address), &value.to_le_bytes()[..size as usize]);
             self.advance_string_instruction(DESTINATION_INDEX, size, &decoded);
             return;
         }
@@ -495,7 +489,7 @@ impl EmuEngine {
         if self.is_64bit { address } else { address & 0xFFFF_FFFF }
     }
 
-    /// Check a memory access, and record it. Return an exit if the access fails, or if the emulator wants to see it.
+    /// Check a memory access, and count it. Return an exit if the access fails, or if the emulator wants to see it.
     fn check_access(
         &mut self,
         address: u64,
@@ -507,11 +501,6 @@ impl EmuEngine {
         self.progress.next_access += 1;
         let needed = if is_write { perm::WRITE } else { perm::READ };
         let last = self.mask_pointer(address.wrapping_add(size as u64 - 1));
-        let region = self.vm.region_at(address).copied();
-        if region.is_some() && index >= self.progress.recorded {
-            self.record_access(address, is_write);
-            self.progress.recorded = index + 1;
-        }
         for at in [address, last] {
             let region = self.vm.region_at(at).copied();
             if region.is_some_and(|region| region.perms & needed != 0) {
@@ -524,16 +513,14 @@ impl EmuEngine {
                 (false, false) => InvalidAccess::Read,
             };
             let address = if at == address { address } else { last & !0xfff };
-            return Err(EngineExit::InvalidMemory {
-                access,
-                address: self.mask_address(address),
-                size,
-                value,
-            });
+            return Err(EngineExit::InvalidMemory { access, address, size, value });
         }
-        if self.stops_at_accesses && !self.vm.is_quiet() && index >= self.progress.announced {
+        if index >= self.progress.announced {
             self.progress.announced = index + 1;
-            return Err(EngineExit::Access { is_write, address, size, value });
+            self.vm.count_access(address, is_write);
+            if self.stops_at_accesses {
+                return Err(EngineExit::Access { is_write, address, size, value });
+            }
         }
         Ok(())
     }
@@ -613,7 +600,7 @@ impl EmuEngine {
             .then(|| Descriptor(u64::from_le_bytes(bytes)))
     }
 
-    /// Read a descriptor, and record the accesses.
+    /// Read a descriptor as the guest.
     fn guest_read_descriptor(&mut self, selector: u16) -> Result<Option<Descriptor>, EngineExit> {
         let descriptor = self.read_descriptor(selector);
         if descriptor.is_some() {
@@ -649,8 +636,7 @@ impl EmuEngine {
 
     /// Load a segment register for the owner of the engine. Return false if the processor does not accept the selector.
     ///
-    /// Unicorn reads the descriptor as the processor does, and reports the reads during a callback. In 64-bit code, it
-    /// loads only FS and GS, and the others get the selector alone.
+    /// In 64-bit code, only FS and GS have a base, and the others get the selector alone.
     pub(super) fn set_segment(&mut self, segment: u8, selector: u16) -> bool {
         let has_descriptor = !self.is_64bit || segment >= FS;
         let mut base = 0;
@@ -659,21 +645,10 @@ impl EmuEngine {
                 return false;
             }
         } else if has_descriptor {
-            let descriptor = self.read_descriptor(selector);
-            let address = self.gdtr.base + (selector & !7) as u64;
-            if descriptor.is_some() {
-                self.record_callback_access(address + 4, false);
-            }
             // The owner can load CS with a data segment.
             let checked = if segment == CS { DS } else { segment };
             let is_valid = |descriptor: &Descriptor| check_segment(checked, selector, *descriptor).is_ok();
-            let Some(descriptor) = descriptor.filter(is_valid) else { return false };
-            self.record_callback_access(address, false);
-            self.record_callback_access(address + 4, false);
-            if !descriptor.has(ACCESSED) {
-                self.record_callback_access(address + 4, true);
-                self.vm.write(address, &(descriptor.0 | ACCESSED).to_le_bytes());
-            }
+            let Some(descriptor) = self.read_descriptor(selector).filter(is_valid) else { return false };
             base = descriptor.base();
         }
         self.write_varnode(self.segments[segment as usize], selector as u128);
@@ -739,17 +714,17 @@ impl EmuEngine {
         };
         match instruction {
             Interrupt(number) => {
-                self.move_pc(next);
+                self.set_pc(next);
                 return Err(EngineExit::Interrupt(number as u32));
             }
             Into => {
                 if self.read_flags() & 0x800 != 0 {
-                    self.move_pc(next);
+                    self.set_pc(next);
                     return Err(EngineExit::Interrupt(OVERFLOW));
                 }
             }
             Halt => {
-                self.move_pc(next);
+                self.set_pc(next);
                 return Err(EngineExit::Halt);
             }
             In(..) | Out(..) if decoded.is_repeated_string() && self.is_counter_zero(decoded) => {}
@@ -1103,7 +1078,7 @@ impl EmuEngine {
 
     fn write_x87_state(&mut self, control: u16, status: u16, tags: u16, registers: Option<[F80; 8]>) {
         let x87 = self.x87;
-        x87.write_control(&mut self.vm.cpu, control);
+        self.write_varnode(x87.control, control as u128);
         // The busy flag is a copy of the error summary.
         let status = status & 0x7FFF | (status & 0x80) << 8;
         self.write_varnode(x87.status, status as u128);

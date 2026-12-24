@@ -471,6 +471,7 @@ impl WindowsEmulator {
         }
         add_symbol(table, "KeServiceDescriptorTable.pServiceTable");
         add_symbol(table + 0x10, "KeServiceDescriptorTable.NumberOfServices");
+        self.emu_eng.count_addresses(table, 0x20);
 
         // Map the compatibility stub next to the kernel image so that its 32-bit relative offsets reach the SSDT.
         let options = MapOptions {
@@ -481,6 +482,7 @@ impl WindowsEmulator {
         };
         let stub = self.mem_map(PAGE_SIZE, options)?;
         self.symbols.insert(stub, (name, "KiSystemCall64".to_owned()));
+        self.emu_eng.count_addresses(stub, PAGE_SIZE);
         self.emu_eng.write_msr(arch::LSTAR, stub);
         let get_offset = |end: u64| (table.wrapping_sub(stub + end) as i64 as i32).to_le_bytes();
         let code: &[&[u8]] = &[

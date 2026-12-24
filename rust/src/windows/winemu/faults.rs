@@ -682,7 +682,6 @@ impl WindowsEmulator {
         // int 0x29 is __fastfail (Windows 8 and later). __security_init_cookie raises FAST_FAIL_GS_COOKIE_INIT (6).
         // Return to its caller.
         if number == 0x29 && self.reg_read(arch::X86_REG_ECX) == 6 {
-            self.emu_eng.count_skipped_instruction();
             let return_address = self.pop_stack()?;
             self.set_pc(return_address);
             return Ok(());

@@ -405,14 +405,14 @@ impl WindowsEmulator {
         }
     }
 
-    /// Add the instructions and the memory accesses that the engine recorded to the counts of `run`.
+    /// Add the instructions and the memory accesses that the engine counted to the counts of `run`.
     pub(super) fn record_traces(&mut self, run: &Shared<Run>) {
         let has_accesses = self.config.memory.accesses;
         let has_coverage = self.config.code.coverage;
         let mut executions: Vec<(Vec<u64>, u64)> = Vec::new();
         self.emu_eng.drain_executions(|addresses, count| executions.push((addresses.to_vec(), count)));
         let mut accesses = Vec::new();
-        self.emu_eng.drain_accesses(|address, is_write, count| accesses.push((address, is_write, count)));
+        self.emu_eng.drain_accesses(|address, reads, writes| accesses.push((address, reads, writes)));
         for (addresses, count) in executions {
             if has_coverage {
                 run.borrow_mut().coverage.extend(addresses.iter().copied());
@@ -424,9 +424,12 @@ impl WindowsEmulator {
             }
         }
         if has_accesses {
-            for (address, is_write, count) in accesses {
-                let kind = if is_write { AccessKind::Write } else { AccessKind::Read };
-                self.count_accesses(run, kind, address, count);
+            for (address, reads, writes) in accesses {
+                for (kind, count) in [(AccessKind::Read, reads), (AccessKind::Write, writes)] {
+                    if count > 0 {
+                        self.count_accesses(run, kind, address, count);
+                    }
+                }
             }
         }
     }

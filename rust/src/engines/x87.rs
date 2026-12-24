@@ -4,15 +4,15 @@
 //! memory operand, calls `X87::run`, and writes the result. The registers have their physical numbers, and the top of
 //! the stack is in the status word. The MMX registers are the low 64 bits of the physical registers.
 //!
-//! The arithmetic is exact. The transcendental functions, the partial remainders and the logarithms have the precision
-//! of `f64`.
+//! The arithmetic is exact. The transcendental functions and the logarithms have the precision of `f64`. Of the exception
+//! flags, the unit sets only the one for a division by zero.
 use std::cmp::Ordering;
 
 use anyhow::{Result, anyhow};
 use icicle_cpu::{Cpu, ValueSource};
 use pcode::VarNode;
 
-use super::softfloat::{Control, F32, F64, F80, Rounding, Value};
+use super::softfloat::{Class, Control, DEFAULT_NAN, F32, F64, F80, Rounding, Value};
 
 const C0: u16 = 1 << 8;
 const C1: u16 = 1 << 9;
@@ -25,7 +25,7 @@ const ERROR_SUMMARY: u16 = 1 << 7;
 const BUSY: u16 = 1 << 15;
 const EXCEPTIONS: u16 = 0x3F;
 
-pub const INITIAL_CONTROL: u16 = 0x37F;
+const INITIAL_CONTROL: u16 = 0x37F;
 /// The number of bits of the significand of an 80-bit number.
 const FULL_PRECISION: u32 = 64;
 const EMPTY: u16 = 3;
@@ -40,8 +40,6 @@ pub struct X87 {
     pub registers: [VarNode; 8],
     pub status: VarNode,
     pub control: VarNode,
-    /// Whether the unit computes with the full precision, whatever the control word says.
-    is_precision_full: VarNode,
     /// Two bits for each register: 3 for an empty register, and 0 for the others.
     pub tags: VarNode,
     pub instruction_pointer: VarNode,
@@ -59,6 +57,8 @@ pub struct X87 {
     carry: VarNode,
     parity: VarNode,
     zero: VarNode,
+    /// The overflow, sign and adjust flags, which a comparison clears.
+    cleared_flags: [VarNode; 3],
     general: VarNode,
 }
 
@@ -191,6 +191,7 @@ impl X87 {
         let (instruction_pointer, data_pointer) = (get("FPUInstructionPointer")?, get("FPUDataPointer")?);
         let (code_selector, data_selector) = (get("FPUPointerSelector")?, get("FPUDataSelector")?);
         let (carry, parity, zero, general) = (get("CF")?, get("PF")?, get("ZF")?, get("AX")?);
+        let cleared_flags = [get("OF")?, get("SF")?, get("AF")?];
         let mut add = |name: &str, size| {
             cpu.arch.sleigh.add_custom_reg(name, size).ok_or_else(|| anyhow!("add the register {name}"))
         };
@@ -198,7 +199,6 @@ impl X87 {
             registers,
             status,
             control,
-            is_precision_full: add("x87_is_precision_full", 1)?,
             tags,
             instruction_pointer,
             data_pointer,
@@ -211,6 +211,7 @@ impl X87 {
             carry,
             parity,
             zero,
+            cleared_flags,
             general,
         })
     }
@@ -228,27 +229,10 @@ impl X87 {
         cpu.write_trunc(self.registers[index & 7], value.0);
     }
 
-    pub fn write_control(&self, cpu: &mut Cpu, value: u16) {
-        cpu.write_var(self.control, value);
-        cpu.write_var(self.is_precision_full, 0_u8);
-    }
-
-    /// Set the state from before the first instruction. In Unicorn, the control word is zero and no register is empty,
-    /// but the unit computes with the full precision until the first write of the control word.
-    pub fn start(&self, cpu: &mut Cpu) {
-        self.reset(cpu);
-        cpu.write_var(self.control, 0_u16);
-        cpu.write_var(self.is_precision_full, 1_u8);
-        cpu.write_var(self.tags, 0_u16);
-        for i in 0..8 {
-            self.write_register(cpu, i, F80::ZERO);
-        }
-    }
-
     /// Set the state that `fninit` gives.
     pub fn reset(&self, cpu: &mut Cpu) {
         cpu.write_var(self.status, 0_u16);
-        self.write_control(cpu, INITIAL_CONTROL);
+        cpu.write_var(self.control, INITIAL_CONTROL);
         cpu.write_var(self.tags, ALL_EMPTY);
         cpu.write_trunc(self.instruction_pointer, 0_u64);
         cpu.write_trunc(self.data_pointer, 0_u64);
@@ -281,10 +265,7 @@ impl X87 {
 
     /// Run the instruction with this opcode and ModRM byte, from `X87::operand` to `X87::result`.
     pub fn run(&self, cpu: &mut Cpu, opcode: u8, modrm: u8) {
-        let mut control = get_control(self.read16(cpu, self.control));
-        if cpu.read_var::<u8>(self.is_precision_full) != 0 {
-            control.precision = FULL_PRECISION;
-        }
+        let control = get_control(self.read16(cpu, self.control));
         let mut unit = Unit {
             status: self.read16(cpu, self.status),
             tags: self.read16(cpu, self.tags),
@@ -371,24 +352,8 @@ impl Unit<'_> {
     /// Compute `a op b` for the operations with the numbers 0 to 7 of the ModRM byte, without the comparisons.
     fn compute(&mut self, operation: u8, a: F80, b: F80) -> F80 {
         let rounding = self.control.rounding;
-        let divisor = match operation {
-            6 => Some(b),
-            7 => Some(a),
-            _ => None,
-        };
-        // Unicorn sets the flag for each division by zero, also if the other operand is zero or a NaN.
-        if divisor.is_some_and(|divisor| divisor.unpack().is_zero()) {
-            self.status |= ZERO_DIVIDE;
-            self.update_error_summary();
-        }
         if a.is_unsupported() || b.is_unsupported() {
             return F80::DEFAULT_NAN;
-        }
-        // Unicorn loses the carry of the sum of two significands with the exponent 0.
-        let is_sum = matches!(operation, 0 | 4 | 5) && (operation == 0) == (a.sign() == b.sign());
-        if is_sum && a.exponent() == 0 && b.exponent() == 0 {
-            let sign = if operation == 5 { b.high() } else { a.high() };
-            return self.pack(F80::new(sign, a.significand().wrapping_add(b.significand())).unpack());
         }
         let (a, b) = (a.unpack(), b.unpack());
         let value = match operation {
@@ -396,13 +361,21 @@ impl Unit<'_> {
             1 => a.mul(b),
             4 => a.sub(b, rounding),
             5 => b.sub(a, rounding),
-            6 => a.div(b),
-            _ => b.div(a),
+            6 => self.divide(a, b),
+            _ => self.divide(b, a),
         };
         self.pack(value)
     }
 
-    fn update_error_summary(&mut self) {
+    fn divide(&mut self, a: Value, b: Value) -> Value {
+        if b.is_zero() && a.is_finite() && !a.is_zero() {
+            self.report_zero_divide();
+        }
+        a.div(b)
+    }
+
+    fn report_zero_divide(&mut self) {
+        self.status |= ZERO_DIVIDE;
         let masks = self.x87.read16(self.cpu, self.x87.control);
         if self.status & !masks & EXCEPTIONS != 0 {
             self.status |= ERROR_SUMMARY | BUSY;
@@ -410,7 +383,7 @@ impl Unit<'_> {
     }
 
     fn compare(&mut self, other: F80) {
-        let bits = match compare(self.st(0), other) {
+        let bits = match self.st(0).unpack().compare(other.unpack()) {
             Some(Ordering::Less) => C0,
             Some(Ordering::Equal) => C3,
             Some(Ordering::Greater) => 0,
@@ -420,7 +393,7 @@ impl Unit<'_> {
     }
 
     fn compare_to_flags(&mut self, other: F80) {
-        let (zero, parity, carry) = match compare(self.st(0), other) {
+        let (zero, parity, carry) = match self.st(0).unpack().compare(other.unpack()) {
             Some(Ordering::Less) => (0, 0, 1),
             Some(Ordering::Equal) => (1, 0, 0),
             Some(Ordering::Greater) => (0, 0, 0),
@@ -429,13 +402,16 @@ impl Unit<'_> {
         self.cpu.write_var::<u8>(self.x87.zero, zero);
         self.cpu.write_var::<u8>(self.x87.parity, parity);
         self.cpu.write_var::<u8>(self.x87.carry, carry);
+        for flag in self.x87.cleared_flags {
+            self.cpu.write_var::<u8>(flag, 0);
+        }
     }
 
     /// Run an instruction with a memory operand. Return whether it stores to memory.
     fn run_memory_instruction(&mut self, opcode: u8, reg: u8, operand: u128) -> bool {
         match get_memory_use(opcode, reg) {
             Some(MemoryUse::Load(MemoryKind::Word)) => {
-                self.x87.write_control(self.cpu, operand as u16);
+                self.cpu.write_var(self.x87.control, operand as u16);
                 false
             }
             Some(MemoryUse::Load(kind)) => {
@@ -593,18 +569,14 @@ impl Unit<'_> {
             0xE5 => self.examine(st0),
             0xE8..=0xEE => self.push(CONSTANTS[(modrm - 0xE8) as usize]),
             0xF0 => {
-                let value = 2_f64.powf(self.st_f64(0)) - 1.0;
+                let value = (self.st_f64(0) * 2_f64.ln()).exp_m1();
                 self.set_st(0, F80::from_f64(value));
             }
             0xF1 | 0xF9 => {
-                let value = self.st_f64(0) + if modrm == 0xF9 { 1.0 } else { 0.0 };
-                if value > 0.0 {
-                    let result = value.ln() / 2_f64.ln() * self.st_f64(1);
-                    self.set_st(1, F80::from_f64(result));
-                    self.pop();
-                } else {
-                    self.set_conditions(C2);
-                }
+                let value = self.st_f64(0);
+                let logarithm = if modrm == 0xF9 { value.ln_1p() / 2_f64.ln() } else { value.log2() };
+                self.set_st(1, F80::from_f64(logarithm * self.st_f64(1)));
+                self.pop();
             }
             0xF2 | 0xFB | 0xFE | 0xFF => self.run_trigonometric_function(modrm),
             0xF3 => {
@@ -618,29 +590,11 @@ impl Unit<'_> {
                 self.move_top(if modrm == 0xF6 { 7 } else { 1 });
                 self.set_conditions(0);
             }
-            0xFA => {
-                if st0.sign() {
-                    self.set_conditions(C2);
-                }
-                let result =
-                    if st0.is_unsupported() { F80::DEFAULT_NAN } else { self.pack(st0.unpack().sqrt()) };
-                self.set_st(0, result);
-            }
-            0xFC => {
-                let value = if st0.is_unsupported() { F80::DEFAULT_NAN } else { self.round(st0) };
-                self.set_st(0, value);
-            }
+            0xFA => self.set_st(0, self.pack(st0.unpack().sqrt())),
+            0xFC => self.set_st(0, F80::from_value(st0.unpack().round(self.control.rounding))),
             0xFD => self.scale(st0),
             _ => {}
         }
-    }
-
-    fn round(&self, value: F80) -> F80 {
-        // Unicorn does not round the number with only the integer bit and the exponent 0.
-        if value.exponent() == 0 && value.significand() == 1 << 63 {
-            return value;
-        }
-        F80::from_value(value.unpack().round(self.control.rounding))
     }
 
     fn examine(&mut self, value: F80) {
@@ -676,71 +630,70 @@ impl Unit<'_> {
     }
 
     fn extract(&mut self, value: F80) {
-        if value.unpack().is_zero() {
-            self.set_st(0, F80::new(0xFFFF, 1 << 63));
-            self.push(value);
-            return;
-        }
-        self.set_st(0, F80::from_value(Value::from_i64((value.exponent() - 0x3FFF) as i64)));
-        self.push(F80::new(value.high() & 0x8000 | 0x3FFF, value.significand()));
+        let value = value.unpack();
+        let (exponent, significand) = match value.class {
+            Class::Zero => {
+                self.report_zero_divide();
+                (Value::infinity(true), value)
+            }
+            Class::Finite { exponent, .. } => (Value::from_i64(exponent as i64), value.scale(-exponent)),
+            Class::Infinity => (Value::infinity(false), value),
+            Class::Nan { .. } => (value, value),
+        };
+        self.set_st(0, F80::from_value(exponent));
+        self.push(F80::from_value(significand));
     }
 
     fn scale(&mut self, value: F80) {
-        let power = self.st(1);
-        if power.is_unsupported() || value.is_unsupported() {
-            self.set_st(0, F80::DEFAULT_NAN);
-            return;
-        }
-        let result = match power.unpack() {
-            power if power.is_nan() => F80::from_value(power),
-            power => {
+        let (value, power) = (value.unpack(), self.st(1).unpack());
+        let result = match power.class {
+            Class::Nan { .. } => value.add(power, Rounding::Nearest),
+            Class::Infinity if power.sign => value.mul(Value::zero(false)),
+            Class::Infinity => value.mul(power),
+            _ => {
                 let limit = if power.sign { i32::MIN } else { i32::MAX };
                 let power = power.to_integer(32, Rounding::Zero).map_or(limit, |power| power as i32);
-                self.pack(value.unpack().scale(power.clamp(-0x10000, 0x10000)))
+                value.scale(power.clamp(-0x10000, 0x10000))
             }
         };
-        self.set_st(0, result);
+        self.set_st(0, F80::from_value(result));
     }
 
     /// Compute the partial remainder, with the quotient rounded to the nearest integer or to zero.
     fn compute_remainder(&mut self, is_nearest: bool) {
-        let (a, b) = (self.st_f64(0), self.st_f64(1));
-        if a.is_infinite() || a.is_nan() || b.is_nan() || b == 0.0 {
-            self.set_st(0, F80::DEFAULT_NAN);
+        let (a, b) = (self.st(0).unpack(), self.st(1).unpack());
+        let (
+            Class::Finite { exponent: ea, significand: sa },
+            Class::Finite { exponent: eb, significand: sb },
+        ) = (a.class, b.class)
+        else {
+            let result = match () {
+                _ if a.is_nan() || b.is_nan() => a.add(b, Rounding::Nearest),
+                _ if a.is_finite() && !b.is_zero() => a,
+                _ => DEFAULT_NAN,
+            };
+            self.set_st(0, F80::from_value(result));
             self.set_conditions(0);
             return;
-        }
-        let difference = self.st(0).exponent() - self.st(1).exponent();
-        if difference < 0 {
-            self.set_conditions(0);
-            return;
-        }
-        let result = if difference < 53 {
-            let quotient = a / b;
-            let quotient = if is_nearest { quotient.round_ties_even() } else { quotient.trunc() };
-            let bits = quotient.abs() as i64;
-            let mut conditions = 0;
-            for (bit, condition) in [(4, C0), (2, C3), (1, C1)] {
-                if bits & bit != 0 {
-                    conditions |= condition;
-                }
-            }
-            self.set_conditions(conditions);
-            a - b * quotient
-        } else {
-            let bits = if is_nearest { 50 } else { 32 + difference % 32 };
-            let factor = 2_f64.powf((difference - bits) as f64);
-            self.status |= C2;
-            let quotient = (a / b / factor).trunc();
-            a - b * quotient * factor
         };
-        self.set_st(0, F80::from_f64(result));
+        let difference = ea - eb;
+        if difference < -1 {
+            self.set_conditions(0);
+            return;
+        }
+        // The operands are `dividend` and `divisor`, times a power of two. A step makes the exponent up to 63 smaller.
+        let is_complete = difference < 64;
+        let step = if is_complete { difference.max(0) } else { 32 + difference % 32 };
+        let (dividend, divisor) = ((sa >> 64) << step, (sb >> 64) << (difference == -1) as u32);
+        let (mut quotient, mut rest) = (dividend / divisor, dividend % divisor);
+        let mut sign = a.sign;
+        if is_complete && is_nearest && (2 * rest, quotient & 1) > (divisor, 0) {
+            (quotient, rest, sign) = (quotient + 1, divisor - rest, !sign);
+        }
+        let conditions =
+            [(4, C0), (2, C3), (1, C1)].map(|(bit, flag)| if quotient & bit != 0 { flag } else { 0 });
+        self.set_conditions(if is_complete { conditions.into_iter().sum() } else { C2 });
+        let result = Value::normalized(sign, ea - step + 64, rest);
+        self.set_st(0, F80::from_value(if rest == 0 { Value { sign: a.sign, ..result } } else { result }));
     }
-}
-
-fn compare(a: F80, b: F80) -> Option<Ordering> {
-    if a.is_unsupported() || b.is_unsupported() {
-        return None;
-    }
-    a.unpack().compare(b.unpack())
 }

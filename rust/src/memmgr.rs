@@ -271,6 +271,7 @@ impl WindowsEmulator {
             if memory.block_base == 0 || memory.block_offset + size > PAGE_SIZE {
                 let (block_base, block_size) = self.get_valid_ranges(PAGE_SIZE, None, None)?;
                 self.emu_eng.mem_map(block_base, block_size, PERM_MEM_RWX).map_err(engine_error)?;
+                self.emu_eng.count_addresses(block_base, block_size);
                 let memory = &mut self.memory;
                 (memory.block_base, memory.block_size, memory.block_offset) = (block_base, block_size, 0);
             }

@@ -1,68 +1,77 @@
-//! The number of memory accesses for each address.
-use std::collections::HashMap;
+//! The number of memory accesses of the guest.
+use std::collections::HashSet;
+
+use indexmap::IndexMap;
 
 const PAGE_SHIFT: u32 = 12;
-const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 /// The number of pages that `AccessCounts` finds without a search.
-const CACHE_SIZE: usize = 64;
+const CACHE_SIZE: usize = 1 << 10;
 
-/// The counts of the reads and the writes of each address in a page.
-type Page = [[u32; PAGE_SIZE]; 2];
+/// A page number, and the index of its counts.
+type CacheEntry = (u64, usize);
 
-#[derive(Default)]
+const EMPTY: CacheEntry = (u64::MAX, 0);
+
+/// Counts the accesses of each page.
+///
+/// Some pages hold more than one thing that the owner counts, for example two small allocations. The owner gives these
+/// pages to `count_addresses`, and gets the counts of each address in them.
 pub struct AccessCounts {
-    pages: Vec<Box<Page>>,
-    /// The index in `pages` for each page number.
-    indexes: HashMap<u64, usize>,
-    /// The page number and its index in `pages`, at the low bits of the page number.
-    cache: Vec<(u64, usize)>,
-    /// The addresses, in the order of their first access.
-    order: Vec<(u64, bool)>,
-    /// The counts that do not fit in a page, in units of 2^32.
-    overflows: HashMap<(u64, bool), u64>,
+    /// The reads and the writes, by the address of the page or of the access, in the order of the first accesses.
+    counts: IndexMap<u64, [u64; 2]>,
+    /// The entry of a page is at the low bits of its number.
+    cache: Vec<CacheEntry>,
+    /// The pages with a count for each address. They are not in the cache.
+    exact_pages: HashSet<u64>,
+}
+
+impl Default for AccessCounts {
+    fn default() -> Self {
+        Self { counts: IndexMap::new(), cache: vec![EMPTY; CACHE_SIZE], exact_pages: HashSet::new() }
+    }
 }
 
 impl AccessCounts {
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
-    }
-
     pub fn add(&mut self, address: u64, is_write: bool) {
-        let number = address >> PAGE_SHIFT;
-        let index = match self.cache.get(number as usize % CACHE_SIZE) {
-            Some((cached, index)) if *cached == number => *index,
-            _ => self.find_page(number),
-        };
-        let count = &mut self.pages[index][is_write as usize][address as usize % PAGE_SIZE];
-        if *count == 0 && !self.overflows.contains_key(&(address, is_write)) {
-            self.order.push((address, is_write));
-        }
-        *count = count.wrapping_add(1);
-        if *count == 0 {
-            *self.overflows.entry((address, is_write)).or_default() += 1;
-        }
+        let page = address >> PAGE_SHIFT;
+        let (cached_page, index) = self.cache[page as usize % CACHE_SIZE];
+        let index = if cached_page == page { index } else { self.find_index(address) };
+        self.counts[index][is_write as usize] += 1;
     }
 
     #[cold]
-    fn find_page(&mut self, number: u64) -> usize {
-        let index = *self.indexes.entry(number).or_insert_with(|| {
-            let page = vec![[0; PAGE_SIZE]; 2].into_boxed_slice().try_into().expect("two arrays");
-            self.pages.push(page);
-            self.pages.len() - 1
-        });
-        self.cache.resize(CACHE_SIZE, (u64::MAX, 0));
-        self.cache[number as usize % CACHE_SIZE] = (number, index);
+    fn find_index(&mut self, address: u64) -> usize {
+        let page = address >> PAGE_SHIFT;
+        let is_exact = self.exact_pages.contains(&page);
+        let entry = self.counts.entry(if is_exact { address } else { page << PAGE_SHIFT });
+        let index = entry.index();
+        entry.or_default();
+        if !is_exact {
+            self.cache[page as usize % CACHE_SIZE] = (page, index);
+        }
         index
     }
 
-    /// Hand each address, whether the accesses are writes, and their number to `consume`, and forget them.
-    pub fn drain(&mut self, consume: &mut impl FnMut(u64, bool, u64)) {
-        for (address, is_write) in &self.order {
-            let page = &self.pages[self.indexes[&(address >> PAGE_SHIFT)]];
-            let low = page[*is_write as usize][*address as usize % PAGE_SIZE] as u64;
-            let high = self.overflows.get(&(*address, *is_write)).copied().unwrap_or(0);
-            consume(*address, *is_write, high << 32 | low);
+    /// Count each address in a range of pages. `last` is inclusive.
+    pub fn count_addresses(&mut self, first: u64, last: u64) {
+        for page in first..=last {
+            if self.exact_pages.insert(page) {
+                self.cache[page as usize % CACHE_SIZE] = EMPTY;
+            }
         }
-        *self = Self::default();
+    }
+
+    /// Count the accesses of each page in a range as a whole. `last` is inclusive.
+    pub fn count_pages(&mut self, first: u64, last: u64) {
+        self.exact_pages.retain(|page| !(first..=last).contains(page));
+    }
+
+    /// Hand the counts since the last call to `consume`: an address, the reads and the writes. The address is the start
+    /// of the page, but for the pages of `count_addresses` it is the address of the accesses.
+    pub fn drain(&mut self, mut consume: impl FnMut(u64, u64, u64)) {
+        self.cache.fill(EMPTY);
+        for (address, [reads, writes]) in std::mem::take(&mut self.counts) {
+            consume(address, reads, writes);
+        }
     }
 }
