@@ -1,13 +1,16 @@
 //! Embed into the binary the data that Speakeasy reads at run time, so the binary is one self-contained file.
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
-use flate2::{Compression, read::GzDecoder, write::ZlibEncoder};
+use flate2::read::GzDecoder;
 use sleigh_data::Encoded;
 
+#[allow(dead_code)]
+#[path = "src/windows/export_format.rs"]
+mod export_format;
 #[allow(dead_code)]
 #[path = "src/winenv/api/signature_tables.rs"]
 mod signature_tables;
@@ -28,7 +31,7 @@ fn main() {
     let resources = root.join("..").join("speakeasy").join("resources").join("win32");
     embed_export_files(&resources, &out_dir);
     for name in ["win32json_signatures", "phnt_signatures"] {
-        embed_signatures(&resources.join(format!("{name}.json.gz")), &out_dir.join(format!("{name}.bin")));
+        embed_signatures(&resources.join(format!("{name}.json.gz")), &out_dir.join(name));
     }
 }
 
@@ -61,16 +64,11 @@ fn get_file_names(dir: &Path, extensions: &[&str]) -> Vec<String> {
     names
 }
 
-fn compress(data: &[u8]) -> Vec<u8> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
-}
-
-/// Write `export_files.rs`, the source of `FILES`: the compressed export manifests and ordinal names, sorted by names
-/// such as `exports/x86/kernel32`.
+/// Write `export_files.rs`, the source of `FILES`: the export manifests and the ordinal names in the form of
+/// `export_format`, sorted by names such as `exports/x86/kernel32`.
 fn embed_export_files(resources: &Path, out_dir: &Path) {
-    let mut source = "static FILES: &[(&str, &[u8])] = &[\n".to_owned();
+    let mut source = "static FILES: &[(&str, &str)] = &[\n".to_owned();
+    println!("cargo:rerun-if-changed=src/windows/export_format.rs");
     for directory in ["exports/x64", "exports/x86", "ordinals/x64", "ordinals/x86"] {
         let path = resources.join(directory);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -79,20 +77,26 @@ fn embed_export_files(resources: &Path, out_dir: &Path) {
         }
         for file_name in get_file_names(&path, &["json"]) {
             let name = format!("{directory}/{}", file_name.strip_suffix(".json").unwrap());
-            let out = out_dir.join(format!("{}.zlib", name.replace('/', "-")));
-            fs::write(&out, compress(&fs::read(path.join(&file_name)).unwrap())).unwrap();
-            source.push_str(&format!("    ({name:?}, include_bytes!({out:?})),\n"));
+            let out = out_dir.join(format!("{}.txt", name.replace('/', "-")));
+            let data = fs::read(path.join(&file_name)).unwrap();
+            let text = if directory.starts_with("exports") {
+                export_format::encode_manifest(&data)
+            } else {
+                export_format::encode_ordinal_names(&data)
+            };
+            fs::write(&out, text.unwrap_or_else(|e| panic!("{name}: {e}"))).unwrap();
+            source.push_str(&format!("    ({name:?}, include_str!({out:?})),\n"));
         }
     }
     source.push_str("];\n");
     fs::write(out_dir.join("export_files.rs"), source).unwrap();
 }
 
-/// Write the compressed tables of a signature file. The file is empty if the checkout does not have the signature file.
+/// Write the tables and the text of a signature file. The files are empty if the checkout does not have the signature file.
 fn embed_signatures(path: &Path, out: &Path) {
     println!("cargo:rerun-if-changed={}", path.display());
     println!("cargo:rerun-if-changed=src/winenv/api/signature_tables.rs");
-    let mut tables = Vec::new();
+    let (mut tables, mut strings) = Default::default();
     if path.exists() {
         let mut text = String::new();
         GzDecoder::new(fs::File::open(path).unwrap()).read_to_string(&mut text).unwrap();
@@ -103,9 +107,10 @@ fn embed_signatures(path: &Path, out: &Path) {
             "{} has a different format",
             path.display()
         );
-        tables = compress(&signature_tables::encode_tables(&document));
+        (tables, strings) = signature_tables::encode_tables(&document);
     } else {
         println!("cargo:warning={} is missing: run `just gen-signatures`", path.display());
     }
-    fs::write(out, tables).unwrap();
+    fs::write(out.with_extension("tables"), tables).unwrap();
+    fs::write(out.with_extension("txt"), strings).unwrap();
 }

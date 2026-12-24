@@ -21,34 +21,6 @@ use crate::{
     winenv::arch::ARCH_X86,
 };
 
-/// Check that `value` is a forwarder string in `DLL.name` or `DLL.#ordinal` form. Do not resolve the target.
-///
-/// # Errors
-/// `EmuError::Value` if `value` is not a valid forwarder string.
-pub fn validate_forwarder(value: &str) -> Result<()> {
-    if value.is_empty() || value.contains('\0') {
-        bail!(Value, "Invalid forwarder");
-    }
-    if !value.is_ascii() {
-        bail!(Value, "Non-ASCII forwarder");
-    }
-    let Some((dll, symbol)) = value.rsplit_once('.') else { bail!(Value, "Invalid forwarder target") };
-    if dll.is_empty() || symbol.is_empty() || value.bytes().any(|c| c <= b' ' || c == 127) {
-        bail!(Value, "Invalid forwarder target");
-    }
-    if dll.contains(['\\', '/', ':']) || dll.starts_with('.') || dll.ends_with('.') {
-        bail!(Value, "Invalid forwarder module");
-    }
-    if let Some(digits) = symbol.strip_prefix('#') {
-        let is_number = digits.bytes().all(|c| c.is_ascii_digit());
-        // An ordinal of zeros has no digits after the trim, and `parse` rejects it.
-        if !is_number || digits.trim_start_matches('0').parse::<u16>().is_err() {
-            bail!(Value, "Invalid forwarder ordinal");
-        }
-    }
-    Ok(())
-}
-
 /// The ID or the name of a resource.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ResourceId {
@@ -187,6 +159,11 @@ pub struct ExportMap {
 impl ExportMap {
     pub fn from_exports(entries: Vec<ExportEntry>) -> Self {
         let mut map = Self::default();
+        map.first.reserve(entries.len());
+        map.first_names.reserve(entries.len());
+        map.names.reserve(entries.len());
+        map.ordinals.reserve(entries.len());
+        map.stub_numbers.reserve(entries.len());
         for (index, export) in entries.iter().enumerate() {
             let rva = export.address;
             map.first.entry(rva).or_insert_with(|| {

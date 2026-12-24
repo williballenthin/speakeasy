@@ -35,6 +35,11 @@ impl Encoded for u64 {
     }
 
     fn decode(data: &mut &[u8]) -> Self {
+        // Most integers have one byte.
+        if let [byte @ ..0x80, rest @ ..] = *data {
+            *data = rest;
+            return u64::from(*byte);
+        }
         let mut value = 0;
         for (i, byte) in data.iter().enumerate() {
             value |= ((byte & 0x7F) as u64) << (7 * i);

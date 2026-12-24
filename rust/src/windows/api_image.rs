@@ -3,12 +3,14 @@
 //! The raw offset of each section is equal to its RVA, so the regions are also a valid PE file. The API registry writes
 //! the entry code of each function export when it gives the export a trap.
 use std::{
+    borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashSet;
 
 use crate::{
     bail,
@@ -40,16 +42,16 @@ pub const FORWARDING_MODULES: &[&str] = &["wsock32"];
 const CACHE_SIZE: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApiExportSpec {
-    pub name: Option<String>,
+pub struct ApiExportSpec<'a> {
+    pub name: Option<Cow<'a, str>>,
     pub ordinal: Option<u32>,
     pub kind: ExportKind,
-    pub forwarder: Option<String>,
+    pub forwarder: Option<&'a str>,
 }
 
-impl ApiExportSpec {
-    fn new(name: Option<&str>, ordinal: Option<u32>, kind: ExportKind) -> Self {
-        Self { name: name.map(str::to_owned), ordinal, kind, forwarder: None }
+impl<'a> ApiExportSpec<'a> {
+    fn new(name: Option<&'a str>, ordinal: Option<u32>, kind: ExportKind) -> Self {
+        Self { name: name.map(Cow::Borrowed), ordinal, kind, forwarder: None }
     }
 }
 
@@ -121,7 +123,7 @@ pub fn build_api_image(
     arch: u32,
     base: u64,
     emu_path: &str,
-    mut specs: Vec<ApiExportSpec>,
+    mut specs: Vec<ApiExportSpec<'_>>,
 ) -> Result<LoadedImage> {
     if name.is_empty() || name.contains('\0') {
         bail!(Value, "Invalid module name");
@@ -132,62 +134,61 @@ pub fn build_api_image(
     if let Some(name) = specs.iter().filter_map(|spec| spec.name.as_ref()).find(|name| !name.is_ascii()) {
         bail!(Value, "Non-ASCII export name '{name}'");
     }
-    let get_key = |spec: &ApiExportSpec| {
-        (spec.name.is_none(), spec.name.clone().unwrap_or_default(), spec.ordinal.unwrap_or(0))
-    };
-    specs.sort_by_cached_key(get_key);
-    let names: HashSet<&str> = specs.iter().filter_map(|spec| spec.name.as_deref()).collect();
-    let mut used: BTreeSet<u32> = specs.iter().filter_map(|spec| spec.ordinal).collect();
+    specs.sort_by(|a, b| {
+        let get_key = |spec: &ApiExportSpec| (spec.name.is_none(), spec.ordinal.unwrap_or(0));
+        let ((a_unnamed, a_ordinal), (b_unnamed, b_ordinal)) = (get_key(a), get_key(b));
+        a_unnamed.cmp(&b_unnamed).then_with(|| a.name.cmp(&b.name)).then(a_ordinal.cmp(&b_ordinal))
+    });
+    let name_count = specs.iter().filter(|spec| spec.name.is_some()).count();
+    let mut used: FxHashSet<u32> = specs.iter().filter_map(|spec| spec.ordinal).collect();
     let mut candidate = SYNTHETIC_ORDINAL_BASE;
     let mut assigned: Vec<(&ApiExportSpec, u32)> = Vec::with_capacity(specs.len());
     for spec in &specs {
         let ordinal = spec.ordinal.unwrap_or_else(|| {
-            while used.contains(&candidate) {
+            while !used.insert(candidate) {
                 candidate += 1;
             }
-            used.insert(candidate);
             candidate
         });
         assigned.push((spec, ordinal));
     }
-    let ordinal_base = used.first().copied().unwrap_or(1);
-    let last_ordinal = used.last().copied().unwrap_or(0);
-    if last_ordinal > 0xFFFF || names.len() > 0x10000 {
+    let mut targets: Vec<(u32, &ApiExportSpec)> =
+        assigned.iter().map(|(spec, ordinal)| (*ordinal, *spec)).collect();
+    targets.sort_by_key(|(ordinal, _)| *ordinal);
+    let is_conflict = |(a_ordinal, a): &(u32, &ApiExportSpec), (b_ordinal, b): &(u32, &ApiExportSpec)| {
+        a_ordinal == b_ordinal && (a.kind, a.forwarder) != (b.kind, b.forwarder)
+    };
+    if targets.windows(2).any(|pair| is_conflict(&pair[0], &pair[1])) {
+        bail!(Value, "Conflicting exports for one ordinal");
+    }
+    targets.dedup_by_key(|(ordinal, _)| *ordinal);
+    let ordinal_base = targets.first().map_or(1, |(ordinal, _)| *ordinal);
+    let last_ordinal = targets.last().map_or(0, |(ordinal, _)| *ordinal);
+    if last_ordinal > 0xFFFF || name_count > 0x10000 {
         bail!(Value, "Export table exceeds WORD ordinal index capacity");
     }
-    let span = if used.is_empty() { 0 } else { (last_ordinal - ordinal_base + 1) as usize };
-    let mut targets: BTreeMap<u32, &ApiExportSpec> = BTreeMap::new();
-    for (spec, ordinal) in &assigned {
-        if targets
-            .insert(*ordinal, spec)
-            .is_some_and(|previous| (previous.kind, &previous.forwarder) != (spec.kind, &spec.forwarder))
-        {
-            bail!(Value, "Conflicting exports for one ordinal");
-        }
-    }
+    let span = if targets.is_empty() { 0 } else { (last_ordinal - ordinal_base + 1) as usize };
 
     let count_targets =
-        |kind| targets.values().filter(|spec| spec.kind == kind && spec.forwarder.is_none()).count();
+        |kind| targets.iter().filter(|(_, spec)| spec.kind == kind && spec.forwarder.is_none()).count();
     let mut text = vec![0xCC; align((count_targets(ExportKind::Function) * API_SLOT_SIZE as usize).max(1))];
     let data_size = align((count_targets(ExportKind::Data) * API_DATA_SIZE as usize).max(1));
     let text_rva = 0x1000;
     let has_exports = !assigned.is_empty();
-    let table_size = if has_exports { 40 + span * 4 + names.len() * 6 } else { 0 };
+    let table_size = if has_exports { 40 + span * 4 + name_count * 6 } else { 0 };
     let mut edata = ExportSection { data: vec![0; table_size], rva: text_rva + text.len() as u32 };
     let mut dll_rva = 0;
     if has_exports {
         let extension = if name.to_lowercase().ends_with(".dll") { "" } else { ".dll" };
         dll_rva = edata.add_string(&format!("{name}{extension}"));
     }
-    let mut name_rvas: IndexMap<&str, u32> = IndexMap::with_capacity(names.len());
-    for name in assigned.iter().filter_map(|(spec, _)| spec.name.as_deref()) {
-        let rva = edata.add_string(name);
-        name_rvas.insert(name, rva);
-    }
-    let mut rvas: HashMap<u32, u32> = HashMap::with_capacity(targets.len());
+    let names = assigned.iter().filter_map(|(spec, _)| spec.name.as_deref());
+    let name_rvas: Vec<u32> = names.map(|name| edata.add_string(name)).collect();
+    // The RVA of each ordinal from `ordinal_base` on, or 0 for a gap.
+    let mut rvas = vec![0; span];
     for (ordinal, spec) in &targets {
-        if let Some(forwarder) = &spec.forwarder {
-            rvas.insert(*ordinal, edata.add_string(forwarder));
+        if let Some(forwarder) = spec.forwarder {
+            rvas[(ordinal - ordinal_base) as usize] = edata.add_string(forwarder);
         }
     }
     let ExportSection { data: mut edata, rva: edata_rva } = edata;
@@ -202,26 +203,26 @@ pub fn build_api_image(
     let (mut slot, mut next_data_rva) = (0, data_rva);
     for (ordinal, spec) in targets.iter().filter(|(_, spec)| spec.forwarder.is_none()) {
         if spec.kind == ExportKind::Data {
-            rvas.insert(*ordinal, next_data_rva);
+            rvas[(ordinal - ordinal_base) as usize] = next_data_rva;
             next_data_rva += API_DATA_SIZE as u32;
         } else {
             text[slot..slot + API_ENTRY_OFFSET as usize].fill(0x90);
-            rvas.insert(*ordinal, text_rva + slot as u32 + API_ENTRY_OFFSET as u32);
+            rvas[(ordinal - ordinal_base) as usize] = text_rva + slot as u32 + API_ENTRY_OFFSET as u32;
             slot += API_SLOT_SIZE as usize;
         }
     }
     if has_exports {
         let name_offset = 40 + span * 4;
-        let ordinal_offset = name_offset + names.len() * 4;
+        let ordinal_offset = name_offset + name_count * 4;
         let get_rva = |offset: usize| edata_rva + offset as u32;
-        write(&mut edata, 12, [dll_rva, ordinal_base, span as u32, names.len() as u32]);
+        write(&mut edata, 12, [dll_rva, ordinal_base, span as u32, name_count as u32]);
         write(&mut edata, 28, [get_rva(40), get_rva(name_offset), get_rva(ordinal_offset)]);
-        for (ordinal, rva) in &rvas {
-            write(&mut edata, 40 + (ordinal - ordinal_base) as usize * 4, [*rva]);
+        for (index, rva) in rvas.iter().enumerate() {
+            write(&mut edata, 40 + index * 4, [*rva]);
         }
-        let named = assigned.iter().filter_map(|(spec, ordinal)| Some((spec.name.as_deref()?, ordinal)));
-        for (index, (name, ordinal)) in named.enumerate() {
-            write(&mut edata, name_offset + index * 4, [name_rvas[name]]);
+        let named = assigned.iter().filter(|(spec, _)| spec.name.is_some());
+        for (index, ((_, ordinal), rva)) in named.zip(&name_rvas).enumerate() {
+            write(&mut edata, name_offset + index * 4, [*rva]);
             write_words(&mut edata, ordinal_offset + index * 2, [(ordinal - ordinal_base) as u16]);
         }
     }
@@ -287,10 +288,10 @@ pub fn build_api_image(
         .insert(0, MemoryRegion { base: 0, data: headers, name: "headers".to_owned(), perms: PERM_MEM_READ });
     let exports = assigned.iter().map(|(spec, ordinal)| ExportEntry {
         name: spec.name.as_deref().map(Rc::from),
-        address: rvas[ordinal].into(),
+        address: rvas[(ordinal - ordinal_base) as usize].into(),
         ordinal: *ordinal,
         kind: spec.kind,
-        forwarder: spec.forwarder.as_deref().map(Rc::from),
+        forwarder: spec.forwarder.map(Rc::from),
     });
     Ok(LoadedImage {
         arch,
@@ -381,8 +382,8 @@ impl ApiModuleLoader<'_> {
     fn build_image(&self) -> Result<LoadedImage> {
         let arch_name = if self.arch == ARCH_X86 { "x86" } else { "x64" };
         let module = self.name.to_lowercase();
-        let mut handler_ordinals: IndexMap<&str, Option<u32>> = IndexMap::new();
-        let mut data_names: BTreeSet<&str> = BTreeSet::new();
+        let mut handler_ordinals: IndexMap<&'static str, Option<u32>> = IndexMap::new();
+        let mut data_names: BTreeSet<&'static str> = BTreeSet::new();
         if let Some(handler) = self.handler {
             handler_ordinals.extend(&handler.functions);
             data_names.extend(&handler.data);
@@ -398,18 +399,18 @@ impl ApiModuleLoader<'_> {
         let physical_exports: Option<Vec<ApiExportSpec>> = if let Some(manifest) = manifest {
             let is_forwarding = FORWARDING_MODULES.contains(&module.as_str());
             let make_spec = |export: &crate::windows::export_manifest::ManifestExport| {
-                let name = export.name.as_deref();
+                let name = export.name;
                 let mut spec =
                     ApiExportSpec::new(name, Some(export.ordinal.into()), get_kind(name, export.kind));
-                spec.forwarder = export.forwarder.clone().filter(|_| is_forwarding);
+                spec.forwarder = export.forwarder.filter(|_| is_forwarding);
                 spec
             };
             Some(manifest.exports.iter().map(make_spec).collect())
         } else {
             get_ordinal_names(&module, arch_name).map(|names| {
                 let make_spec = |entry: &crate::windows::export_manifest::OrdinalName| {
-                    let kind = get_kind(Some(&entry.name), entry.get_kind());
-                    ApiExportSpec::new(Some(&entry.name), Some(entry.ordinal.into()), kind)
+                    let kind = get_kind(Some(entry.name), entry.get_kind());
+                    ApiExportSpec::new(Some(entry.name), Some(entry.ordinal.into()), kind)
                 };
                 names.names.iter().map(make_spec).collect()
             })
@@ -419,12 +420,13 @@ impl ApiModuleLoader<'_> {
             // an ordinal after the highest ordinal, so that it does not take an ordinal that the real module does not
             // use. If they have the A or W variant of a handler name, the emulator uses the handler name only to find
             // the handler.
-            let physical: HashSet<String> = exports.iter().filter_map(|export| export.name.clone()).collect();
+            let physical: FxHashSet<&str> =
+                exports.iter().filter_map(|export| export.name.as_deref()).collect();
             let next_ordinal = exports.iter().filter_map(|export| export.ordinal).max().unwrap_or(0) + 1;
-            let is_extra = |name: &&str| {
-                !["", "A", "W"].iter().any(|suffix| physical.contains(&format!("{name}{suffix}")))
+            let is_extra = |name: &&'static str| {
+                !["", "A", "W"].iter().any(|suffix| physical.contains(format!("{name}{suffix}").as_str()))
             };
-            let extras: BTreeSet<&str> =
+            let extras: BTreeSet<&'static str> =
                 handler_ordinals.keys().chain(&data_names).copied().filter(is_extra).collect();
             for (ordinal, name) in (next_ordinal..).zip(extras) {
                 exports.push(ApiExportSpec::new(
@@ -437,9 +439,10 @@ impl ApiModuleLoader<'_> {
         } else {
             // The declarations of this DLL and the handlers give the export names. A declaration of the name in a
             // different DLL can give the arguments of a call, but not an export.
-            let mut specs: BTreeMap<String, ApiExportSpec> = BTreeMap::new();
-            let make_spec =
-                |name: &str, ordinal, kind| (name.to_owned(), ApiExportSpec::new(Some(name), ordinal, kind));
+            let mut specs: BTreeMap<Cow<str>, ApiExportSpec> = BTreeMap::new();
+            let make_spec = |name: &'static str, ordinal, kind| {
+                (Cow::Borrowed(name), ApiExportSpec::new(Some(name), ordinal, kind))
+            };
             let functions = self.signature_db.get_functions(self.name, arch_name);
             specs.extend(functions.keys().map(|name| make_spec(name, None, ExportKind::Function)));
             specs.extend(
@@ -452,15 +455,16 @@ impl ApiModuleLoader<'_> {
                 // names.
                 for name in handler_ordinals.keys().filter(|name| is_system_service(name)) {
                     let prefix = if name.starts_with("Nt") { "Zw" } else { "Nt" };
-                    let (alias, spec) =
-                        make_spec(&format!("{prefix}{}", &name[2..]), None, ExportKind::Function);
+                    let alias = Cow::from(format!("{prefix}{}", &name[2..]));
+                    let mut spec = ApiExportSpec::new(None, None, ExportKind::Function);
+                    spec.name = Some(alias.clone());
                     specs.entry(alias).or_insert(spec);
                 }
             }
             specs.extend(data_names.iter().map(|name| make_spec(name, None, ExportKind::Data)));
             specs.into_values().collect()
         };
-        let mut image_name = manifest.map_or(self.name, |manifest| &manifest.export_name);
+        let mut image_name = manifest.map_or(self.name, |manifest| manifest.export_name);
         if !image_name.is_ascii() {
             // The name in the export directory can differ from the module name. Use an ASCII name there, and keep the
             // real name for the registry, the loader lists and the path.

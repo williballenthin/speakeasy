@@ -16,13 +16,13 @@ use speakeasy::{
         common::{
             THISCALL_MEMBER, get_datetime_from_filetime, get_dll_hosts, get_filetime, normalize_dll_name,
         },
+        export_format::{encode_manifest, validate_forwarder},
         export_manifest::{
-            ExportManifest, get_export_manifest, get_export_names, get_ordinal_name, get_ordinal_names,
-            get_resource_names,
+            get_export_manifest, get_export_names, get_ordinal_name, get_ordinal_names, get_resource_names,
         },
         loaders::{
             ImportSource, LoadedImage, ResourceId, RuntimeModule, get_prot_string, is_dep_enabled,
-            make_pe_image, perms_from_section_chars, relocate_image, validate_forwarder,
+            make_pe_image, perms_from_section_chars, relocate_image,
         },
         mapped_imports::get_import_slots,
         unwind::{
@@ -502,7 +502,7 @@ fn malformed_manifests_are_rejected() {
         "size_of_image": 4096, "sha256": "0".repeat(64),
         "exports": [{"ordinal": 1, "name": "A"}, {"ordinal": 2, "forwarder": "b.C"}]
     });
-    let parse = |document: &Value| ExportManifest::from_json(document.to_string().as_bytes());
+    let parse = |document: &Value| encode_manifest(document.to_string().as_bytes());
     parse(&valid).unwrap();
     for (pointer, value) in [
         ("/arch", json!("arm")),

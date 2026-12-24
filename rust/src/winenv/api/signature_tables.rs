@@ -108,9 +108,9 @@ fn get_items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// Convert a signature document. The result is the size of each table, the tables and the text of the strings, as
-/// little-endian 32-bit integers and UTF-8.
-pub fn encode_tables(document: &Value) -> Vec<u8> {
+/// Convert a signature document. The result is the size of each table and the tables, as little-endian 32-bit integers,
+/// and the text of the strings.
+pub fn encode_tables(document: &Value) -> (Vec<u8>, String) {
     let strings = Strings::from_document(document);
     let mut tables: [Vec<u32>; TABLE_COUNT] = Default::default();
     let mut add = |table: Table, row: &[u32]| tables[table as usize].extend(row);
@@ -200,7 +200,5 @@ pub fn encode_tables(document: &Value) -> Vec<u8> {
 
     let sizes = tables.iter().map(|table| table.len() as u32);
     let words = sizes.chain(tables.iter().flatten().copied());
-    let mut data: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
-    data.extend(text.as_bytes());
-    data
+    (words.flat_map(u32::to_le_bytes).collect(), text)
 }

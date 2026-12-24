@@ -27,11 +27,14 @@ use object::{
 
 use crate::{
     bail,
-    errors::Result,
+    errors::{EmuError, Result},
     util::winpath,
-    windows::loaders::{
-        BaseRelocation, ExportEntry, ExportKind, IMAGE_REL_BASED_ABSOLUTE, ImportEntry, ImportSource,
-        ModuleType, ResourceEntry, ResourceId, validate_forwarder,
+    windows::{
+        export_format::validate_forwarder,
+        loaders::{
+            BaseRelocation, ExportEntry, ExportKind, IMAGE_REL_BASED_ABSOLUTE, ImportEntry, ImportSource,
+            ModuleType, ResourceEntry, ResourceId,
+        },
     },
     winenv::arch::{ARCH_AMD64, ARCH_X86},
 };
@@ -523,7 +526,7 @@ impl Pe {
             let forwarder = String::from_utf8_lossy(forwarder);
             // The image can write the forwarder string at run time, so an empty string is valid.
             if !forwarder.is_empty() {
-                validate_forwarder(&forwarder)?;
+                validate_forwarder(&forwarder).map_err(EmuError::Value)?;
             }
             return Ok((ExportKind::Function, Some(forwarder.into())));
         }

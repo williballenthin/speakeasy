@@ -14,14 +14,12 @@
 //! signatures and logs one warning.
 use std::{
     collections::HashMap,
-    io::Read,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use flate2::read::ZlibDecoder;
 use indexmap::IndexMap;
 
 use super::signature_tables::{
@@ -421,9 +419,31 @@ pub trait SignatureSource: Send + Sync {
     }
 }
 
+/// The rows of a table with `N` columns. The numbers stay in the data of the program until a caller needs them.
+#[derive(Clone, Copy)]
+struct Rows<const N: usize>(&'static [[[u8; 4]; N]]);
+
+impl<const N: usize> Rows<N> {
+    fn len(self) -> usize {
+        self.0.len()
+    }
+
+    fn get(self, index: usize) -> [u32; N] {
+        self.0[index].map(u32::from_le_bytes)
+    }
+
+    fn get_range(self, first: u32, count: u32) -> Self {
+        Self(&self.0[first as usize..(first + count) as usize])
+    }
+
+    fn iter(self) -> impl Iterator<Item = [u32; N]> {
+        self.0.iter().map(|row| row.map(u32::from_le_bytes))
+    }
+}
+
 /// The data of a signature file.
 struct Tables {
-    words: Vec<u32>,
+    words: &'static [[u8; 4]],
     /// The start of each table in `words`.
     starts: [usize; TABLE_COUNT],
     sizes: [usize; TABLE_COUNT],
@@ -432,36 +452,25 @@ struct Tables {
 
 impl Tables {
     /// Read the result of `encode_tables`.
-    fn from_bytes(data: &[u8]) -> Self {
-        let get_words = |data: &[u8]| -> Vec<u32> {
-            data.as_chunks().0.iter().map(|word| u32::from_le_bytes(*word)).collect()
-        };
-        let (header, data) = data.split_at(TABLE_COUNT * 4);
-        let sizes: Vec<usize> = get_words(header).into_iter().map(|size| size as usize).collect();
-        let (words, text) = data.split_at(sizes.iter().sum::<usize>() * 4);
+    fn new(tables: &'static [u8], text: &'static str) -> Self {
+        let (sizes, words) = tables.as_chunks().0.split_at(TABLE_COUNT);
+        let sizes = std::array::from_fn(|index| u32::from_le_bytes(sizes[index]) as usize);
         let mut starts = [0; TABLE_COUNT];
         for index in 1..TABLE_COUNT {
             starts[index] = starts[index - 1] + sizes[index - 1];
         }
-        let text = String::from_utf8(text.to_vec()).expect("the text of the tables is UTF-8");
-        // The signatures refer to the text until the end of the process.
-        let text = Box::leak(text.into_boxed_str());
-        Self { words: get_words(words), starts, sizes: std::array::from_fn(|index| sizes[index]), text }
+        Self { words, starts, sizes, text }
     }
 
-    fn get_rows<const N: usize>(&self, table: Table) -> &[[u32; N]] {
+    fn get_rows<const N: usize>(&self, table: Table) -> Rows<N> {
         let start = self.starts[table as usize];
-        self.words[start..start + self.sizes[table as usize]].as_chunks().0
-    }
-
-    /// Get `count` rows of a table.
-    fn get_range<const N: usize>(&self, table: Table, first: u32, count: u32) -> &[[u32; N]] {
-        &self.get_rows(table)[first as usize..(first + count) as usize]
+        Rows(self.words[start..start + self.sizes[table as usize]].as_chunks().0)
     }
 
     fn get_string(&self, number: u32) -> &'static str {
-        let start = self.starts[Table::StringOffsets as usize] + number as usize;
-        &self.text[self.words[start] as usize..self.words[start + 1] as usize]
+        let offsets = self.get_rows(Table::StringOffsets);
+        let [[start], [end]] = [number, number + 1].map(|index| offsets.get(index as usize));
+        &self.text[start as usize..end as usize]
     }
 
     fn get_optional_string(&self, number: u32) -> Option<&'static str> {
@@ -470,20 +479,23 @@ impl Tables {
 
     /// Find the row of a name in a table that is sorted by its first column.
     fn find_row<const N: usize>(&self, table: Table, name: &str) -> Option<usize> {
-        self.get_rows::<N>(table).binary_search_by(|row| self.get_string(row[0]).cmp(name)).ok()
+        let get_name = |row: &[[u8; 4]; N]| self.get_string(u32::from_le_bytes(row[0]));
+        self.get_rows(table).0.binary_search_by(|row| get_name(row).cmp(name)).ok()
     }
 
     /// Get the numbers of the declarations of a function.
     fn get_declarations(&self, function: usize) -> std::ops::Range<usize> {
-        let functions = self.get_rows::<2>(Table::Functions);
-        let end = functions
-            .get(function + 1)
-            .map_or(self.get_rows::<8>(Table::Declarations).len(), |row| row[1] as usize);
-        functions[function][1] as usize..end
+        let functions: Rows<2> = self.get_rows(Table::Functions);
+        let end = if function + 1 < functions.len() {
+            functions.get(function + 1)[1] as usize
+        } else {
+            self.get_rows::<8>(Table::Declarations).len()
+        };
+        functions.get(function)[1] as usize..end
     }
 
     fn supports_arch(&self, declaration: usize, arch: &str) -> bool {
-        let architectures = self.get_rows::<8>(Table::Declarations)[declaration][6];
+        let architectures = self.get_rows::<8>(Table::Declarations).get(declaration)[6];
         self.get_optional_string(architectures).is_none_or(|names| names.split(',').any(|name| name == arch))
     }
 }
@@ -515,9 +527,8 @@ impl<T> DefinitionCache<T> {
 /// uses the DLL only to select one of the declarations of a name and to add name prefixes.
 pub struct Win32MetadataSource {
     name: &'static str,
-    /// The compressed tables. They are empty if the build had no signature file.
-    data: &'static [u8],
-    tables: OnceLock<Option<Tables>>,
+    /// The tables, or `None` if the build had no signature file.
+    tables: Option<Tables>,
     /// The first declaration number and the function row of each declaration of a DLL, sorted by name.
     functions_by_dll: OnceLock<HashMap<String, Vec<(usize, usize)>>>,
     signatures: DefinitionCache<FuncSig>,
@@ -528,12 +539,18 @@ pub struct Win32MetadataSource {
 /// The sources that logged a warning because they have no signature file.
 static HAS_WARNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
+/// Get a file that the build script wrote for a signature source.
+macro_rules! include_out {
+    ($include:ident, $file:literal) => {
+        $include!(concat!(env!("OUT_DIR"), "/", $file))
+    };
+}
+
 impl Win32MetadataSource {
-    fn new(name: &'static str, data: &'static [u8]) -> Self {
+    fn new(name: &'static str, tables: &'static [u8], text: &'static str) -> Self {
         Self {
             name,
-            data,
-            tables: OnceLock::new(),
+            tables: (!tables.is_empty()).then(|| Tables::new(tables, text)),
             functions_by_dll: OnceLock::new(),
             signatures: DefinitionCache::default(),
             enums: DefinitionCache::default(),
@@ -543,7 +560,11 @@ impl Win32MetadataSource {
 
     /// Create the source of the documented Win32 API.
     pub fn win32metadata() -> Self {
-        Self::new("win32metadata", include_bytes!(concat!(env!("OUT_DIR"), "/win32json_signatures.bin")))
+        Self::new(
+            "win32metadata",
+            include_out!(include_bytes, "win32json_signatures.tables"),
+            include_out!(include_str, "win32json_signatures.txt"),
+        )
     }
 
     /// Create the source of the native API.
@@ -551,7 +572,11 @@ impl Win32MetadataSource {
     /// ntdll exports all of its functions, and ntoskrnl also exports the `Nt` and `Zw` services. It has no struct
     /// layouts, so the other sources of the database give the structs of `ps:` codes.
     pub fn phnt() -> Self {
-        Self::new("phnt", include_bytes!(concat!(env!("OUT_DIR"), "/phnt_signatures.bin")))
+        Self::new(
+            "phnt",
+            include_out!(include_bytes, "phnt_signatures.tables"),
+            include_out!(include_str, "phnt_signatures.txt"),
+        )
     }
 
     /// Create a source from the JSON document of a signature file.
@@ -566,41 +591,28 @@ impl Win32MetadataSource {
                 document["format"]
             );
         }
-        let source = Self::new(name, &[]);
-        let _ = source.tables.set(Some(Tables::from_bytes(&encode_tables(document))));
-        Ok(source)
+        let (tables, text) = encode_tables(document);
+        // The signatures refer to the data until the end of the process.
+        Ok(Self::new(name, tables.leak(), text.leak()))
     }
 
     fn get_tables(&self) -> Option<&Tables> {
-        let load = || {
-            if self.data.is_empty() {
-                let is_phnt = self.name == "phnt";
-                let (file, generator) = if is_phnt {
-                    ("phnt_signatures.json.gz", "scripts/gen_phnt_signatures.py")
-                } else {
-                    ("win32json_signatures.json.gz", "scripts/gen_win32_signatures.py")
-                };
-                if !HAS_WARNED[usize::from(is_phnt)].swap(true, Ordering::Relaxed) {
-                    log::warn!(
-                        "{} signature database not found at resources/win32/{file}; unhooked imports it covers will not \
-                         be decoded (run {generator} or `just gen-signatures`)",
-                        self.name
-                    );
-                }
-                return None;
+        if self.tables.is_none() {
+            let is_phnt = self.name == "phnt";
+            let (file, generator) = if is_phnt {
+                ("phnt_signatures.json.gz", "scripts/gen_phnt_signatures.py")
+            } else {
+                ("win32json_signatures.json.gz", "scripts/gen_win32_signatures.py")
+            };
+            if !HAS_WARNED[usize::from(is_phnt)].swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "{} signature database not found at resources/win32/{file}; unhooked imports it covers will not \
+                     be decoded (run {generator} or `just gen-signatures`)",
+                    self.name
+                );
             }
-            let mut data = Vec::new();
-            ZlibDecoder::new(self.data).read_to_end(&mut data).expect("the embedded tables are valid");
-            let tables = Tables::from_bytes(&data);
-            log::debug!(
-                "Loaded {} API signatures ({} {})",
-                tables.get_rows::<2>(Table::Functions).len(),
-                self.name,
-                tables.get_optional_string(tables.get_rows::<2>(Table::Source)[0][0]).unwrap_or("None"),
-            );
-            Some(tables)
-        };
-        self.tables.get_or_init(load).as_ref()
+        }
+        self.tables.as_ref()
     }
 
     /// Get the number of functions.
@@ -612,7 +624,7 @@ impl Win32MetadataSource {
         let dll = normalize_dll(dll);
         let alias = self.get_tables().and_then(|tables| {
             let row = tables.find_row::<2>(Table::DllAliases, &dll)?;
-            Some(tables.get_string(tables.get_rows::<2>(Table::DllAliases)[row][1]).to_owned())
+            Some(tables.get_string(tables.get_rows::<2>(Table::DllAliases).get(row)[1]).to_owned())
         });
         alias.unwrap_or(dll)
     }
@@ -623,7 +635,7 @@ impl Win32MetadataSource {
             let declarations = tables.get_rows::<8>(Table::Declarations);
             for function in 0..tables.get_rows::<2>(Table::Functions).len() {
                 for declaration in tables.get_declarations(function) {
-                    dlls.entry(declarations[declaration][0]).or_default().push((function, declaration));
+                    dlls.entry(declarations.get(declaration)[0]).or_default().push((function, declaration));
                 }
             }
             let mut functions: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
@@ -638,23 +650,24 @@ impl Win32MetadataSource {
     fn get_signature(&self, tables: &Tables, function: usize, declaration: usize) -> &'static FuncSig {
         self.signatures.get(declaration, || {
             let [dll, ret, first_param, param_count, flags, conv, arch, skip] =
-                tables.get_rows(Table::Declarations)[declaration];
-            let make_param = |[name, code, flags, how, count]: &[u32; 5]| ParamSig {
-                name: tables.get_string(*name),
-                code: tables.get_string(*code),
-                flags: tables.get_string(*flags),
-                buffer_len: tables.get_optional_string(*how).map(|how| match how {
-                    "n" => BufferLength::ByteCountParam(*count as usize),
-                    "c" => BufferLength::ElementCountParam(*count as usize),
-                    _ => BufferLength::Elements((*count).into()),
+                tables.get_rows(Table::Declarations).get(declaration);
+            let make_param = |[name, code, flags, how, count]: [u32; 5]| ParamSig {
+                name: tables.get_string(name),
+                code: tables.get_string(code),
+                flags: tables.get_string(flags),
+                buffer_len: tables.get_optional_string(how).map(|how| match how {
+                    "n" => BufferLength::ByteCountParam(count as usize),
+                    "c" => BufferLength::ElementCountParam(count as usize),
+                    _ => BufferLength::Elements(count.into()),
                 }),
             };
             FuncSig {
-                name: tables.get_string(tables.get_rows::<2>(Table::Functions)[function][0]),
+                name: tables.get_string(tables.get_rows::<2>(Table::Functions).get(function)[0]),
                 dll: tables.get_string(dll),
                 ret: tables.get_string(ret),
                 params: tables
-                    .get_range(Table::Params, first_param, param_count)
+                    .get_rows(Table::Params)
+                    .get_range(first_param, param_count)
                     .iter()
                     .map(make_param)
                     .collect(),
@@ -715,8 +728,9 @@ impl SignatureSource for Win32MetadataSource {
 
         // Use the declaration of the DLL of the import. Else use the first declaration of the name, because most names
         // have only one.
-        let get_dll =
-            |declaration: usize| tables.get_string(tables.get_rows::<8>(Table::Declarations)[declaration][0]);
+        let get_dll = |declaration: usize| {
+            tables.get_string(tables.get_rows::<8>(Table::Declarations).get(declaration)[0])
+        };
         let matching = candidates.iter().find(|(_, declaration)| get_dll(*declaration) == dll);
         let (function, declaration) = *matching.or(candidates.first())?;
         if matching.is_none() {
@@ -729,13 +743,18 @@ impl SignatureSource for Win32MetadataSource {
         let tables = self.get_tables()?;
         let row = tables.find_row::<4>(Table::Enums, name)?;
         Some(self.enums.get(row, || {
-            let [name, first, count, flags] = tables.get_rows(Table::Enums)[row];
-            let make_value = |[name, low, high]: &[u32; 3]| {
-                (tables.get_string(*name), u64::from(*low) | (u64::from(*high) << 32))
+            let [name, first, count, flags] = tables.get_rows(Table::Enums).get(row);
+            let make_value = |[name, low, high]: [u32; 3]| {
+                (tables.get_string(name), u64::from(low) | (u64::from(high) << 32))
             };
             EnumDef {
                 name: tables.get_string(name),
-                values: tables.get_range(Table::EnumValues, first, count).iter().map(make_value).collect(),
+                values: tables
+                    .get_rows(Table::EnumValues)
+                    .get_range(first, count)
+                    .iter()
+                    .map(make_value)
+                    .collect(),
                 flags: flags != 0,
             }
         }))
@@ -745,18 +764,23 @@ impl SignatureSource for Win32MetadataSource {
         let tables = self.get_tables()?;
         let row = tables.find_row::<6>(Table::Structs, name)?;
         Some(self.structs.get(row, || {
-            let [name, size32, size64, first, count, is_union] = tables.get_rows(Table::Structs)[row];
-            let make_field = |[name, code, offset32, offset64]: &[u32; 4]| FieldDef {
-                name: tables.get_string(*name),
-                code: tables.get_string(*code),
-                offset32: *offset32 as usize,
-                offset64: *offset64 as usize,
+            let [name, size32, size64, first, count, is_union] = tables.get_rows(Table::Structs).get(row);
+            let make_field = |[name, code, offset32, offset64]: [u32; 4]| FieldDef {
+                name: tables.get_string(name),
+                code: tables.get_string(code),
+                offset32: offset32 as usize,
+                offset64: offset64 as usize,
             };
             StructDef {
                 name: tables.get_string(name),
                 size32: size32 as usize,
                 size64: size64 as usize,
-                fields: tables.get_range(Table::Fields, first, count).iter().map(make_field).collect(),
+                fields: tables
+                    .get_rows(Table::Fields)
+                    .get_range(first, count)
+                    .iter()
+                    .map(make_field)
+                    .collect(),
                 is_union: is_union != 0,
             }
         }))

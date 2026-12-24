@@ -8,6 +8,7 @@ pub mod common;
 pub mod cpu_exceptions;
 pub mod cryptman;
 pub mod driveman;
+pub mod export_format;
 pub mod export_manifest;
 pub mod fileman;
 pub mod guest_callbacks;
