@@ -54,7 +54,9 @@ class DummyEmulator:
         ]
         self.curr_thread = DummyThread(DummyTeb(0x7FFDE000))
         self.module_change_listeners = []
-        self.emu_eng = SimpleNamespace(stop=lambda: None, flush_translations=lambda: None)
+        self.emu_eng = SimpleNamespace(
+            emu=Uc(UC_ARCH_X86, UC_MODE_64), stop=lambda: None, flush_translations=lambda: None
+        )
         self.code_hooks = []
 
     def get_arch(self):

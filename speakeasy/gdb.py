@@ -2,15 +2,17 @@
 A GDB Remote Serial Protocol (RSP) server for the emulator.
 
 The server implements the all-stop subset of RSP that GDB and IDA use. The emulator thread runs
-the commands that read or change the target. A reader thread reads the packets from the socket,
-sends the acknowledgements, and stops Unicorn when it gets Ctrl-C.
+the commands that read or change the target, and reads their packets from the socket. While the target
+runs, a second thread reads the socket, and stops Unicorn when it gets Ctrl-C.
 """
 
 from __future__ import annotations
 
+import collections
 import html
 import logging
-import queue
+import re
+import select
 import socket
 import threading
 from dataclasses import dataclass
@@ -19,11 +21,13 @@ from typing import Any
 import unicorn.x86_const as ux
 
 from speakeasy.common import CodeHook, Hook, ReadMemHook, WriteMemHook
+from speakeasy.gdb_code_watch import CodeRange, CodeWatch, evaluate
 from speakeasy.winenv import arch
 
 logger = logging.getLogger(__name__)
 
 _PACKET_SIZE = 0x10000
+_INPUT_INTERVAL = 0.02
 
 
 def _rsp_packet(payload: bytes) -> bytes:
@@ -31,26 +35,11 @@ def _rsp_packet(payload: bytes) -> bytes:
 
 
 def _rsp_escape(data: bytes) -> bytes:
-    result = bytearray()
-    for value in data:
-        if value in b"$#}*":
-            result.extend((ord("}"), value ^ 0x20))
-        else:
-            result.append(value)
-    return bytes(result)
+    return re.sub(rb"[$#}*]", lambda match: b"}" + bytes([match[0][0] ^ 0x20]), data)
 
 
 def _rsp_unescape(data: bytes) -> bytes:
-    result = bytearray()
-    index = 0
-    while index < len(data):
-        if data[index] == ord("}") and index + 1 < len(data):
-            result.append(data[index + 1] ^ 0x20)
-            index += 2
-        else:
-            result.append(data[index])
-            index += 1
-    return bytes(result)
+    return re.sub(rb"}(.)", lambda match: bytes([match[1][0] ^ 0x20]), data, flags=re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -65,6 +54,7 @@ class StopReason:
     signal: int = 5
     kind: str = ""
     address: int | None = None
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -85,7 +75,10 @@ class GdbServer:
         self._listener: socket.socket | None = None
         self._client: socket.socket | None = None
         self._reader: threading.Thread | None = None
-        self._commands: queue.Queue[bytes | None] = queue.Queue()
+        self._commands: collections.deque[bytes | None] = collections.deque()
+        self._buffer: bytearray = bytearray()
+        self._read_lock: threading.Lock = threading.Lock()
+        self._disconnected: bool = False
         self._send_lock: threading.Lock = threading.Lock()
         self._state_lock: threading.Lock = threading.Lock()
         self._closed: threading.Event = threading.Event()
@@ -113,6 +106,17 @@ class GdbServer:
         self._breakpoint_hooks: dict[tuple[int, int], CodeHook] = {}
         self._read_hook: ReadMemHook | None = None
         self._write_hook: WriteMemHook | None = None
+        # Whether the target handles its faults as it does without a debugger.
+        self.passes_faults: bool = False
+        self._watch: CodeWatch = CodeWatch(emu.emu_eng, self._on_entry)
+        self._stops_at_new_code: bool = False
+        self._conditions: dict[tuple[int, int, int], tuple[bytes, ...]] = {}
+        # The names in lower case that the client catches, an empty set for all, or None.
+        self._caught_apis: set[str] | None = None
+        self._caught_syscalls: set[int] | None = None
+        self._reported_call: int | None = None
+        self._syscall_pc: int | None = None
+        self._syscall_hooks: list[Hook] = []
 
     def __enter__(self) -> GdbServer:
         try:
@@ -143,11 +147,12 @@ class GdbServer:
         self._listener = listener
         logger.info("Native GDB server listening on %s:%d, waiting for connection...", self.host, self.port)
         client, address = listener.accept()
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._client = client
         logger.info("GDB client connected from %s:%d", *address[:2])
         self._install_hooks()
         self.emu.module_change_listeners.append(self._on_module_change)
-        self._reader = threading.Thread(target=self._read_loop, name="speakeasy-gdb-reader", daemon=True)
+        self._reader = threading.Thread(target=self._watch_input, name="speakeasy-gdb-reader", daemon=True)
         self._reader.start()
 
     def notify_exit(self, code: int) -> None:
@@ -201,50 +206,77 @@ class GdbServer:
         del buffer[: marker + 3]
         return raw, _rsp_unescape(encoded), valid
 
-    def _read_loop(self) -> None:
+    def _watch_input(self) -> None:
+        """
+        Read the socket while the target runs, so that Ctrl-C or the end of the connection stops it.
+
+        While the target is stopped, the emulator thread reads the socket itself. A thread switch for each packet
+        would cost more than the packet.
+        """
+        while not self._closed.wait(_INPUT_INTERVAL):
+            if not self._running or not self._read_lock.acquire(blocking=False):
+                continue
+            try:
+                assert self._client is not None
+                if self._running and select.select([self._client], [], [], 0)[0]:
+                    self._receive()
+            except (OSError, ValueError):
+                break
+            finally:
+                self._read_lock.release()
+            if self._disconnected:
+                break
+
+    def _receive(self) -> None:
+        """Read from the socket, and add the packets to the commands."""
         assert self._client is not None
-        buffer = bytearray()
+        buffer = self._buffer
         try:
-            while not self._closed.is_set():
-                data = self._client.recv(65536)
-                if not data:
-                    break
-                buffer.extend(data)
-                while buffer:
-                    value = buffer[0]
-                    if value == 3:
-                        del buffer[:1]
-                        self._interrupt()
-                        continue
-                    if value in (ord("+"), ord("-")):
-                        del buffer[:1]
-                        if value == ord("-") and self._last_packet is not None:
-                            self._send_raw(self._last_packet)
-                        continue
-                    if value != ord("$"):
-                        del buffer[:1]
-                        continue
-                    packet = self._extract_packet(buffer)
-                    if packet is None:
-                        break
-                    _raw, payload, valid = packet
-                    if not valid:
-                        if not self._no_ack:
-                            self._send_raw(b"-")
-                        continue
-                    if not self._no_ack:
-                        self._send_raw(b"+")
-                    self._commands.put(payload)
-                if len(buffer) > _PACKET_SIZE + 4:
-                    logger.warning("Closing GDB connection after oversized or incomplete RSP packet")
-                    break
+            data = self._client.recv(65536)
         except OSError:
-            pass
-        finally:
-            self._commands.put(None)
+            data = b""
+        buffer.extend(data)
+        while buffer:
+            value = buffer[0]
+            if value == 3:
+                del buffer[:1]
+                self._interrupt()
+                continue
+            if value in (ord("+"), ord("-")):
+                del buffer[:1]
+                if value == ord("-") and self._last_packet is not None:
+                    self._send_raw(self._last_packet)
+                continue
+            if value != ord("$"):
+                del buffer[:1]
+                continue
+            packet = self._extract_packet(buffer)
+            if packet is None:
+                break
+            _raw, payload, valid = packet
+            if not valid:
+                if not self._no_ack:
+                    self._send_raw(b"-")
+                continue
+            if not self._no_ack:
+                self._send_raw(b"+")
+            self._commands.append(payload)
+        if len(buffer) > _PACKET_SIZE + 4:
+            logger.warning("Closing GDB connection after oversized or incomplete RSP packet")
+            data = b""
+        if not data:
+            self._disconnected = True
+            self._commands.append(None)
             # If the client disconnects while the target runs, stop the run. ``command_loop`` then reads
             # None and detaches.
             self._request_stop(StopReason(signal=2, kind="interrupt"))
+
+    def _get_command(self) -> bytes | None:
+        while not self._commands:
+            with self._read_lock:
+                if not self._commands:
+                    self._receive()
+        return self._commands.popleft()
 
     def _send_raw(self, data: bytes) -> None:
         if self._client is None:
@@ -264,6 +296,9 @@ class GdbServer:
 
     def command_loop(self, reason: StopReason | None = None) -> ResumeAction:
         if reason is not None:
+            if self._syscall_pc is not None:
+                self.emu.set_pc(self._syscall_pc)
+                self._syscall_pc = None
             self._stop_reason = reason
             try:
                 self._reply(self._stop_reply(reason))
@@ -274,7 +309,7 @@ class GdbServer:
             self._stop_pending = False
 
         while not self._closed.is_set():
-            payload = self._commands.get()
+            payload = self._get_command()
             if payload is None:
                 return ResumeAction(detach=True)
             try:
@@ -289,6 +324,8 @@ class GdbServer:
                     return ResumeAction(detach=True)
                 continue
             if action is not None:
+                if not payload.startswith(b"vCont;r"):
+                    self._watch.end_step()
                 if not action.detach and not action.kill:
                     # Set ``_running`` now, so that a Ctrl-C before ``begin_run`` gives a pending
                     # interrupt and not a ``?`` command.
@@ -353,7 +390,154 @@ class GdbServer:
         if running:
             self._request_stop(StopReason(signal=2, kind="interrupt"))
         else:
-            self._commands.put(b"?")
+            self._commands.append(b"?")
+
+    # ------------------------------------------------------------------
+    # Watches for tools
+
+    def _is_met(self, conditions: tuple[bytes, ...]) -> bool:
+        def read_register(index: int) -> int:
+            return int.from_bytes(self._read_register_value(index)[:8], "little")
+
+        def read_memory(address: int, size: int) -> bytes:
+            return bytes(self.emu.mem_read(address, size))
+
+        for condition in conditions:
+            try:
+                if evaluate(condition, read_register, read_memory, lambda index: self._watch.time if index == 1 else 0):
+                    return True
+            except Exception:
+                return True
+        return not conditions
+
+    def _on_new_code(self, address: int) -> None:
+        if self._stops_at_new_code:
+            self._request_stop(StopReason(kind="newcode", address=address))
+
+    def check_start(self, address: int) -> bool:
+        """Look for new code where the target starts, and return whether it must stop there."""
+        return self._watch.check_code(address) and self.has_pending_stop()
+
+    def enter_code(self, address: int) -> None:
+        """Handle a fetch from a code range that the target was not in."""
+        if self.check_start(address):
+            return
+        if self._watch.step_range is not None:
+            self._reported_call = address
+            self._request_stop(StopReason(kind="step"))
+            return
+        self._watch.enter(address)
+
+    def _on_entry(self, address: int, entered: CodeRange) -> None:
+        if entered.is_stop and self._is_met(entered.conditions):
+            self._request_stop(StopReason(kind="entered", address=address))
+
+    def _report_call(self, address: int, is_caught: bool) -> bool:
+        reported, self._reported_call = self._reported_call, None
+        if reported == address or not is_caught:
+            return False
+        self._reported_call = address
+        return True
+
+    def catch_api(self, entry: Any) -> bool:
+        """Stop at an API call that the client catches, once for each call. Return whether the target stops."""
+        names = self._caught_apis
+        name = f"{entry.dll}.{entry.name}"
+        is_caught = names is not None and (not names or name.lower() in names or str(entry.name).lower() in names)
+        is_stepping = self._watch.step_range is not None
+        if not self._report_call(entry.address, is_caught or is_stepping):
+            return False
+        if not is_caught:
+            self._request_stop(StopReason(kind="step"))
+            return True
+        self._request_stop(StopReason(kind="api", address=entry.address, detail=f"{name},{self._watch.tick():x}"))
+        return True
+
+    def _on_syscall(self, _emu: Any) -> None:
+        number = self._uc.reg_read(ux.UC_X86_REG_EAX)
+        address = self.emu.get_pc()
+        names = self._caught_syscalls
+        if self._report_call(address, names is not None and (not names or number in names)):
+            self._syscall_pc = address
+            self._request_stop(StopReason(kind="syscall_entry", address=number))
+
+    @staticmethod
+    def _parse_catch(text: bytes) -> list[bytes] | None:
+        mode, *items = text.split(b";")
+        if mode not in (b"0", b"1"):
+            raise ValueError
+        return items if mode == b"1" else None
+
+    @staticmethod
+    def _parse_conditions(items: list[bytes]) -> tuple[bytes, ...]:
+        conditions = []
+        for item in items:
+            if not item.startswith(b"X"):
+                continue
+            size, code = item[1:].split(b",", 1)
+            data = bytes.fromhex(code.decode("ascii"))
+            if len(data) != int(size, 16):
+                raise ValueError
+            conditions.append(data)
+        return tuple(conditions)
+
+    def _parse_code_ranges(self, text: bytes) -> list[CodeRange]:
+        ranges: list[CodeRange] = []
+        for item in filter(None, text.split(b";")):
+            if item.startswith(b"X"):
+                ranges[-1].conditions += self._parse_conditions([item])
+                continue
+            mode, begin_text, size_text = item.split(b",")
+            begin, size = int(begin_text, 16), int(size_text, 16)
+            if mode[:1] not in (b"r", b"s") or size <= 0:
+                raise ValueError
+            group = int(mode[1:], 16) if mode[1:] else begin
+            ranges.append(CodeRange(begin, begin + size - 1, group, mode[:1] == b"s"))
+        ranges.sort(key=lambda r: r.begin)
+        if any(b.begin <= a.end for a, b in zip(ranges, ranges[1:], strict=False)):
+            raise ValueError
+        return ranges
+
+    def _handle_watch_command(self, payload: bytes) -> bytes | None:
+        """Handle the packets that set and read the watches. Return ``None`` for another packet."""
+        name, _, value = payload.partition(b":")
+        try:
+            if name == b"QPassSignals":
+                self.passes_faults = any(int(signal, 16) == 0xB for signal in value.split(b";") if signal)
+                self.emu._should_stop_on_faults = not self.passes_faults
+            elif name == b"QCatchSyscalls":
+                numbers = self._parse_catch(value)
+                self._caught_syscalls = None if numbers is None else {int(number, 16) for number in numbers}
+                if numbers is not None and not self._syscall_hooks:
+                    for insn in (ux.UC_X86_INS_SYSCALL, ux.UC_X86_INS_SYSENTER):
+                        self._syscall_hooks.append(self.emu.add_instruction_hook(self._on_syscall, insn=insn))
+                    self._hooks.extend(self._syscall_hooks)
+            elif name == b"QSpeakeasy.CatchApi":
+                names = self._parse_catch(value)
+                self._caught_apis = None if names is None else {item.decode("ascii").lower() for item in names}
+            elif name == b"QSpeakeasy.CodeRanges":
+                self._watch.set_ranges(self._parse_code_ranges(value))
+            elif name == b"qSpeakeasy.CodeRanges":
+                return ";".join(
+                    "/".join(
+                        f"{'' if source is None else format(source, 'x')},{e.count:x},{e.address:x},0,{e.time:x}"
+                        for source, e in r.entries.items()
+                    )
+                    for r in self._watch.ranges
+                ).encode("ascii")
+            elif name == b"QSpeakeasy.NewCode":
+                if value not in (b"off", b"record", b"stop"):
+                    raise ValueError
+                self._stops_at_new_code = value == b"stop"
+                self._watch.track_new_code(None if value == b"off" else self._on_new_code)
+            elif name == b"qSpeakeasy.NewCode":
+                entries, self._watch.new_code = self._watch.new_code, []
+                return b"l" + ";".join(f"{e.address:x},0,{e.time:x}" for e in entries).encode("ascii")
+            else:
+                return None
+        except (ValueError, IndexError, UnicodeDecodeError):
+            return b"E01"
+        return b"OK"
 
     def _install_hooks(self) -> None:
         self._code_hook = self.emu.add_code_hook(self._on_code)
@@ -423,11 +607,11 @@ class GdbServer:
             self._resume_pc = None
             return True
         bp_type = self._exec_breakpoint_addresses.get(address)
-        if bp_type is None:
-            bp_type = next(
-                (t for begin, size, t in self._exec_breakpoint_ranges if begin <= address < begin + size), None
-            )
-        if bp_type is not None:
+        hits = [] if bp_type is None else [(address, 1, bp_type)]
+        hits += [r for r in self._exec_breakpoint_ranges if r[0] <= address < r[0] + r[1]]
+        hit = next((hit for hit in hits if self._is_met(self._conditions.get(hit, ()))), None)
+        if hit is not None:
+            bp_type = hit[2]
             kind = "swbreak" if bp_type == 0 else "hwbreak"
             self._request_stop(StopReason(kind=kind, address=address))
         return True
@@ -466,11 +650,14 @@ class GdbServer:
             self._reply(
                 b"PacketSize=10000;qXfer:features:read+;qXfer:libraries:read+;"
                 b"qXfer:exec-file:read+;qXfer:threads:read+;qXfer:memory-map:read+;"
-                b"QStartNoAckMode+;vContSupported+;swbreak+;hwbreak+"
+                b"QStartNoAckMode+;vContSupported+;swbreak+;hwbreak+;binary-upload+;ConditionalBreakpoints+;"
+                b"QCatchSyscalls+;QPassSignals+;QSpeakeasy.CodeRanges+;QSpeakeasy.NewCode+;QSpeakeasy.CatchApi+"
             )
         elif payload == b"QStartNoAckMode":
             self._reply(b"OK")
             self._no_ack = True
+        elif (response := self._handle_watch_command(payload)) is not None:
+            self._reply(response)
         elif payload == b"?":
             self._reply(self._stop_reply(self._stop_reason))
         elif payload == b"g":
@@ -483,6 +670,8 @@ class GdbServer:
             self._write_register(payload[1:])
         elif payload.startswith(b"m"):
             self._read_memory(payload[1:])
+        elif payload.startswith(b"x"):
+            self._read_memory_binary(payload[1:])
         elif payload.startswith(b"M"):
             self._write_memory_hex(payload[1:])
         elif payload.startswith(b"X"):
@@ -509,7 +698,7 @@ class GdbServer:
         elif payload.startswith(b"T"):
             self._reply(b"OK" if payload[1:] in (b"1", b"0", b"-1") else b"E01")
         elif payload == b"vCont?":
-            self._reply(b"vCont;c;C;s;S")
+            self._reply(b"vCont;c;C;s;S;r")
         elif payload.startswith(b"vCont;"):
             return self._resume_command(payload[6:])
         elif payload[:1] in (b"c", b"s", b"C", b"S"):
@@ -540,6 +729,14 @@ class GdbServer:
         return None
 
     def _resume_command(self, actions: bytes) -> ResumeAction | None:
+        if actions[:1] == b"r":
+            begin, end = (int(value, 16) for value in actions[1:].split(b":")[0].split(b","))
+            if begin > end:
+                raise ValueError
+            if begin == end:
+                return ResumeAction(step=True)
+            self._watch.step_in_range(begin, end, self.emu.get_pc())
+            return ResumeAction()
         action_list = actions.split(b";")
         step = any(item[:1] in (b"s", b"S") for item in action_list if item)
         resume = step or any(item[:1] in (b"c", b"C") for item in action_list if item)
@@ -571,6 +768,7 @@ class GdbServer:
                 exec_key = (address, size, bp_type)
                 if set_breakpoint:
                     self._exec_breakpoints[exec_key] = bp_type
+                    self._conditions[exec_key] = self._parse_conditions(size_text.split(b";")[1:])
                 else:
                     self._exec_breakpoints.pop(exec_key, None)
                 breakpoints = self._exec_breakpoints.items()
@@ -734,6 +932,16 @@ class GdbServer:
         except Exception:
             self._reply(b"E01")
 
+    def _read_memory_binary(self, payload: bytes) -> None:
+        try:
+            address_text, size_text = payload.split(b",", 1)
+            address, size = int(address_text, 16), int(size_text, 16)
+            if address < 0 or size < 0 or size > _PACKET_SIZE // 2:
+                raise ValueError
+            self._reply(b"b" + bytes(self.emu.mem_read(address, size)), binary=True)
+        except Exception:
+            self._reply(b"E01")
+
     def _write_memory_hex(self, payload: bytes) -> None:
         try:
             info, encoded = payload.split(b":", 1)
@@ -880,6 +1088,13 @@ class GdbServer:
 
     def _stop_reply(self, reason: StopReason) -> bytes:
         reply = f"T{reason.signal:02x}thread:1;".encode("ascii")
+        for index, register in enumerate(self._registers):
+            if register.name[1:] in ("bp", "sp", "ip"):
+                reply += f"{index:02x}:{self._read_register_value(index).hex()};".encode("ascii")
+        if reason.kind == "api":
+            reply += f"api:{reason.detail};".encode("ascii")
+        elif reason.kind in ("entered", "newcode", "syscall_entry"):
+            reply += f"{reason.kind}:{reason.address:x};".encode("ascii")
         if reason.kind in ("swbreak", "hwbreak"):
             reply += reason.kind.encode("ascii") + b":;"
         elif reason.kind in ("watch", "rwatch", "awatch") and reason.address is not None:

@@ -245,6 +245,22 @@ def test_gdb_steps_api_entry_before_dispatch_and_returns_once(api_target):
     assert report["sp"] == initial_sp + target.ptr_size
 
 
+def test_gdb_range_step_stops_once_at_each_api_and_then_runs_it(api_target):
+    target = api_target
+    caller = target.metadata["caller"]
+    resume = f"vCont;r{caller:x},{caller + 0x80:x}:1"
+    # The first API is GetProcAddress, and its result is the entry of the second one.
+    assert target.client.query(resume).startswith("T05")
+    resolver, _, _ = target.registers()
+    assert target.client.query(resume).startswith("T05")
+    pc, _, result = target.registers()
+    assert pc == result == target.metadata["entry"] != resolver
+    assert target.counter() == 0
+    report = target.finish()
+    assert [call["api"] for call in report["calls"]] == ["kernel32.GetTickCount"]
+    assert report["return_value"] == 0x13579
+
+
 def test_gdb_host_patch_api_entry_executes_guest_bytes(launch):
     with launch("known") as target:
         client = target.client

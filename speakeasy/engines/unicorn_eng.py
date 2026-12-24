@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import ctypes as ct
 import functools
+import itertools
 
 import unicorn as uc
 import unicorn.x86_const as u
@@ -130,6 +131,8 @@ class EmuEngine:
         # the copy with ``Uc.mem_regions``.
         self._regions: list[tuple[int, int, int]] = []
         self._begins: list[int] = []
+        # Sorted (begin, end) page ranges without execute permission in Unicorn, whatever ``_regions`` says.
+        self._blocked_code: list[tuple[int, int]] = []
 
         self.regs: dict[int, int] = {
             arch.X86_REG_EAX: u.UC_X86_REG_EAX,
@@ -268,6 +271,7 @@ class EmuEngine:
         i = bisect.bisect_left(self._begins, base)
         self._regions.insert(i, (base, base + size - 1, perm))
         self._begins.insert(i, base)
+        self._protect_blocked_code(base, base + size - 1)
         return result
 
     def mem_unmap(self, addr, size):
@@ -331,12 +335,56 @@ class EmuEngine:
         for i in range(first, last):
             begin, end, _ = self._regions[i]
             self._regions[i] = (begin, end, perm)
+        self._protect_blocked_code(addr, addr + size - 1)
         if self._started:
             # Unicorn keeps translations and TLB entries made under the old protections,
             # which would let code run or memory be read that the new ones deny.
             self.invalidate_translations(addr, addr + size)
             self.emu.ctl(uc.UC_CTL_TLB_FLUSH, uc.UC_CTL_IO_WRITE)
         return result
+
+    def set_blocked_code(self, ranges: list[tuple[int, int]]) -> None:
+        """
+        Take the execute permission from page ranges in Unicorn only, so that a fetch from them faults.
+
+        ``ranges`` are sorted, and their ends are inclusive. The other ranges get their permissions back.
+        """
+        previous, self._blocked_code = self._blocked_code, ranges
+        # The parts between the ends of all ranges. A part changes if only one of the two lists has it.
+        changed = set(previous) ^ set(ranges)
+        cuts = sorted({cut for begin, end in changed for cut in (begin, end + 1)})
+        for begin, stop in itertools.pairwise(cuts):
+            was_blocked = any(low <= begin <= high for low, high in previous)
+            if was_blocked != self.is_blocked_code(begin):
+                self._protect_blocked_code(begin, stop - 1, restore=True)
+        if self._started:
+            assert self.emu is not None
+            self.emu.ctl(uc.UC_CTL_TLB_FLUSH, uc.UC_CTL_IO_WRITE)
+
+    def is_blocked_code(self, address: int) -> bool:
+        """Get whether ``address`` is in a range of ``set_blocked_code``."""
+        i = bisect.bisect_right(self._blocked_code, (address, 1 << 64)) - 1
+        return i >= 0 and address <= self._blocked_code[i][1]
+
+    def _protect_blocked_code(self, begin: int, end: int, restore: bool = False) -> None:
+        """Set the Unicorn permissions of the blocked parts of a range, and with ``restore`` also of the others."""
+        if not restore and not self._blocked_code:
+            return
+        assert self.emu is not None
+        i = max(bisect.bisect_right(self._begins, begin) - 1, 0)
+        for region_begin, region_end, perms in self._regions[i:]:
+            if region_begin > end:
+                break
+            first, last = max(begin, region_begin), min(end, region_end)
+            if first > last or not perms & uc.UC_PROT_EXEC:
+                continue
+            if restore:
+                self.emu.mem_protect(first, last - first + 1, perms)
+                self.invalidate_translations(first, last + 1)
+            for blocked_begin, blocked_end in self._blocked_code:
+                low, high = max(first, blocked_begin), min(last, blocked_end)
+                if low <= high:
+                    self.emu.mem_protect(low, high - low + 1, perms & ~uc.UC_PROT_EXEC)
 
     def clear_exception_state(self):
         """

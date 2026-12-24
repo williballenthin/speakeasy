@@ -202,6 +202,13 @@ class ExecRecovery:
 
 
 @dataclass(frozen=True)
+class CodeRangeEntry:
+    """The guest fetched code from a range that the debugger watches."""
+
+    address: int
+
+
+@dataclass(frozen=True)
 class RaisedCpuException:
     """A CPU exception that the run loop sends to the exception handlers of the guest."""
 
@@ -217,7 +224,7 @@ class RaisedCpuException:
 # The reason why Unicorn stopped. A hook records the exit and stops Unicorn, or _get_exit_at_pc gets the exit from
 # the PC after Unicorn stops. Then the run loop handles the exit. If two hooks record an exit, the emulator keeps the
 # first.
-NativeExit = SuspendedApiCall | RunReturn | CallbackReturn | RunEnd | ExecRecovery | RaisedCpuException
+NativeExit = SuspendedApiCall | RunReturn | CallbackReturn | RunEnd | ExecRecovery | RaisedCpuException | CodeRangeEntry
 
 
 @dataclass
@@ -1225,6 +1232,8 @@ class WindowsEmulator(BinaryEmulator):
                     if reached is not None:
                         self._stop_at_limit(reached, limits, origin_run, debugger)
                         return
+                    if debugger is not None and debugger.check_start(address):
+                        return
                     if not self._start_unicorn(address, limits, origin_run, debugger, stepping):
                         return
                     if self._native_exit is None:
@@ -1298,7 +1307,7 @@ class WindowsEmulator(BinaryEmulator):
                 return False
             case RaisedCpuException() | RunEnd():
                 return True
-            case ExecRecovery() if exc.errno == uc.UC_ERR_FETCH_PROT:
+            case ExecRecovery() | CodeRangeEntry() if exc.errno == uc.UC_ERR_FETCH_PROT:
                 return True
         return bool(exc.errno == uc.UC_ERR_FETCH_UNMAPPED)
 
@@ -1399,6 +1408,9 @@ class WindowsEmulator(BinaryEmulator):
                     return False
                 if debugger is not None and debugger.has_pending_stop():
                     return False
+                if debugger is not None and debugger.catch_api(native_exit.entry):
+                    self.set_pc(native_exit.entry.address)
+                    return False
                 return self._dispatch_api_entry(native_exit.entry, limits, origin_run, debugger)
         if debugger is not None and debugger.has_pending_stop():
             return False
@@ -1412,6 +1424,11 @@ class WindowsEmulator(BinaryEmulator):
         match native_exit:
             case ExecRecovery(page=page, perms=perms):
                 self.mem_protect(page, self.page_size, perms)
+            case CodeRangeEntry(address=address):
+                if debugger is not None:
+                    debugger.enter_code(address)
+                else:
+                    self.emu_eng.set_blocked_code([])
             case CallbackReturn():
                 self._continue_guest_callback()
         return True
@@ -1614,7 +1631,7 @@ class WindowsEmulator(BinaryEmulator):
         assert total_budget is not None
         detached_resume_addr: int | None = None
         terminal_signal = 0
-        self._should_stop_on_faults = debugger is not None
+        self._should_stop_on_faults = debugger is not None and not debugger.passes_faults
         self._pending_fault_stop = None
 
         if self.profiler:
@@ -1724,13 +1741,18 @@ class WindowsEmulator(BinaryEmulator):
             else:
                 # Stop once more while the memory is mapped, so that the client
                 # can read the final state before the exit reply.
-                debug_action = debugger.command_loop(StopReason(kind="exit"))
+                run = self.runs[-1] if self.runs else None
+                exit_signal = GDB_SIGSEGV if debugger.passes_faults and run is not None and run.error is not None else 0
+                debug_action = debugger.command_loop(StopReason(signal=exit_signal or 5, kind="exit"))
                 if debug_action.kill:
                     return True
                 if debug_action.detach:
                     debugger.close()
                     return True
-                debugger.notify_exit(0)
+                if exit_signal:
+                    debugger.notify_signal(exit_signal)
+                else:
+                    debugger.notify_exit(0)
         return True
 
     def _end_at_total_budget(self, debugger: GdbServer | None = None) -> None:
@@ -4010,6 +4032,9 @@ class WindowsEmulator(BinaryEmulator):
 
     def _handle_prot_fetch(self, emu, address, size, value):
         """Handle a fetch from memory without execute permission."""
+        if self.emu_eng.is_blocked_code(address):
+            self._record_exit(CodeRangeEntry(address))
+            return False
         # Without a debugger, the guest can run code in its own memory without execute permission.
         # A fetch from a synthetic module or the trap range, or any fetch with a debugger, is a fault.
         module = self.get_mod_from_addr(address)
