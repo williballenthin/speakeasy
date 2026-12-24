@@ -343,7 +343,7 @@ impl WindowsEmulator {
             cryptman: CryptoManager::new(&handle_allocator),
             sessman: SessionManager::new(&gui_handles),
             com: Com::default(),
-            rng: Random::new(Some(config.system.random_seed)),
+            rng: Random::new(config.system.random_seed),
             start_time,
             user_shared_data_bases: Vec::new(),
             virtual_mem_base: 0x50000,

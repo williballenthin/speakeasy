@@ -479,7 +479,7 @@ fn api_loop_lists_the_sites_with_the_most_calls_first() {
 
 #[test]
 fn payloads_keep_their_content() {
-    let noise = Random::new(Some(1)).randbytes(300_000).unwrap();
+    let noise = Random::new(1).randbytes(300_000).unwrap();
     for data in [Vec::new(), vec![0; 1 << 20], noise] {
         let mut store = artifacts::ArtifactStore::new();
         let key = store.put_bytes(&data);
@@ -496,7 +496,7 @@ fn to_hex(data: &[u8]) -> String {
 fn random_numbers_are_the_same_as_in_cpython() {
     for case in read_values("rng.json").as_array().unwrap() {
         let seed = case["seed"].as_str().unwrap();
-        let mut rng = Random::new(Some(seed.parse().unwrap()));
+        let mut rng = Random::new(seed.parse().unwrap());
         for request in case["randbytes"].as_array().unwrap() {
             let data = rng.randbytes(request[0].as_u64().unwrap()).unwrap();
             assert_eq!(to_hex(&data), request[1], "seed {seed}, {} bytes", request[0]);
@@ -505,9 +505,4 @@ fn random_numbers_are_the_same_as_in_cpython() {
         assert_eq!(to_hex(&uuid), case["uuid4"]);
         assert_eq!(to_hex(&swap_uuid_byte_order(uuid)), case["uuid4_le"]);
     }
-}
-
-#[test]
-fn random_numbers_without_a_seed_differ() {
-    assert_ne!(Random::new(None).randbytes(16).unwrap(), Random::new(None).randbytes(16).unwrap());
 }
