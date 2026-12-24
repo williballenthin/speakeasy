@@ -118,7 +118,7 @@ fn encode_oem_character(c: char) -> u8 {
 
 /// Decode little-endian UTF-16. Each code unit that is not valid, or half of one at the end, becomes U+FFFD.
 pub fn decode_utf16(data: &[u8]) -> String {
-    let units: Vec<u16> = data.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
     let mut text = String::from_utf16_lossy(&units);
     // A high surrogate at the end and the half unit after it are one invalid sequence.
     let ends_in_surrogate = units.last().is_some_and(|unit| (0xD800..0xDC00).contains(unit));

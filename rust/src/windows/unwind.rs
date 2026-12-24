@@ -74,7 +74,9 @@ fn get_u32(data: &[u8], index: usize) -> u32 {
 
 /// Get the (begin, end, unwind info) RVAs of each entry in `data`.
 fn iter_entries(data: &[u8]) -> impl Iterator<Item = (u32, u32, u32)> {
-    data.chunks_exact(RUNTIME_FUNCTION_SIZE)
+    data.as_chunks::<RUNTIME_FUNCTION_SIZE>()
+        .0
+        .iter()
         .map(|entry| (get_u32(entry, 0), get_u32(entry, 1), get_u32(entry, 2)))
 }
 

@@ -237,8 +237,8 @@ fn write_pages(mem: &mut Mmu, address: u64, data: &[u8]) -> Result<(), MemError>
     let start = (0x1000 - (address as usize & 0xfff)) & 0xfff;
     let (head, body) = data.split_at(start.min(data.len()));
     mem.write_bytes_large(address, head, perm::NONE)?;
-    let pages = body.chunks_exact(0x1000);
-    let (tail, tail_offset) = (pages.remainder(), data.len() - pages.remainder().len());
+    let (pages, tail) = body.as_chunks::<0x1000>();
+    let tail_offset = data.len() - tail.len();
     let mut zeros = 0;
     let mut next = address.wrapping_add(start as u64);
     for page in pages {

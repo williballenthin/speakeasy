@@ -277,8 +277,7 @@ impl Decoded {
             return Ok(());
         }
         let mut operand = MemoryOperand { scale: 1, ..Default::default() };
-        let displacement_size;
-        if self.address_size == 2 {
+        let displacement_size = if self.address_size == 2 {
             const PAIRS: [(Option<u8>, Option<u8>); 8] = [
                 (Some(3), Some(6)),
                 (Some(3), Some(7)),
@@ -290,13 +289,13 @@ impl Decoded {
                 (Some(3), None),
             ];
             (operand.base, operand.index) = PAIRS[rm as usize];
-            displacement_size = match mode {
+            match mode {
                 0 if rm == 6 => {
                     operand.base = None;
                     2
                 }
                 mode => mode,
-            };
+            }
         } else {
             operand.base = Some(rm | (self.rex & 1) << 3);
             let mut low = rm;
@@ -308,7 +307,7 @@ impl Decoded {
                 operand.base = Some(sib & 7 | (self.rex & 1) << 3);
                 low = sib & 7;
             }
-            displacement_size = match mode {
+            match mode {
                 0 if low == 5 => {
                     operand.base = None;
                     operand.rip_relative = self.is_64bit && rm == 5;
@@ -317,8 +316,8 @@ impl Decoded {
                 1 => 1,
                 2 => 4,
                 _ => 0,
-            };
-        }
+            }
+        };
         operand.displacement = reader.signed(displacement_size)?;
         self.memory = Some(operand);
         Ok(())

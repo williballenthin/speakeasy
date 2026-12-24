@@ -286,7 +286,9 @@ pub async fn c_specific_handler(
     let count = emu.read_u32(dc.HandlerData)? as usize;
     let data = emu.mem_read(dc.HandlerData.wrapping_add(4), 16 * count)?;
     let scopes: Vec<Scope> = data
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|record| {
             let field = |i: usize| {
                 u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]) as u64

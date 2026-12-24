@@ -1153,7 +1153,7 @@ impl Ntoskrnl {
                 Some(c) if ci & 0xFF != 0 => fold_upper(c) as u16,
                 _ => unit,
             };
-            *text = data.chunks_exact(2).map(|unit| fold(u16::from_le_bytes([unit[0], unit[1]]))).collect();
+            *text = data.as_chunks::<2>().0.iter().map(|unit| fold(u16::from_le_bytes(*unit))).collect();
         }
         Ok(texts[0].cmp(&texts[1]) as i32)
     }

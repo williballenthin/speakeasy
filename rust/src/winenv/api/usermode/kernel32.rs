@@ -2395,7 +2395,7 @@ impl Kernel32 {
             let mut units = Vec::new();
             if let Ok(count) = usize::try_from(count) {
                 let data = emu.mem_read(ptr, 2 * count)?;
-                units.extend(data.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])));
+                units.extend(data.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)));
             } else {
                 loop {
                     let address = ptr.wrapping_add(2 * units.len() as u64);
@@ -3216,8 +3216,7 @@ impl Kernel32 {
         } else {
             emu.mem_read(lpWideCharStr, cchWideChar as usize * 2)?
         };
-        let units: Vec<u16> =
-            wcs.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+        let units: Vec<u16> = wcs.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
         let text = String::from_utf16_lossy(&units);
         let Ok(cs) = codepage::encode_code_page(&text, CodePage) else {
             fail!(emu, ERROR_INVALID_PARAMETER, 0);

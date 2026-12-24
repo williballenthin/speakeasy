@@ -2962,7 +2962,7 @@ impl Msvcrt {
         mut data: Vec<u8>,
     ) -> Result<()> {
         ctx.args.at(0).set_display(api::decode_string(&data, 2)?);
-        for c in data.chunks_exact_mut(2).filter(|c| c[1] == 0) {
+        for c in data.as_chunks_mut::<2>().0.iter_mut().filter(|c| c[1] == 0) {
             c[0] = c[0].to_ascii_lowercase();
         }
         emu.mem_write(address, &data)
@@ -5052,7 +5052,7 @@ impl Msvcrt {
     /// Convert UTF-16LE characters to the multibyte characters of the C locale, which has none for a wide character above
     /// 0xFF.
     fn get_latin1(data: &[u8]) -> Option<Vec<u8>> {
-        data.chunks_exact(2).map(|unit| (unit[1] == 0).then_some(unit[0])).collect()
+        data.as_chunks::<2>().0.iter().map(|unit| (unit[1] == 0).then_some(unit[0])).collect()
     }
 
     #[apihook("wcstombs", argc = 3, conv = arch::CALL_CONV_CDECL)]
