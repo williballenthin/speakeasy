@@ -466,19 +466,19 @@ impl WindowsEmulator {
     ) -> Result<ApiOutcome> {
         let result = catch_unwind(AssertUnwindSafe(|| match hook.function {
             HandlerFunction::Direct(function) => function(self, argv, ctx),
-            HandlerFunction::Coroutine(_) => Ok(HandlerResult::Return(None)),
+            HandlerFunction::Coroutine(function) => Ok(HandlerResult::Coroutine(function)),
         }));
         let result = result.unwrap_or_else(|panic| Err(EmuError::Api(get_panic_text(&*panic))))?;
-        Ok(match (&hook.function, result) {
-            (HandlerFunction::Coroutine(function), _) => {
+        Ok(match result {
+            HandlerResult::Return(value) => ApiOutcome::Return(value),
+            HandlerResult::Resume(context) => ApiOutcome::Deferred(Deferred::Resume(context)),
+            HandlerResult::Coroutine(function) => {
                 ApiOutcome::Deferred(Deferred::Coroutine(guest_callbacks::HandlerFunctionCall {
-                    function: *function,
+                    function,
                     argv: argv.to_vec(),
                     ctx: ctx.clone(),
                 }))
             }
-            (_, HandlerResult::Return(value)) => ApiOutcome::Return(value),
-            (_, HandlerResult::Resume(context)) => ApiOutcome::Deferred(Deferred::Resume(context)),
         })
     }
 

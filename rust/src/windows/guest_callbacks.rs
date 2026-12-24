@@ -59,6 +59,9 @@ pub enum HandlerResult {
     Return(Option<u64>),
     /// Continue the guest at a CONTEXT, and drop the guest callback frames at or below its stack pointer.
     Resume(Context),
+    /// Continue with a coroutine handler, for a handler that calls guest functions only in some cases. A coroutine handler
+    /// cannot return it.
+    Coroutine(fn(Coroutine, Vec<u64>, ApiContext) -> HandlerFuture),
 }
 
 /// A coroutine handler that runs.
@@ -290,6 +293,7 @@ fn step(emu: &mut WindowsEmulator, frame: &Shared<GuestCallbackFrame>, value: Op
     let value = match result {
         HandlerResult::Resume(context) => return transfer(emu, &context),
         HandlerResult::Return(value) => value,
+        HandlerResult::Coroutine(_) => crate::bail!(Api, "a coroutine handler returned a coroutine handler"),
     };
     let (stack_pointer, argc, return_address, convention) = {
         let mut frame = frame.borrow_mut();

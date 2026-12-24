@@ -283,7 +283,8 @@ impl WindowsEmulator {
         };
         let tag = if options.tag.is_empty() { default_tag } else { options.tag };
         let size = device.sizeof() as u64;
-        device.address = self.mem_alloc(options.extension_size + size, &format!("{tag}.{name}"))?;
+        device.address =
+            self.mem_alloc(options.extension_size.saturating_add(size), &format!("{tag}.{name}"))?;
         device.name = name;
         device.file_object = Some(Shared::new(FileObject::new(self)?));
         let device = Shared::new(device);

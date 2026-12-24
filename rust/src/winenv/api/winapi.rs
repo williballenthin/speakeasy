@@ -6,6 +6,7 @@ use crate::{
     windows::{api_image::HandlerNames, winemu::WindowsEmulator},
     winenv::api::{
         api::{ApiHandler, DataHook, FunctionHook},
+        exception_apis::ExceptionApis,
         kernelmode, usermode,
     },
 };
@@ -91,6 +92,15 @@ api_modules! {
     usermode::winhttp::WinHttp,
     usermode::wininet::Wininet,
     usermode::winmm::Winmm,
+    kernelmode::hal::Hal,
+    kernelmode::ntoskrnl::Ntoskrnl,
+    kernelmode::usbd::Usbd,
+    usermode::mscoree::Mscoree,
+    usermode::ntdll::Ntdll + ExceptionApis,
+    usermode::psapi::Psapi,
+    usermode::sfc::Sfc,
+    usermode::sfc_os::SfcOs,
+    usermode::version::Version,
     usermode::wkscli::Wkscli,
     usermode::ws2_32::Ws2_32,
     usermode::wtsapi32::WtsApi32,

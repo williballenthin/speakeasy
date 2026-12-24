@@ -7,8 +7,12 @@ The input is a JSON list of scenarios: ``{"sample": path of a PE, "config": {}, 
     ["write_ptr", address, value]        write a pointer
     ["call", name, "dll!function", args] call the handler and keep the return value as ``name``
     ["read", address, size]              read guest memory
+    ["write_reg", register, value]       write EAX, EBX, ECX or EDX
+    ["read_regs"]                        read EAX, EBX, ECX, EDX and ESP
 
-An address, a value or an argument is a number, a name, or ``name+offset``.
+The name ``driver`` is the driver object of a kernel mode sample.
+An address, a value or an argument is a number, a name, ``name+offset``, or ``*name+offset`` for the pointer at that
+address.
 """
 
 import argparse
@@ -24,6 +28,14 @@ from speakeasy.windows import guest_callbacks, objman
 from speakeasy.winenv import arch as e_arch
 from speakeasy.winenv.api.api import ApiContext, HandlerArgs
 
+REGISTERS = {
+    "eax": e_arch.X86_REG_EAX,
+    "ebx": e_arch.X86_REG_EBX,
+    "ecx": e_arch.X86_REG_ECX,
+    "edx": e_arch.X86_REG_EDX,
+    "esp": e_arch.X86_REG_ESP,
+}
+
 
 class Session:
     def __init__(self, scenario):
@@ -35,7 +47,7 @@ class Session:
             self.start_process(module)
         self.emu.curr_run = Run()
         self.emu.curr_run.thread = self.emu.curr_thread
-        self.names = {}
+        self.names = {} if self.is_user else {"driver": self.emu.create_driver_object(module).address}
         self.blocks = []
         self.mask = (1 << 8 * self.emu.get_ptr_size()) - 1
 
@@ -67,6 +79,8 @@ class Session:
     def get_value(self, value):
         if isinstance(value, int):
             return value if value >= 0 else value & self.mask
+        if value.startswith("*"):
+            return self.emu.read_ptr(self.get_value(value[1:]))
         name, _, offset = value.partition("+")
         return self.names[name] + int(offset or 0)
 
@@ -112,13 +126,19 @@ class Session:
         if kind == "write_ptr":
             self.emu.write_ptr(self.get_value(step[1]), self.get_value(step[2]))
             return None
+        if kind == "write_reg":
+            self.emu.reg_write(REGISTERS[step[1]], self.get_value(step[2]))
+            return None
+        if kind == "read_regs":
+            return [self.emu.reg_read(register) for register in REGISTERS.values()]
         if kind == "read":
             return self.read(self.get_value(step[1]), step[2])
         try:
             value, args = self.call(step[2], [self.get_value(value) for value in step[3]])
         except Exception as error:
+            self.names[step[1]] = 0
             return {"call": step[2], "error": True, "exception": repr(error)}
-        value = value if value is None else value & self.mask
+        value = None if value is None or isinstance(value, guest_callbacks.Resume) else value & self.mask
         self.names[step[1]] = value or 0
         return {
             "call": step[2],
@@ -141,6 +161,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path, help="the example program handler_call")
     parser.add_argument("scenarios", type=Path)
+    parser.add_argument("--exceptions", action="store_true", help="print the errors of both versions")
     args = parser.parse_args()
     scenarios = json.loads(args.scenarios.read_text())
     process = subprocess.run([args.binary, args.scenarios], capture_output=True, text=True)
@@ -159,10 +180,12 @@ def main() -> int:
             ({"events": events}, {"events": actual["events"]})
         ]
         for expected, result in pairs:
-            exception = expected.pop("exception", None) if isinstance(expected, dict) else None
+            exceptions = [value.pop("exception", None) for value in (expected, result) if isinstance(value, dict)]
+            if args.exceptions and any(exceptions):
+                print(f"scenario {index}: {expected['call']}\n  python: {exceptions[0]}\n  rust:   {exceptions[1]}")
             if drop_none(expected) != drop_none(result):
                 failures += 1
-                print(f"scenario {index}:\n  python: {json.dumps(drop_none(expected))} {exception or ''}")
+                print(f"scenario {index}:\n  python: {json.dumps(drop_none(expected))} {exceptions}")
                 print(f"  rust:   {json.dumps(drop_none(result))}")
     print(f"{failures} differences")
     return int(failures > 0)

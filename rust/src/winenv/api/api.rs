@@ -373,7 +373,6 @@ pub fn allocate_virtual_memory(
     let alloc_type = alloc_type as u32;
     let protect = protect as u32;
     let page_mask = PAGE_SIZE - 1;
-    let align_up = |address: u64| address.wrapping_add(page_mask) & !page_mask;
     let types = windefs::MEM_COMMIT | windefs::MEM_RESERVE | windefs::MEM_RESET | windefs::MEM_RESET_UNDO;
     if size == 0 || alloc_type & types == 0 {
         return Ok((ddk::STATUS_INVALID_PARAMETER, 0, 0));
@@ -397,7 +396,10 @@ pub fn allocate_virtual_memory(
             map.base + map.size
         };
         let base = address & !page_mask;
-        let end = align_up(address.saturating_add(size)).min(map_end);
+        let end = address
+            .saturating_add(size)
+            .checked_next_multiple_of(PAGE_SIZE)
+            .map_or(map_end, |end| end.min(map_end));
         if alloc_type & windefs::MEM_COMMIT != 0 {
             emu.protect_pages(base, end - base, perms, guard)?;
         }

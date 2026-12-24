@@ -116,10 +116,16 @@ fn encode_oem_character(c: char) -> u8 {
     OEM_CHARACTERS.chars().position(|entry| entry == c).map_or(b'?', |index| 0x80 + index as u8)
 }
 
-/// Decode little-endian UTF-16. A code unit that is not valid, or half of one at the end, is left out.
+/// Decode little-endian UTF-16. Each code unit that is not valid, or half of one at the end, becomes U+FFFD.
 pub fn decode_utf16(data: &[u8]) -> String {
-    let units = data.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
-    char::decode_utf16(units).filter_map(std::result::Result::ok).collect()
+    let units: Vec<u16> = data.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    let mut text = String::from_utf16_lossy(&units);
+    // A high surrogate at the end and the half unit after it are one invalid sequence.
+    let ends_in_surrogate = units.last().is_some_and(|unit| (0xD800..0xDC00).contains(unit));
+    if data.len() % 2 != 0 && !ends_in_surrogate {
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    text
 }
 
 /// Encode `text` as little-endian UTF-16.

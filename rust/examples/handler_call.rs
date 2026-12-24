@@ -12,6 +12,7 @@ use speakeasy::{
     windows::{
         common::PeParser,
         guest_callbacks::{self, HandlerResult},
+        objman::Object,
         winemu::{EmulatorOptions, WindowsEmulator},
     },
     winenv::{
@@ -19,6 +20,14 @@ use speakeasy::{
         arch,
     },
 };
+
+const REGISTERS: [(&str, arch::Register); 5] = [
+    ("eax", arch::X86_REG_EAX),
+    ("ebx", arch::X86_REG_EBX),
+    ("ecx", arch::X86_REG_ECX),
+    ("edx", arch::X86_REG_EDX),
+    ("esp", arch::X86_REG_ESP),
+];
 
 struct Session {
     emu: Box<WindowsEmulator>,
@@ -40,15 +49,20 @@ impl Session {
         let module = emu.load_module(&mut pe, Some(path), None, None)?;
         if !is_driver {
             emu.prepare_main_process(&module, None)?;
-            emu.curr_mod = Some(module);
+            emu.curr_mod = Some(module.clone());
+        }
+        let mut names = HashMap::new();
+        if is_driver {
+            let driver = emu.create_driver_object(Some(module), None)?;
+            names.insert("driver".to_owned(), Object::from(driver).address());
         }
         let run = Shared::new(Run::new());
         run.borrow_mut().thread = emu.curr_thread.clone();
         emu.curr_run = Some(run);
-        Ok(Self { emu, names: HashMap::new(), blocks: Vec::new() })
+        Ok(Self { emu, names, blocks: Vec::new() })
     }
 
-    fn get_value(&self, value: &Value) -> u64 {
+    fn get_value(&mut self, value: &Value) -> u64 {
         if let Some(number) = value.as_u64() {
             return number;
         }
@@ -56,6 +70,10 @@ impl Session {
             return number as u64 & if self.emu.ptr_size == 4 { 0xFFFF_FFFF } else { u64::MAX };
         }
         let text = value.as_str().expect("a number or a name");
+        if let Some(pointer) = text.strip_prefix('*') {
+            let address = self.get_value(&json!(pointer));
+            return self.emu.read_ptr(address).expect("a pointer in guest memory");
+        }
         let (name, offset) = text.split_once('+').unwrap_or((text, "0"));
         self.names[name].wrapping_add(offset.parse::<u64>().expect("an offset"))
     }
@@ -81,14 +99,16 @@ impl Session {
         let frame = Shared::new(GuestCallbackFrame::new(emu.get_stack_ptr(), 0, None));
         let previous = emu.active_api_frame.replace(frame.clone());
         let result = match hook.function {
-            HandlerFunction::Direct(handler) => handler(emu, &argv, &ctx).map(|result| match result {
-                HandlerResult::Return(value) => value,
-                HandlerResult::Resume(_) => None,
-            }),
-            HandlerFunction::Coroutine(handler) => {
+            HandlerFunction::Direct(handler) => handler(emu, &argv, &ctx),
+            HandlerFunction::Coroutine(handler) => Ok(HandlerResult::Coroutine(handler)),
+        };
+        let result = result.and_then(|result| match result {
+            HandlerResult::Return(value) => Ok(value),
+            HandlerResult::Resume(_) => Ok(None),
+            HandlerResult::Coroutine(handler) => {
                 guest_callbacks::start_api_handler(emu, &frame, |co| handler(co, argv, ctx))
             }
-        };
+        });
         emu.active_api_frame = previous;
         Ok((result?, args))
     }
@@ -115,6 +135,13 @@ impl Session {
                 self.emu.write_ptr(address, value)?;
                 Ok(None)
             }
+            "write_reg" => {
+                let register = REGISTERS.iter().find(|(name, _)| *name == text(1)).expect("a register").1;
+                let value = self.get_value(&step[2]);
+                self.emu.reg_write(register, value);
+                Ok(None)
+            }
+            "read_regs" => Ok(Some(json!(REGISTERS.map(|(_, register)| self.emu.reg_read(register))))),
             "read" => {
                 let address = self.get_value(&step[1]);
                 let data = self.emu.mem_read(address, step[2].as_u64().expect("a size") as usize);
@@ -129,7 +156,11 @@ impl Session {
                     .collect();
                 let (value, args) = match self.call(text(2), &argv) {
                     Ok(result) => result,
-                    Err(_) => return Ok(Some(json!({"call": text(2), "error": true}))),
+                    Err(error) => {
+                        self.names.insert(text(1).to_owned(), 0);
+                        let error = error.to_string();
+                        return Ok(Some(json!({"call": text(2), "error": true, "exception": error})));
+                    }
                 };
                 let mask = if self.emu.ptr_size == 4 { 0xFFFF_FFFF } else { u64::MAX };
                 let value = value.map(|value| value & mask);
