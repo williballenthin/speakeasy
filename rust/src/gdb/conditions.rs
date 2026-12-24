@@ -10,9 +10,6 @@ const MAX_STEPS: usize = 10_000;
 pub trait ValueSource {
     fn read_register(&self, index: u16) -> Option<u64>;
 
-    /// Get the value of a trace state variable.
-    fn read_variable(&self, index: u16) -> Option<u64>;
-
     fn read_memory(&mut self, address: u64, size: usize) -> Option<Vec<u8>>;
 }
 
@@ -102,10 +99,6 @@ pub fn evaluate(code: &[u8], source: &mut impl ValueSource) -> Option<u64> {
             0x2B => {
                 let (right, left) = (stack.pop()?, stack.pop()?);
                 stack.extend([right, left]);
-            }
-            0x2C => {
-                let index = read_operand(code, &mut position, 2)? as u16;
-                stack.push(source.read_variable(index)?);
             }
             0x32 => {
                 let depth = read_operand(code, &mut position, 1)? as usize;

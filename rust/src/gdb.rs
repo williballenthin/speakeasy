@@ -20,10 +20,7 @@ use indexmap::{IndexMap, IndexSet};
 
 use crate::{
     common::{HookId, PERM_MEM_WRITE},
-    engines::{
-        icicle_eng::EngineExit,
-        vm::{CodeEntry, CodeRange, RangeEntries},
-    },
+    engines::{icicle_eng::EngineExit, vm::CodeRange},
     errors::{EmuError, Result},
     windows::winemu::{ExitEvent, ResumeAction, StopReason, WindowsEmulator},
     winenv::arch,
@@ -48,14 +45,10 @@ const WRITE_WATCHPOINT: u32 = 2;
 const READ_WATCHPOINT: u32 = 3;
 const ACCESS_WATCHPOINT: u32 = 4;
 
-/// The trace state variables that a condition can read.
-const INSTRUCTION_COUNT_VARIABLE: u16 = 1;
-const PREVIOUS_PC_VARIABLE: u16 = 2;
-
 const FEATURES: &[u8] = b"PacketSize=10000;qXfer:features:read+;qXfer:libraries:read+;\
     qXfer:exec-file:read+;qXfer:threads:read+;qXfer:memory-map:read+;\
     QStartNoAckMode+;binary-upload+;vContSupported+;swbreak+;hwbreak+;\
-    ConditionalBreakpoints+;QCatchSyscalls+;QPassSignals+;QSpeakeasy.CodeRanges+;QSpeakeasy.NewCode+;QSpeakeasy.CatchApi+";
+    ConditionalBreakpoints+;QCatchSyscalls+;QPassSignals+";
 
 const VECTOR_TYPES: &str = concat!(
     r#"<vector id="v4f" type="ieee_single" count="4"/>"#,
@@ -604,18 +597,12 @@ struct Target {
     resume_pc: Cell<Option<u64>>,
     /// The number and the size of each register in the target description, for the conditions.
     registers: Vec<RegisterInfo>,
-    /// The conditions of the code ranges whose entries stop the target, by the begin of the range.
-    range_conditions: RefCell<HashMap<u64, Conditions>>,
-    /// The APIs whose calls stop the target, as `dll.name` or `name` in lower case. An empty set has all APIs.
-    caught_apis: RefCell<Option<HashSet<String>>>,
     /// The numbers of the system calls that stop the target. An empty set has all system calls.
     caught_syscalls: RefCell<Option<HashSet<u64>>>,
     /// The address of the API or of the `syscall` instruction where the target stopped. The call runs at the next resume.
     reported_call: Cell<Option<u64>>,
     /// The begin and the end of the range of the last `vCont;r`, while the target steps in it.
     step_range: Cell<Option<(u64, u64)>>,
-    /// The records of new code that the client did not read yet.
-    new_code: RefCell<VecDeque<CodeEntry>>,
 }
 
 /// The state that a condition reads.
@@ -629,14 +616,6 @@ impl conditions::ValueSource for ConditionSource<'_> {
         let register = self.registers.get(usize::from(index))?;
         let RegisterSource::Id(id) = register.source else { return None };
         self.emu.emu_eng.reg_read(id).ok()
-    }
-
-    fn read_variable(&self, index: u16) -> Option<u64> {
-        match index {
-            INSTRUCTION_COUNT_VARIABLE => Some(self.emu.emu_eng.instruction_count()),
-            PREVIOUS_PC_VARIABLE => self.emu.emu_eng.last_instruction(),
-            _ => None,
-        }
     }
 
     fn read_memory(&mut self, address: u64, size: usize) -> Option<Vec<u8>> {
@@ -722,7 +701,8 @@ impl GdbServer {
             addresses.filter(SocketAddr::is_ipv4).collect()
         };
         let listener = TcpListener::bind(&*addresses).map_err(|error| describe_socket_error(&error))?;
-        log::info!("Native GDB server listening on {host}:{port}, waiting for connection...");
+        let address = listener.local_addr().map_err(|error| describe_socket_error(&error))?;
+        log::info!("Native GDB server listening on {address}, waiting for connection...");
         let (client, address) = listener.accept().map_err(|error| describe_socket_error(&error))?;
         log::info!("GDB client connected from {address}");
         // A small reply must not wait for the acknowledgement of the last one.
@@ -743,12 +723,9 @@ impl GdbServer {
             breakpoints: RefCell::default(),
             resume_pc: Cell::default(),
             registers: make_registers(emu.is_x64()),
-            range_conditions: RefCell::default(),
             step_range: Cell::default(),
-            caught_apis: RefCell::default(),
             caught_syscalls: RefCell::default(),
             reported_call: Cell::default(),
-            new_code: RefCell::default(),
         });
 
         emu.next_hook_id += 1;
@@ -872,8 +849,8 @@ impl GdbServer {
                 if self.connection.flush().is_err() {
                     return DETACH;
                 }
-                if !payload.starts_with(b"vCont;r") && self.target.step_range.take().is_some() {
-                    emu.emu_eng.set_code_ranges(Vec::new());
+                if !payload.starts_with(b"vCont;r") {
+                    self.end_range_step(emu);
                 }
                 if !action.detach && !action.kill {
                     // The target runs from now, so that a Ctrl-C before `begin_run` gives a pending interrupt and not a
@@ -923,25 +900,11 @@ impl GdbServer {
     /// Stop the target at an exit of the engine that the client asked for. Return `false` if it does not stop.
     pub fn stop_at_engine_exit(&self, emu: &mut WindowsEmulator, exit: &EngineExit) -> bool {
         let reason = match *exit {
-            EngineExit::EnteredRange { address } if self.target.step_range.get().is_some() => {
+            EngineExit::EnteredRange { address } => {
                 // If the address is an API, this is the stop for its call.
                 self.target.reported_call.set(Some(address));
                 StopReason::new("step")
             }
-            EngineExit::EnteredRange { address } => {
-                let conditions = self.target.range_conditions.borrow();
-                let ranges = emu.emu_eng.code_ranges();
-                let range = ranges.iter().find(|(range, _)| range.begin <= address && address <= range.end);
-                let begin = range.map(|(range, _)| range.begin);
-                if !begin
-                    .and_then(|begin| conditions.get(&begin))
-                    .is_none_or(|conditions| self.target.is_met(emu, conditions))
-                {
-                    return false;
-                }
-                StopReason::at("entered", address)
-            }
-            EngineExit::NewCode { address } => StopReason::at("newcode", address),
             EngineExit::Syscall | EngineExit::Sysenter => {
                 let number = emu.emu_eng.reg_read(arch::X86_REG_EAX).unwrap_or_default();
                 let is_caught = self
@@ -961,24 +924,12 @@ impl GdbServer {
         true
     }
 
-    /// Stop the target at the call of an API that the client catches. Return `false` if it does not stop.
-    pub fn stop_at_api(&self, emu: &WindowsEmulator, dll: &str, name: &str, address: u64) -> bool {
-        let is_caught = self.target.caught_apis.borrow().as_ref().is_some_and(|names| {
-            let name = name.to_lowercase();
-            names.is_empty()
-                || names.contains(&name)
-                || names.contains(&format!("{dll}.{name}").to_lowercase())
-        });
-        let is_stepping = self.target.step_range.get().is_some();
-        if !self.report_call(address, is_caught || is_stepping) {
+    /// Stop the target at the call of an API that leaves the range of a step. Return `false` if it does not stop.
+    pub fn stop_at_api(&self, address: u64) -> bool {
+        if !self.report_call(address, self.target.step_range.get().is_some()) {
             return false;
         }
-        if !is_caught {
-            self.request_stop(StopReason::new("step"));
-            return true;
-        }
-        let detail = Some(format!("{dll}.{name},{:x}", emu.emu_eng.instruction_count()));
-        self.request_stop(StopReason { detail, ..StopReason::at("api", address) });
+        self.request_stop(StopReason::new("step"));
         true
     }
 
@@ -1073,34 +1024,12 @@ impl GdbServer {
                 OK
             }
             _ if payload.starts_with(b"QCatchSyscalls:") => {
-                let caught = parse_catch(&payload[15..], parse_hex);
+                let caught = parse_catch(&payload[15..]);
                 return self.reply_result(caught.map(|caught| {
                     self.target.caught_syscalls.replace(caught);
                     OK.to_vec()
                 }));
             }
-            _ if payload.starts_with(b"QSpeakeasy.CatchApi:") => {
-                let parse_name = |name: &[u8]| Some(String::from_utf8_lossy(name).to_lowercase());
-                let caught = parse_catch(&payload[20..], parse_name);
-                return self.reply_result(caught.map(|caught| {
-                    self.target.caught_apis.replace(caught);
-                    OK.to_vec()
-                }));
-            }
-            _ if payload.starts_with(b"QSpeakeasy.CodeRanges:") => {
-                return self.reply_result(self.set_code_ranges(emu, &payload[22..]));
-            }
-            b"qSpeakeasy.CodeRanges" => return self.reply_result(Some(render_code_ranges(emu))),
-            _ if payload.starts_with(b"QSpeakeasy.NewCode:") => {
-                let mode = &payload[19..];
-                if [&b"off"[..], b"record", b"stop"].contains(&mode) {
-                    emu.emu_eng.track_new_code(mode != b"off", mode == b"stop");
-                    OK
-                } else {
-                    b"E01"
-                }
-            }
-            b"qSpeakeasy.NewCode" => return self.reply_result(Some(self.take_new_code(emu))),
             [b'H', operation, thread @ ..] => {
                 get_status(b"gc".contains(operation) && [b"0", b"1", &b"-1"[..]].contains(&thread))
             }
@@ -1148,7 +1077,10 @@ impl GdbServer {
                 Some((parse_hex(begin)?, parse_hex(end)?)).filter(|(begin, end)| begin <= end)
             });
             let Some((begin, end)) = range else { return self.reply_result(None) };
-            if begin == end {
+            let pc = emu.get_pc();
+            let is_inside = begin <= pc && pc < end;
+            if begin == end || !is_inside && !emu.is_emulator_code(pc) {
+                self.end_range_step(emu);
                 return Some(ResumeAction { step: true, ..Default::default() });
             }
             self.step_in_range(emu, begin, end);
@@ -1177,7 +1109,12 @@ impl GdbServer {
         }
         ranges.push(CodeRange { begin: end, end: u64::MAX, group: 1, is_stop: true });
         emu.emu_eng.set_code_ranges(ranges);
-        self.target.range_conditions.borrow_mut().clear();
+    }
+
+    fn end_range_step(&self, emu: &mut WindowsEmulator) {
+        if self.target.step_range.take().is_some() {
+            emu.emu_eng.set_code_ranges(Vec::new());
+        }
     }
 
     /// Set or remove a breakpoint or a watchpoint. An unknown type gives an empty reply.
@@ -1205,45 +1142,6 @@ impl GdbServer {
             (payload[0] == b'Z').then_some(conditions),
         );
         Some(b"OK".to_vec())
-    }
-
-    /// Set the code ranges: `<mode>,<begin>,<size>` for each, with a `;` between them. The mode is `s` for a range whose
-    /// entries stop the target, and `r` for one that only records them. The number of a group can follow the mode. The
-    /// target enters a range when it comes from another group. A range without a number is a group of its own. A condition
-    /// can follow, as in a `Z` packet.
-    fn set_code_ranges(&self, emu: &mut WindowsEmulator, text: &[u8]) -> Option<Vec<u8>> {
-        let mut ranges: Vec<CodeRange> = Vec::new();
-        let mut range_conditions: HashMap<u64, Conditions> = HashMap::new();
-        for item in text.split(|byte| *byte == b';').filter(|item| !item.is_empty()) {
-            if item.starts_with(b"X") {
-                range_conditions.entry(ranges.last()?.begin).or_default().push(parse_condition(item)?);
-                continue;
-            }
-            let (mode, range) = split_once(item, b',')?;
-            let (begin, size) = parse_range(range).filter(|(_, size)| *size > 0)?;
-            let end = begin.checked_add(size as u64 - 1)?;
-            let (kind, group) = mode.split_at_checked(1)?;
-            let group = if group.is_empty() { begin } else { parse_hex(group)? };
-            ranges.push(CodeRange { begin, end, group, is_stop: kind == b"s" });
-        }
-        ranges.sort_unstable_by_key(|range| range.begin);
-        if ranges.windows(2).any(|pair| pair[1].begin <= pair[0].end) {
-            return None;
-        }
-        emu.emu_eng.set_code_ranges(ranges);
-        self.target.range_conditions.replace(range_conditions);
-        Some(b"OK".to_vec())
-    }
-
-    /// Get the oldest records of new code. The reply starts with `m` if there are more, and with `l` if not.
-    fn take_new_code(&self, emu: &mut WindowsEmulator) -> Vec<u8> {
-        const MAX_ENTRIES: usize = 1000;
-        let mut entries = self.target.new_code.borrow_mut();
-        entries.extend(emu.emu_eng.drain_new_code());
-        let size = entries.len().min(MAX_ENTRIES);
-        let first: Vec<String> = entries.drain(..size).map(|entry| render_entry(&entry)).collect();
-        let marker = if entries.is_empty() { 'l' } else { 'm' };
-        format!("{marker}{}", first.join(";")).into_bytes()
     }
 
     // Registers and memory
@@ -1372,13 +1270,9 @@ impl GdbServer {
             _ if ["swbreak", "hwbreak"].contains(&reason.kind) => {
                 reply.push_str(&format!("{}:;", reason.kind))
             }
-            Some(address) if ["entered", "newcode", "syscall_entry"].contains(&reason.kind) => {
-                reply.push_str(&format!("{}:{address:x};", reason.kind));
+            Some(address) if is_watch(reason) || reason.kind == "syscall_entry" => {
+                reply.push_str(&format!("{}:{address:x};", reason.kind))
             }
-            Some(_) if let Some(detail) = &reason.detail => {
-                reply.push_str(&format!("{}:{detail};", reason.kind));
-            }
-            Some(address) if is_watch(reason) => reply.push_str(&format!("{}:{address:x};", reason.kind)),
             _ => {}
         }
         // A library change is a flag and not a stop kind. So one stop reply can report it with another stop reason, and one
@@ -1397,35 +1291,14 @@ fn parse_condition(text: &[u8]) -> Option<Vec<u8>> {
     decode_hex(code).filter(|code| parse_hex(size) == Some(code.len() as u64))
 }
 
-/// Parse `0`, or `1` with a list of items that each start with `;`. The result is `Some(None)` for `0`.
-fn parse_catch<T: std::hash::Hash + Eq>(
-    text: &[u8],
-    parse: impl Fn(&[u8]) -> Option<T>,
-) -> Option<Option<HashSet<T>>> {
+/// Parse `0`, or `1` with a list of numbers that each start with `;`. The result is `Some(None)` for `0`.
+fn parse_catch(text: &[u8]) -> Option<Option<HashSet<u64>>> {
     let mut items = text.split(|byte| *byte == b';');
     match items.next()? {
         b"0" => Some(None),
-        b"1" => items.map(parse).collect::<Option<_>>().map(Some),
+        b"1" => items.map(parse_hex).collect::<Option<_>>().map(Some),
         _ => None,
     }
-}
-
-/// Render the address, the previous instruction and the instruction count of an entry.
-fn render_entry(entry: &CodeEntry) -> String {
-    format!("{:x},{:x},{:x}", entry.address, entry.from.unwrap_or(0), entry.time)
-}
-
-/// Render the entries of each code range, in the order of the addresses, with a `;` between the ranges. The entries from
-/// one group are the group, the number of entries and the last entry, with a `/` between the groups.
-fn render_code_ranges(emu: &WindowsEmulator) -> Vec<u8> {
-    let render_group = |entries: &RangeEntries| {
-        let source = entries.source.map(|source| format!("{source:x}")).unwrap_or_default();
-        format!("{source},{:x},{}", entries.count, render_entry(&entries.last))
-    };
-    let render = |(_, groups): &(CodeRange, Vec<RangeEntries>)| {
-        groups.iter().map(render_group).collect::<Vec<_>>().join("/")
-    };
-    emu.emu_eng.code_ranges().iter().map(render).collect::<Vec<_>>().join(";").into_bytes()
 }
 
 /// Get the value of a register as hex text.

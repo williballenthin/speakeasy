@@ -87,7 +87,7 @@ struct Args {
     /// Address on which the GDB server listens
     #[arg(long, value_name = "HOST", default_value = "127.0.0.1")]
     gdb_host: String,
-    /// Port on which the GDB server listens
+    /// Port on which the GDB server listens, or 0 for a free port, which the log gives
     #[arg(long, value_name = "PORT", default_value = "1234")]
     gdb_port: u16,
     /// Map a host path into the emulated file system (host_path:guest_path). Can be given more than once.

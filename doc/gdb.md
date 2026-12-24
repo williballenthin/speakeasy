@@ -162,28 +162,24 @@ The server implements the all-stop RSP subset that GDB and IDA use:
 | Registers | `g`, `G`, `p`, `P` |
 | Memory | `m`, `M`, `x`, `X` |
 | Breakpoints | `Z0`/`z0`, `Z1`/`z1` and the read, write and access watchpoints (`Z2` to `Z4`) |
-| Execution | `c`, `s`, `C`, `S` (the server ignores the signal), `vCont`, asynchronous Ctrl-C, `?`, `swbreak`/`hwbreak`/watchpoint/`library` stop replies with the pc, the stack pointer and the frame pointer |
+| Execution | `c`, `s`, `C`, `S` (the server ignores the signal), `vCont` with range steps, `QCatchSyscalls`, `QPassSignals`, asynchronous Ctrl-C, `?`, `swbreak`/`hwbreak`/watchpoint/`library` stop replies with the pc, the stack pointer and the frame pointer |
 | Lifecycle | `D`, `k`, `vKill`, a final `T05` stop before exit and `Wxx` exit replies |
 
 A `Z0` or `Z1` breakpoint of kind 0 stops at one instruction, as a breakpoint of kind 1 does. IDA sends kind 0 for a breakpoint that a script adds with size 0, for example `add_bpt(ea, 0, BPT_EXEC)`. A `Z1` breakpoint of a larger kind stops at each instruction in that range of addresses.
 
 The server sends an empty reply to an optional packet that it does not support, as RSP requires. The server does not implement non-stop mode, multiprocess mode, reverse execution or remote file I/O.
 
-## Packets for tools that drive the emulator
+## Packets for programs that drive the emulator
 
-The server has more packets, for a program that uses it to find something in a run, for example the original entry point of a packed file. They keep the decision "stop or continue" in the emulator, because a stop that goes to the client costs about 30 µs in the Rust version and several hundred µs in Python. The names that start with `QSpeakeasy` are experimental and can change.
+A program can use the server to find something in a run, for example the first instruction that runs in a section. Each stop that goes to the client costs about 30 µs in the Rust version and several hundred µs in Python, so the packets of this section keep the decision "stop or continue" in the emulator. All of them are packets of GDB.
 
-`vCont;r<begin>,<end>` runs the target until the pc leaves the range, as the range stepping of GDB does. The code in the range runs at its usual speed. An API call leaves the range, so the target stops at the entry of the API. When the client continues with the same range, the API runs, and the target goes on in the range. With the range of a section, the target stops at each API call and at each jump into another section. A `Z1` breakpoint whose kind is the length of a range stops at the first instruction that runs in it.
+`--gdb-port 0` lets the system choose a free port. The log line "Native GDB server listening on" on stderr gives the address and the port.
 
-A condition can follow a breakpoint, as GDB sends it: `Z1,<address>,<kind>;X<length>,<bytecode>`. The server evaluates the [agent bytecode](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Agent-Expressions.html) at each hit and stops only if a condition is true or fails. The trace state variable 1 is the number of instructions that ran, and variable 2 is the address of the instruction before the current one. Python Speakeasy does not count instructions here: variable 1 is the time of the last event, and variable 2 is 0.
+`vCont;r<begin>,<end>` runs the target until the pc leaves the range, as the range stepping of GDB does. The code in the range runs at its usual speed. An API call leaves the range, so the target stops at the entry of the API. When the client continues with the same range, the API runs, and the target goes on in the range. With the range of a section, the target stops at each API call and at each jump into another section. If the pc is outside the range in the code of the guest, the target runs one instruction. In Python Speakeasy, a range that starts and ends at the start of a page is faster than another range.
 
-`QSpeakeasy.CodeRanges:<range>;<range>...` replaces the list of code ranges. A range is `<mode>[<group>],<address>,<size>`, with numbers in hex, and a condition can follow it. The mode `s` stops the target when it comes from a range of another group, and `r` only records such an entry. A range without a group is a group of its own. Code outside all ranges does not count, so the return from an API is no entry. The stop reply has `entered:<address>;`. The program runs at its usual speed in each range, so a range on a whole section has the effect of a removed execute permission. In Python Speakeasy, the ranges and the range of `vCont;r` extend to whole pages.
+A `Z1` breakpoint whose kind is the length of a range stops at the first instruction that runs in it. A condition can follow a breakpoint, as GDB sends it: `Z1,<address>,<kind>;X<length>,<bytecode>`. The server evaluates the [agent bytecode](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Agent-Expressions.html) at each hit and stops only if a condition is true or fails. It does not have trace state variables, so a condition that reads one stops the target.
 
-`qSpeakeasy.CodeRanges` gives the entries of each range, in the order of the addresses, with a `;` between the ranges and a `/` between the groups that the entries came from: `<group>,<count>,<address>,<from>,<time>`. The last three values are for the last entry: its first instruction, the instruction before it, and the number of instructions that ran. In Python Speakeasy, `<from>` is 0, and the time counts events.
-
-`QSpeakeasy.NewCode:<off|record|stop>` finds code that the program wrote. When the target is about to run code whose bytes differ from the bytes that the page had before, the server records the entry, or stops the target with `newcode:<address>;`. There is one entry for each page and change. `qSpeakeasy.NewCode` gives and clears the entries as `<address>,<from>,<time>` with a `;` between them. A write that puts back the same bytes is no change.
-
-`QSpeakeasy.CatchApi:1` stops the target at each API call before its handler runs, with `api:<dll>.<name>,<time>;`. The names of APIs can follow, for example `QSpeakeasy.CatchApi:1;GetProcAddress;kernel32.VirtualAlloc`. When the client continues, the handler runs. A client that sets the registers and the pc as after a return replaces the call. `QSpeakeasy.CatchApi:0` ends this. `QCatchSyscalls` does the same for the instructions `syscall` and `sysenter`, with the number of the system call in `syscall_entry`.
+`QCatchSyscalls:1` stops the target at the instructions `syscall` and `sysenter`, with the number of the system call in `syscall_entry`. The numbers of the system calls to catch can follow.
 
 `QPassSignals:b` passes the faults to the target. The target then runs as it does without a debugger: the emulator handles each fault, and also runs code in memory without execute permission. When a fault ends the last run, the final stop is `T0b`, and `X0b` follows it.
 

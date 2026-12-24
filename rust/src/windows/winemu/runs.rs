@@ -56,8 +56,6 @@ pub struct StopReason {
     pub signal: u8,
     pub kind: &'static str,
     pub address: Option<u64>,
-    /// More about the stop, for example the name of the API.
-    pub detail: Option<String>,
 }
 
 impl StopReason {
@@ -72,7 +70,7 @@ impl StopReason {
 
 impl Default for StopReason {
     fn default() -> Self {
-        Self { signal: 5, kind: "", address: None, detail: None }
+        Self { signal: 5, kind: "", address: None }
     }
 }
 
@@ -888,7 +886,7 @@ impl WindowsEmulator {
             debugger.request_stop(StopReason::at("unsupported_api", address));
             return Ok(false);
         }
-        if debugger.is_some_and(|debugger| debugger.stop_at_api(self, &dll, &name, address)) {
+        if debugger.is_some_and(|debugger| debugger.stop_at_api(address)) {
             self.set_pc(address);
             return Ok(false);
         }
