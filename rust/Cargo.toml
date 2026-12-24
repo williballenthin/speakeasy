@@ -3,7 +3,7 @@ members = ["macros"]
 
 [package]
 name = "speakeasy"
-version = "2.0.0"
+version = "2.2.0"
 description = "Speakeasy: a Windows kernel and user mode emulator"
 license = "MIT"
 publish = false
@@ -60,6 +60,7 @@ unicode-width = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+lzma-rs = "0.3"
 sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
 serde-xml-rs = "0.8"
 
@@ -74,6 +75,13 @@ serde-xml-rs = "0.8"
 sleigh-runtime = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints.clippy]
+enum_variant_names = "allow"
+manual_checked_ops = "allow"
+module_inception = "allow"
+should_implement_trait = "allow"
+type_complexity = "allow"
 
 [profile.release]
 debug = 1

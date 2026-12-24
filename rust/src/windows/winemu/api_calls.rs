@@ -466,7 +466,9 @@ impl WindowsEmulator {
     ) -> Result<ApiOutcome> {
         let result = catch_unwind(AssertUnwindSafe(|| match hook.function {
             HandlerFunction::Direct(function) => function(self, argv, ctx),
-            HandlerFunction::Coroutine(function) => Ok(HandlerResult::Call(HandlerFunctionCall::new(function, argv, ctx))),
+            HandlerFunction::Coroutine(function) => {
+                Ok(HandlerResult::Call(HandlerFunctionCall::new(function, argv, ctx)))
+            }
         }));
         let result = result.unwrap_or_else(|panic| Err(EmuError::Api(get_panic_text(&*panic))))?;
         Ok(match result {

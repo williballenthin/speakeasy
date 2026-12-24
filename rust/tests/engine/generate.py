@@ -225,7 +225,8 @@ class Machine:
             "changes": changes,
             "events": self.log,
             "count": self.count,
-            "accesses": self.accesses,
+            # The hook still adds to the list when the next case sets a segment register.
+            "accesses": list(self.accesses),
         }
 
 
@@ -617,7 +618,8 @@ def main():
     if not args.programs:
         forms = itertools.chain(get_extension_forms(), get_opcode_forms(), forms)
     forms = ((b, i) for b, i in forms if not is_vex(i))
-    if not args.programs:
+    if not args.programs and not args.sample:
+        # The VEX forms are too many for a small file. `tests/vm.rs` compares them with their SSE forms.
         forms = itertools.chain(forms, get_vex_forms())
     header = {"memory": machines[32].pristine.hex()}
     header |= {"selectors": {bits: machine.selectors for bits, machine in machines.items()}}

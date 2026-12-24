@@ -103,7 +103,7 @@ impl ZipWriter {
 fn get_dos_time(time: &DateTime<Local>) -> (u16, u16) {
     let date = (time.year() - 1980).clamp(0, 127) as u32;
     (
-        (time.hour() << 11 | time.minute() << 5 | time.second() / 2) as u16,
+        (time.hour() << 11 | time.minute() << 5 | (time.second() / 2)) as u16,
         (date << 9 | time.month() << 5 | time.day()) as u16,
     )
 }

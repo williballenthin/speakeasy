@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub const CONTEXT_AMD64: u32 = 0x100000;
-pub const CONTEXT_i386: u32 = 0x10000;
+pub const CONTEXT_I386: u32 = 0x10000;
 pub const CONTEXT_CONTROL: u32 = 0x1;
 pub const CONTEXT_INTEGER: u32 = 0x2;
 pub const CONTEXT_SEGMENTS: u32 = 0x4;
@@ -27,7 +27,7 @@ pub const CONTEXT_EXTENDED_REGISTERS: u32 = 0x20;
 pub const CONTEXT_FULL_AMD64: u32 =
     CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 pub const CONTEXT_ALL_AMD64: u32 = CONTEXT_FULL_AMD64 | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS;
-pub const CONTEXT_FULL_I386: u32 = CONTEXT_i386 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+pub const CONTEXT_FULL_I386: u32 = CONTEXT_I386 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
 pub const CONTEXT_ALL_I386: u32 =
     CONTEXT_FULL_I386 | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS | CONTEXT_EXTENDED_REGISTERS;
 
@@ -129,7 +129,7 @@ macro_rules! copy_fields {
 
 /// Get whether `flags` select a section.
 pub fn has(flags: u32, section: u32) -> bool {
-    flags & (CONTEXT_AMD64 | CONTEXT_i386) != 0 && flags & section != 0
+    flags & (CONTEXT_AMD64 | CONTEXT_I386) != 0 && flags & section != 0
 }
 
 impl Context {

@@ -2,7 +2,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use crate::{
-    errors::Result, memmgr::MemMap, shared::Shared, windows::winemu::WindowsEmulator, winenv::api::api::ReturnValue,
+    errors::Result, memmgr::MemMap, shared::Shared, windows::winemu::WindowsEmulator,
+    winenv::api::api::ReturnValue,
 };
 
 // Memory protection types.
@@ -52,7 +53,8 @@ pub type ApiHookCallback =
 pub type CodeHookCallback = dyn FnMut(&mut WindowsEmulator, u64, u32) -> Result<()>;
 /// A memory hook gets the kind of the access, the address, the size and the value. A hook for invalid memory returns
 /// whether it made the access possible.
-pub type MemAccessHookCallback = dyn FnMut(&mut WindowsEmulator, MemAccessKind, u64, u32, u64) -> Result<bool>;
+pub type MemAccessHookCallback =
+    dyn FnMut(&mut WindowsEmulator, MemAccessKind, u64, u32, u64) -> Result<bool>;
 /// A map hook gets the base, the size, the tag, the permissions and the flags.
 pub type MemMapHookCallback = dyn FnMut(&mut WindowsEmulator, u64, u64, Option<&str>, u32, u32) -> Result<()>;
 pub type InterruptHookCallback = dyn FnMut(&mut WindowsEmulator, u32) -> Result<bool>;

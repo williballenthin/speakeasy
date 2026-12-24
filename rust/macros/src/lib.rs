@@ -109,7 +109,9 @@ pub fn api_handler(attribute: TokenStream, item: TokenStream) -> TokenStream {
                     Ok(name) => name,
                     Err(error) => return error.to_compile_error().into(),
                 };
-                data.push(quote!(crate::winenv::api::api::DataHook { name: #name, function: #handler::#ident }));
+                data.push(
+                    quote!(crate::winenv::api::api::DataHook { name: #name, function: #handler::#ident }),
+                );
             } else {
                 kept.push(attribute);
             }

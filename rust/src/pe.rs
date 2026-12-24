@@ -1529,10 +1529,8 @@ impl Pe {
                         unpack(data_size.max(12));
                     }
                 }
-                20 => {
-                    if !unpack(4) {
-                        return other_error("'NoneType' object has no attribute 'ExDllCharacteristics'");
-                    }
+                20 if !unpack(4) => {
+                    return other_error("'NoneType' object has no attribute 'ExDllCharacteristics'");
                 }
                 _ => {}
             }

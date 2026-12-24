@@ -1091,10 +1091,10 @@ impl WindowsEmulator {
 
     /// Get the saved CONTEXT of `thread`, or the CONTEXT of the CPU if `thread` is `None`.
     pub fn get_thread_context(&mut self, thread: Option<&Shared<Thread>>) -> Result<thread_context::Context> {
-        if let Some(thread) = thread {
-            if let Some(context) = &thread.borrow().ctx {
-                return Ok(context.clone());
-            }
+        if let Some(thread) = thread
+            && let Some(context) = &thread.borrow().ctx
+        {
+            return Ok(context.clone());
         }
         let is_amd64 = self.is_x64();
         let mut context = thread_context::Context::new(is_amd64);

@@ -175,7 +175,7 @@ fn to_bcd(value: Value, rounding: Rounding) -> u128 {
     for i in 0..9 {
         let pair = rest % 100;
         rest /= 100;
-        bits |= ((pair / 10 << 4 | pair % 10) as u128) << (8 * i);
+        bits |= ((((pair / 10) << 4) | (pair % 10)) as u128) << (8 * i);
     }
     bits
 }
@@ -442,7 +442,7 @@ impl Unit<'_> {
                 let value = match kind {
                     MemoryKind::F32 => F80::from_value(F32.unpack(operand as u32 as u64)),
                     MemoryKind::F64 => F80::from_value(F64.unpack(operand as u64)),
-                    MemoryKind::F80 => F80(operand & (1 << 80) - 1),
+                    MemoryKind::F80 => F80(operand & ((1 << 80) - 1)),
                     MemoryKind::Bcd => read_bcd(operand),
                     _ => F80::from_value(Value::from_i64(read_integer(operand, kind))),
                 };

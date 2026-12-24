@@ -1173,7 +1173,7 @@ impl EmuEngine {
     /// Get the address of the operand, which must be a multiple of `alignment`.
     fn get_aligned_address(&self, decoded: &Decoded, alignment: u64) -> Result<u64, EngineExit> {
         let address = self.get_operand_address(decoded);
-        if address % alignment == 0 { Ok(address) } else { Err(FAULT) }
+        if address.is_multiple_of(alignment) { Ok(address) } else { Err(FAULT) }
     }
 
     fn save_float_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {

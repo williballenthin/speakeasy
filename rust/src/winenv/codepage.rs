@@ -122,7 +122,7 @@ pub fn decode_utf16(data: &[u8]) -> String {
     let mut text = String::from_utf16_lossy(&units);
     // A high surrogate at the end and the half unit after it are one invalid sequence.
     let ends_in_surrogate = units.last().is_some_and(|unit| (0xD800..0xDC00).contains(unit));
-    if data.len() % 2 != 0 && !ends_in_surrogate {
+    if !data.len().is_multiple_of(2) && !ends_in_surrogate {
         text.push(char::REPLACEMENT_CHARACTER);
     }
     text

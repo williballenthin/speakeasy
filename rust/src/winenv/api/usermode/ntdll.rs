@@ -294,7 +294,7 @@ impl Ntdll {
 
         let &[DllPath, DllCharacteristics, DllName, DllHandle] = argv else { unreachable!() };
         let req_lib = api::read_unicode_string(emu, DllName)?;
-        let hmod = emu.load_library(&normalize_dll_name(&req_lib))?;
+        let hmod = emu.load_library(normalize_dll_name(&req_lib))?;
 
         let names: Vec<_> =
             FLAGS.iter().filter(|(bit, _)| DllCharacteristics & bit != 0).map(|(_, name)| *name).collect();

@@ -192,7 +192,7 @@ impl HandlerArgs {
             .0
             .borrow()
             .signature
-            .and_then(|signature| signature.params.iter().position(|param| &*param.name == name));
+            .and_then(|signature| signature.params.iter().position(|param| param.name == name));
         if index.is_none() {
             log::debug!("no argument named {name}");
         }

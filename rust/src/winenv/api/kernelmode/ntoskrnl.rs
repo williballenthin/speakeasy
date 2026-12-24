@@ -889,7 +889,7 @@ impl Ntoskrnl {
             }
             class::SystemTimeOfDayInformation => {
                 let mut tod = ntos::SYSTEM_TIMEOFDAY_INFORMATION::new(emu.ptr_size);
-                tod.BootTime = kernel32::get_boot_time(emu) as u64;
+                tod.BootTime = kernel32::get_boot_time(emu);
                 tod.CurrentTime = kernel32::get_system_time(emu)? as u64;
 
                 if SystemInformationLength > tod.sizeof() as u64 {

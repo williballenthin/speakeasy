@@ -434,7 +434,7 @@ impl F80 {
         let class = match self.exponent() {
             0 => return Value::normalized(sign, 1 - 0x3FFF, (significand as u128) << 64),
             0x7FFF if significand << 1 == 0 => Class::Infinity,
-            0x7FFF => Class::Nan { payload: significand & (1 << 63) - 1 },
+            0x7FFF => Class::Nan { payload: significand & ((1 << 63) - 1) },
             exponent => {
                 Class::Finite { exponent: exponent - 0x3FFF, significand: (significand as u128) << 64 }
             }

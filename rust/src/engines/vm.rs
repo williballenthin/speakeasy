@@ -1078,7 +1078,7 @@ impl Vm {
         let overlaps = |key: &EntryKey| {
             self.entries.get(key).is_some_and(|e| e.group.start <= end && begin < e.group.end)
         };
-        let mut keys: Vec<EntryKey> = if end - begin >> PAGE_SHIFT > self.entries_by_page.len() as u64 {
+        let mut keys: Vec<EntryKey> = if (end - begin) >> PAGE_SHIFT > self.entries_by_page.len() as u64 {
             self.entries.keys().copied().filter(overlaps).collect()
         } else {
             pages.filter_map(|p| self.entries_by_page.get(&p)).flatten().copied().filter(overlaps).collect()
@@ -1625,14 +1625,14 @@ fn collect_shadows(
                 address = op.inputs.first().as_u64();
                 written.clear();
             }
-            Op::Load(_) | Op::Store(_) | Op::IntDiv | Op::IntSignedDiv | Op::IntRem | Op::IntSignedRem => {
-                if !written.is_empty() {
-                    let copies = shadows.entry(address).or_default();
-                    for register in written.drain(..) {
-                        // The last shadow register is for the check of a division.
-                        if copies.len() < SHADOW_COUNT - 1 && !copies.iter().any(|(_, r)| *r == register) {
-                            copies.push((registers.shadows[copies.len()].truncate(register.size), register));
-                        }
+            Op::Load(_) | Op::Store(_) | Op::IntDiv | Op::IntSignedDiv | Op::IntRem | Op::IntSignedRem
+                if !written.is_empty() =>
+            {
+                let copies = shadows.entry(address).or_default();
+                for register in written.drain(..) {
+                    // The last shadow register is for the check of a division.
+                    if copies.len() < SHADOW_COUNT - 1 && !copies.iter().any(|(_, r)| *r == register) {
+                        copies.push((registers.shadows[copies.len()].truncate(register.size), register));
                     }
                 }
             }

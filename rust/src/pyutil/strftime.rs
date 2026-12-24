@@ -89,7 +89,7 @@ fn get_iso_week(time: &DateTime) -> (i64, i64) {
 fn get_year_day(time: &DateTime) -> i64 {
     const DAYS_BEFORE: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     let year = time.year();
-    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let is_leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let leap_day = i64::from(is_leap && time.month() > 2);
     DAYS_BEFORE[time.month() as usize - 1] + i64::from(time.day()) - 1 + leap_day
 }

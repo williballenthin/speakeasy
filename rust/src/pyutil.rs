@@ -2,8 +2,8 @@
 //!
 //! The report and the command line show the results of these functions, so they follow CPython 3.13 for each input,
 //! also for input that is not valid.
-mod bytes_io;
 pub mod argparse;
+mod bytes_io;
 pub mod datetime;
 pub mod fnmatch;
 pub mod format;
@@ -15,9 +15,9 @@ pub mod posixpath;
 pub mod repr;
 pub mod shlex;
 mod strftime;
-pub mod urllib;
 pub mod subprocess;
 pub mod textwrap;
+pub mod urllib;
 mod value;
 
 pub use bytes_io::{BytesIO, SEEK_CUR, SEEK_END, SEEK_SET};

@@ -135,8 +135,8 @@ pub fn encode_tables(document: &Value) -> Vec<u8> {
                     strings.get_value(declaration.get("ret"), "p"),
                     param_count,
                     params.len() as u32,
-                    is_set(&declaration["variadic"]) * FLAG_VARIADIC
-                        | is_set(&declaration["sle"]) * FLAG_SET_LAST_ERROR,
+                    (is_set(&declaration["variadic"]) * FLAG_VARIADIC)
+                        | (is_set(&declaration["sle"]) * FLAG_SET_LAST_ERROR),
                     strings.get_value(declaration.get("conv"), "stdcall"),
                     architectures.map_or(NO_STRING, |arch| strings.get(&join_architectures(arch))),
                     strings.get_optional(declaration.get("skip")),

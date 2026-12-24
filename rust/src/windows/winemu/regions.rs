@@ -426,7 +426,7 @@ impl WindowsEmulator {
         if has_accesses {
             for (address, is_write, count) in accesses {
                 let kind = if is_write { AccessKind::Write } else { AccessKind::Read };
-                self.count_accesses(run, kind, address, count as u64);
+                self.count_accesses(run, kind, address, count);
             }
         }
     }

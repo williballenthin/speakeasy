@@ -24,7 +24,11 @@ pub struct RegionProtection {
 ///
 /// Each boundary of a part of `protections` starts a region. The last part that contains a region gives its
 /// permissions. A part outside the map is an error.
-pub fn get_protection_regions(size: u64, perms: u32, protections: &[RegionProtection]) -> Result<Vec<RegionProtection>> {
+pub fn get_protection_regions(
+    size: u64,
+    perms: u32,
+    protections: &[RegionProtection],
+) -> Result<Vec<RegionProtection>> {
     let mut points = BTreeSet::from([0, size]);
     for part in protections {
         let end = part.offset.checked_add(part.size).filter(|end| *end <= size);
@@ -69,13 +73,35 @@ pub struct MemMap {
 }
 
 impl MemMap {
-    pub fn new(base: u64, size: u64, tag: Option<&str>, prot: Option<u32>, block_base: u64, block_size: u64) -> Self {
+    pub fn new(
+        base: u64,
+        size: u64,
+        tag: Option<&str>,
+        prot: Option<u32>,
+        block_base: u64,
+        block_size: u64,
+    ) -> Self {
         let tag = tag.map(|tag| {
             let suffix = format!(".0x{base:x}");
-            let tag = if tag.is_empty() || tag.contains(&suffix) { tag.to_owned() } else { format!("{tag}{suffix}") };
+            let tag = if tag.is_empty() || tag.contains(&suffix) {
+                tag.to_owned()
+            } else {
+                format!("{tag}{suffix}")
+            };
             tag.replace(['\\', '?', '[', ']', ':'], "_")
         });
-        Self { base, size, tag, prot, flags: 0, shared: false, free: false, process: None, block_base, block_size }
+        Self {
+            base,
+            size,
+            tag,
+            prot,
+            flags: 0,
+            shared: false,
+            free: false,
+            process: None,
+            block_base,
+            block_size,
+        }
     }
 
     /// Get whether the allocation contains an address.
@@ -216,7 +242,11 @@ impl WindowsEmulator {
     /// engine gets execute permission on these pages. `dep` is false for memory that must keep its protection, such as
     /// the synthetic modules.
     pub fn get_native_perms(&self, perms: u32, dep: bool) -> u32 {
-        if dep && !self.memory.dep_enabled && perms & PERM_MEM_READ != 0 { perms | PERM_MEM_EXEC } else { perms }
+        if dep && !self.memory.dep_enabled && perms & PERM_MEM_READ != 0 {
+            perms | PERM_MEM_EXEC
+        } else {
+            perms
+        }
     }
 
     /// Map memory and return its address.
@@ -309,7 +339,9 @@ impl WindowsEmulator {
 
     pub fn mem_read_into(&mut self, address: u64, buffer: &mut [u8]) -> Result<()> {
         let size = buffer.len();
-        self.emu_eng.mem_read_into(address, buffer).map_err(|_| memory_error(InvalidAccess::Read, address, size))
+        self.emu_eng
+            .mem_read_into(address, buffer)
+            .map_err(|_| memory_error(InvalidAccess::Read, address, size))
     }
 
     /// Read an array of bytes, for example for `u32::from_le_bytes`.
@@ -339,7 +371,9 @@ impl WindowsEmulator {
         if data.is_empty() {
             return Ok(());
         }
-        self.emu_eng.mem_write(address, data).map_err(|_| memory_error(InvalidAccess::Write, address, data.len()))
+        self.emu_eng
+            .mem_write(address, data)
+            .map_err(|_| memory_error(InvalidAccess::Write, address, data.len()))
     }
 
     /// Change the protection of a range. See `get_native_perms` for `dep`.
@@ -407,7 +441,8 @@ impl WindowsEmulator {
         let Some(index) = index else { return Ok(None) };
         let MemMap { base, size, tag, prot, .. } = self.memory.mem_reserves.remove(index).borrow().clone();
         let perms = prot.unwrap_or(PERM_MEM_RWX);
-        self.mem_map(size, MapOptions { base: Some(base), perms, tag: tag.as_deref(), ..Default::default() }).map(Some)
+        self.mem_map(size, MapOptions { base: Some(base), perms, tag: tag.as_deref(), ..Default::default() })
+            .map(Some)
     }
 
     /// Get the mapped regions of the engine.
@@ -426,7 +461,12 @@ impl WindowsEmulator {
     /// `alignment` is a power of two, the page size by default. `address` is the allocation base by default. The result
     /// is the base and the page-aligned size of the range, or `EmuError::OutOfMemory` if the range would cross the
     /// address limit.
-    pub fn find_valid_range(&self, size: u64, address: Option<u64>, alignment: Option<u64>) -> Result<(u64, u64)> {
+    pub fn find_valid_range(
+        &self,
+        size: u64,
+        address: Option<u64>,
+        alignment: Option<u64>,
+    ) -> Result<(u64, u64)> {
         let align_mask = alignment.unwrap_or(PAGE_SIZE) as u128 - 1;
         let align = |address: u128| (address + align_mask) & !align_mask;
         let address = address.unwrap_or(self.memory.alloc_base);
@@ -445,8 +485,11 @@ impl WindowsEmulator {
             .collect();
         reserves.sort_unstable();
         let mut reserves = reserves.into_iter().peekable();
-        let mut regions =
-            self.emu_eng.mem_regions(start).map(|region| (region.begin as u128, region.end as u128 + 1)).peekable();
+        let mut regions = self
+            .emu_eng
+            .mem_regions(start)
+            .map(|region| (region.begin as u128, region.end as u128 + 1))
+            .peekable();
         loop {
             let next = match (regions.peek(), reserves.peek()) {
                 (Some(region), Some(reserve)) if reserve < region => reserves.next(),

@@ -895,7 +895,7 @@ impl VectorInstruction {
             Sign(size) => signed(size, &|a, b| a * b.signum()),
             MultiplyLow(size) => unsigned(size, &|a, b| a.wrapping_mul(b)),
             MultiplyHigh(is_signed) => integers(2, is_signed, &|a, b| (a * b) >> 16),
-            MultiplyHighRounded => signed(2, &|a, b| ((a * b >> 14) + 1) >> 1),
+            MultiplyHighRounded => signed(2, &|a, b| (((a * b) >> 14) + 1) >> 1),
             MultiplyEven(is_signed) => build(
                 8,
                 (0..total / 8).map(|i| match is_signed {
