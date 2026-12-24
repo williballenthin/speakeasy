@@ -355,7 +355,7 @@ fn a_target_that_gets_the_signal_of_a_fault_runs_as_without_a_debugger() {
     // mov eax, [0]: the target stops only at its end.
     let mut target = Target::start_code("a100000000");
     target.client.insert("QPassSignals:b");
-    target.client.resume("c", "T05", "");
+    target.client.resume("c", "T0b", "");
     assert_eq!(target.client.query("c"), "X0b");
     assert_eq!(get_error_types(&target.wait()), [Some("invalid_read")]);
 }
@@ -608,4 +608,37 @@ fn a_client_can_run_or_replace_an_api_that_it_catches() {
     }
     let runs = target.finish();
     assert_eq!((runs[0].api_call_count, runs[0].return_value), (0, Some(42)));
+}
+
+#[test]
+fn a_range_step_stops_when_the_pc_leaves_the_range() {
+    // call f; ret; at 0x40, f: nop; ret
+    let mut code = "e83b000000c3".to_owned();
+    while code.len() < 0x80 {
+        code += "90";
+    }
+    code += "90c3";
+    let mut target = Target::start_code(&code);
+    let address = target.addresses[0];
+    let [main, function] =
+        [address, address + 0x40].map(|begin| format!("vCont;r{begin:x},{:x}:1", begin + 0x40));
+    for (resume, pc) in [(main, address + 0x40), (function, address + 5)] {
+        target.client.resume(&resume, "T05", "");
+        assert_eq!(target.client.read_register(EIP), pc);
+    }
+    target.finish();
+}
+
+#[test]
+fn a_range_step_stops_once_at_an_api_and_then_runs_it() {
+    let mut target = Target::start(&[], load_api_caller);
+    let [address, entry] = target.addresses[..] else { unreachable!() };
+    let resume = format!("vCont;r{address:x},{:x}", address + 0x40);
+    target.client.resume(&resume, "T05", "");
+    assert_eq!(target.client.read_register(EIP), entry);
+    let ret = address + 7;
+    target.client.insert(&format!("Z1,{ret:x},1"));
+    target.client.resume(&resume, "T05", "hwbreak:;");
+    assert_eq!((target.client.read_register(EIP), target.client.read_registers()[EAX]), (ret, 0x13579));
+    target.finish();
 }

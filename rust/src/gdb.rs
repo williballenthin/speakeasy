@@ -612,6 +612,8 @@ struct Target {
     caught_syscalls: RefCell<Option<HashSet<u64>>>,
     /// The address of the API or of the `syscall` instruction where the target stopped. The call runs at the next resume.
     reported_call: Cell<Option<u64>>,
+    /// The begin and the end of the range of the last `vCont;r`, while the target steps in it.
+    step_range: Cell<Option<(u64, u64)>>,
     /// The records of new code that the client did not read yet.
     new_code: RefCell<VecDeque<CodeEntry>>,
 }
@@ -742,6 +744,7 @@ impl GdbServer {
             resume_pc: Cell::default(),
             registers: make_registers(emu.is_x64()),
             range_conditions: RefCell::default(),
+            step_range: Cell::default(),
             caught_apis: RefCell::default(),
             caught_syscalls: RefCell::default(),
             reported_call: Cell::default(),
@@ -869,6 +872,9 @@ impl GdbServer {
                 if self.connection.flush().is_err() {
                     return DETACH;
                 }
+                if !payload.starts_with(b"vCont;r") && self.target.step_range.take().is_some() {
+                    emu.emu_eng.set_code_ranges(Vec::new());
+                }
                 if !action.detach && !action.kill {
                     // The target runs from now, so that a Ctrl-C before `begin_run` gives a pending interrupt and not a
                     // `?` command.
@@ -917,6 +923,11 @@ impl GdbServer {
     /// Stop the target at an exit of the engine that the client asked for. Return `false` if it does not stop.
     pub fn stop_at_engine_exit(&self, emu: &mut WindowsEmulator, exit: &EngineExit) -> bool {
         let reason = match *exit {
+            EngineExit::EnteredRange { address } if self.target.step_range.get().is_some() => {
+                // If the address is an API, this is the stop for its call.
+                self.target.reported_call.set(Some(address));
+                StopReason::new("step")
+            }
             EngineExit::EnteredRange { address } => {
                 let conditions = self.target.range_conditions.borrow();
                 let ranges = emu.emu_eng.code_ranges();
@@ -958,8 +969,13 @@ impl GdbServer {
                 || names.contains(&name)
                 || names.contains(&format!("{dll}.{name}").to_lowercase())
         });
-        if !self.report_call(address, is_caught) {
+        let is_stepping = self.target.step_range.get().is_some();
+        if !self.report_call(address, is_caught || is_stepping) {
             return false;
+        }
+        if !is_caught {
+            self.request_stop(StopReason::new("step"));
+            return true;
         }
         let detail = Some(format!("{dll}.{name},{:x}", emu.emu_eng.instruction_count()));
         self.request_stop(StopReason { detail, ..StopReason::at("api", address) });
@@ -1090,8 +1106,8 @@ impl GdbServer {
             }
             b"H" => b"E01",
             [b'T', ..] => get_status([b"0", b"1", &b"-1"[..]].contains(&rest)),
-            b"vCont?" => b"vCont;c;C;s;S",
-            _ if payload.starts_with(b"vCont;") => return self.handle_resume(&payload[6..]),
+            b"vCont?" => b"vCont;c;C;s;S;r",
+            _ if payload.starts_with(b"vCont;") => return self.handle_resume(emu, &payload[6..]),
             [b'c' | b's' | b'C' | b'S', ..] => {
                 // The emulator does not deliver signals, so the server ignores the signal of C and S.
                 let address = if b"cs".contains(&kind[0]) {
@@ -1125,7 +1141,19 @@ impl GdbServer {
         None
     }
 
-    fn handle_resume(&self, actions: &[u8]) -> CommandResult {
+    fn handle_resume(&self, emu: &mut WindowsEmulator, actions: &[u8]) -> CommandResult {
+        if let Some(range) = actions.strip_prefix(b"r") {
+            let range = range.split(|byte| *byte == b':').next().and_then(|range| {
+                let (begin, end) = split_once(range, b',')?;
+                Some((parse_hex(begin)?, parse_hex(end)?)).filter(|(begin, end)| begin <= end)
+            });
+            let Some((begin, end)) = range else { return self.reply_result(None) };
+            if begin == end {
+                return Some(ResumeAction { step: true, ..Default::default() });
+            }
+            self.step_in_range(emu, begin, end);
+            return Some(ResumeAction::default());
+        }
         let has_action = |kinds: &[u8]| {
             actions
                 .split(|byte| *byte == b';')
@@ -1136,6 +1164,20 @@ impl GdbServer {
             return self.reply_result(None);
         }
         Some(ResumeAction { step, ..Default::default() })
+    }
+
+    /// Stop the target when the pc leaves a range. A call of an API leaves it too.
+    fn step_in_range(&self, emu: &mut WindowsEmulator, begin: u64, end: u64) {
+        if self.target.step_range.replace(Some((begin, end))) == Some((begin, end)) {
+            return;
+        }
+        let mut ranges = vec![CodeRange { begin, end: end - 1, group: 0, is_stop: false }];
+        if begin > 0 {
+            ranges.insert(0, CodeRange { begin: 0, end: begin - 1, group: 1, is_stop: true });
+        }
+        ranges.push(CodeRange { begin: end, end: u64::MAX, group: 1, is_stop: true });
+        emu.emu_eng.set_code_ranges(ranges);
+        self.target.range_conditions.borrow_mut().clear();
     }
 
     /// Set or remove a breakpoint or a watchpoint. An unknown type gives an empty reply.

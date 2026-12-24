@@ -1153,7 +1153,11 @@ impl WindowsEmulator {
             } else {
                 // Stop once more while the memory is mapped, so that the client can read the final state before the exit
                 // reply.
-                let action = debugger.command_loop(self, Some(StopReason::new("exit")));
+                let mut reason = StopReason::new("exit");
+                if self.has_unreported_fault {
+                    reason.signal = GDB_SIGSEGV;
+                }
+                let action = debugger.command_loop(self, Some(reason));
                 if action.kill {
                     return Ok(true);
                 }
