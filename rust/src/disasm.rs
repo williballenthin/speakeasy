@@ -1,7 +1,7 @@
 //! The disassembler for x86 code.
 use zydis::{
-    BranchType, Decoder, Formatter, InstructionAttributes, InstructionCategory, InstructionEncoding, MachineMode, Mnemonic,
-    OutputBuffer, Register, VisibleOperands,
+    BranchType, Decoder, Formatter, InstructionAttributes, InstructionCategory, InstructionEncoding,
+    MachineMode, Mnemonic, OutputBuffer, Register, VisibleOperands,
     ffi::{DecodedOperand, DecodedOperandKind},
 };
 

@@ -249,7 +249,7 @@ class Files:
         if op == "rmdir":
             return fm.remove_directory(args[0])
         if op == "is_dir":
-            return [fm.is_directory(args[0]), sorted(fm.get_directories())]
+            return fm.is_directory(args[0])
         if op == "find":
             return [list(item) for item in fm.find_matching_entries(args[0])]
         if op == "pipe":

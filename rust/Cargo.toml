@@ -42,9 +42,7 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 num-bigint = "0.4"
 num-traits = "0.2"
 unicode-normalization = "0.1"
-# zlib, linked statically: the payloads of a report are the same bytes as from other programs that use zlib
-flate2 = { version = "1", default-features = false, features = ["zlib"] }
-libz-sys = { version = "1", default-features = false, features = ["static"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 rustc-hash = "2"
 base64 = "0.22"
 target-lexicon = "0.13"
@@ -63,6 +61,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 lzma-rs = "0.3"
 sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
 serde-xml-rs = "0.8"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
 # icicle's SLEIGH compiler, for the specifications in deps/sleigh-x86 (see src/engines/sleigh_compiler.rs)
@@ -73,7 +72,7 @@ pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea52
 serde = { version = "1", features = ["derive"] }
 serde-xml-rs = "0.8"
 sleigh-runtime = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
-flate2 = { version = "1", default-features = false, features = ["zlib"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [lints.clippy]

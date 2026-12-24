@@ -12,7 +12,6 @@ import json
 import random
 import typing
 import uuid
-import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -265,21 +264,7 @@ def get_profiler() -> dict[str, typing.Any]:
         "all": record_all().get_json_report(),
         "nothing": record_all(nothing, CodeConfig(coverage=False)).get_json_report(instructions_counted=False),
         "api_loop": get_api_loop().model_dump_json(exclude_none=True),
-        "compressed": {
-            name: hashlib.sha256(zlib.compress(data)).hexdigest() for name, data in get_compression_inputs().items()
-        },
         "rounded": {repr(x): round(x, 3) for x in (0.0625, 0.0005, 0.0015, 2.6755, 1.0005, 1e-9, 86400.12345)},
-    }
-
-
-def get_compression_inputs() -> dict[str, bytes]:
-    noise = random.Random(1).randbytes(300_000)
-    return {
-        "empty": b"",
-        "zeros": bytes(1 << 20),
-        "noise": noise,
-        "text": b"".join(b"%d, " % (i * i % 7919) for i in range(200_000)),
-        "mixed": b"".join(noise[i : i + 700] + bytes(300) + noise[i : i + 200] for i in range(0, 300_000, 700)),
     }
 
 

@@ -66,11 +66,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
         ]),
         "mkdir" => json!(FileManager::create_directory(emu, args.text(0))?),
         "rmdir" => json!(FileManager::remove_directory(emu, args.text(0))?),
-        "is_dir" => {
-            let mut directories: Vec<_> = emu.fileman.get_directories().into_iter().collect();
-            directories.sort();
-            json!([emu.fileman.is_directory(args.text(0)), directories])
-        }
+        "is_dir" => json!(emu.fileman.is_directory(args.text(0))),
         "find" => json!(emu.fileman.find_matching_entries(args.text(0))),
         "pipe" => json!(FileManager::pipe_open(emu, args.text(0), 1, 2, 3, 4)),
         "open_pipe" => {

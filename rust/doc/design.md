@@ -40,6 +40,8 @@ The instruction semantics come from the SLEIGH specification of Ghidra in `deps/
 
 `tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, accesses and exits.
 
+`tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. The order of the events must be the same. The instruction counts, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
+
 ## Known differences
 
 The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.

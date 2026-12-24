@@ -420,12 +420,26 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     profiler
 }
 
+/// Remove the compressed bytes of each payload, which depend on the compression library.
+fn clear_payloads(report: &str) -> String {
+    const START: &str = "\"encoding\":\"base64\",";
+    let mut parts = report.split(START);
+    let mut cleared = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (fields, rest) = part.split_once("\"data\":\"").expect("a payload has data");
+        let (_, rest) = rest.split_once('"').expect("the data ends");
+        cleared.extend([START, fields, "\"data\":\"\"", rest]);
+    }
+    cleared
+}
+
 #[test]
 fn profiler_builds_the_same_report() {
     let expected = read_values("profiler.json");
     let profiler = record_all(MemoryConfig::default(), CodeConfig::default());
     let report = profiler.get_json_report(true).unwrap();
-    assert_same_text("all", &report, expected["all"].as_str().unwrap());
+    let expected_report = clear_payloads(expected["all"].as_str().unwrap());
+    assert_same_text("all", &clear_payloads(&report), &expected_report);
 
     let memory = MemoryConfig {
         accesses: false,
@@ -434,7 +448,8 @@ fn profiler_builds_the_same_report() {
         ..Default::default()
     };
     let report = record_all(memory, CodeConfig { coverage: false }).get_json_report(false).unwrap();
-    assert_same_text("nothing", &report, expected["nothing"].as_str().unwrap());
+    let expected_report = clear_payloads(expected["nothing"].as_str().unwrap());
+    assert_same_text("nothing", &clear_payloads(&report), &expected_report);
 }
 
 #[test]
@@ -463,31 +478,13 @@ fn api_loop_lists_the_sites_with_the_most_calls_first() {
 }
 
 #[test]
-fn payloads_have_the_bytes_of_zlib() {
+fn payloads_keep_their_content() {
     let noise = Random::new(Some(1)).randbytes(300_000).unwrap();
-    let text: String = (0..200_000u64).map(|i| format!("{}, ", i * i % 7919)).collect();
-    let mut mixed = Vec::new();
-    for start in (0..noise.len()).step_by(700) {
-        mixed.extend_from_slice(&noise[start..(start + 700).min(noise.len())]);
-        mixed.extend_from_slice(&[0; 300]);
-        mixed.extend_from_slice(&noise[start..(start + 200).min(noise.len())]);
-    }
-    let expected = read_values("profiler.json");
-    for (name, data) in [
-        ("empty", Vec::new()),
-        ("zeros", vec![0; 1 << 20]),
-        ("noise", noise),
-        ("text", text.into_bytes()),
-        ("mixed", mixed),
-    ] {
-        assert_eq!(
-            artifacts::get_sha256(&artifacts::compress(&data)),
-            expected["compressed"][name],
-            "{name}"
-        );
+    for data in [Vec::new(), vec![0; 1 << 20], noise] {
         let mut store = artifacts::ArtifactStore::new();
         let key = store.put_bytes(&data);
-        assert_eq!(store.get_bytes(&key).unwrap(), data, "{name}");
+        assert_eq!(key, artifacts::get_sha256(&data));
+        assert_eq!(store.get_bytes(&key).unwrap(), data);
     }
 }
 

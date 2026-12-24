@@ -84,7 +84,7 @@ fn to_hex(digest: &[u8]) -> String {
     digest.iter().flat_map(|byte| [byte >> 4, byte & 0xF]).map(|n| digits[n as usize] as char).collect()
 }
 
-/// Compress the data that `chunks` make together to a zlib stream with the default level of zlib.
+/// Compress the data that `chunks` make together to a zlib stream.
 fn compress<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     for chunk in chunks {

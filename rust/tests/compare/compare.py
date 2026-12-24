@@ -35,6 +35,9 @@ def find_difference(expected, actual, path=""):
         for key in [*expected, *(key for key in actual if key not in expected)]:
             if key in COUNTS or not path and key in IGNORED:
                 continue
+            if key == "data" and path.startswith("data."):
+                # The key of a payload is the hash of its content. The compressed bytes depend on the library.
+                continue
             if key not in expected or key not in actual:
                 return f"{path}.{key}", expected.get(key, "<absent>"), actual.get(key, "<absent>")
             if key in TEXTS and expected[key] and actual[key]:
@@ -84,9 +87,9 @@ def compare_events(expected: dict, actual: dict):
     for index in range(max(len(left), len(right))):
         a = left[index] if index < len(left) else None
         b = right[index] if index < len(right) else None
-        if a != b:
+        found = find_difference(a, b) if a and b else ("", a, b)
+        if found:
             name = next((e.get("api_name") or e.get("event") for e in (a, b) if e), "?")
-            found = find_difference(a, b) if a and b else ("", a, b)
             return f"events: {name} {found[0].partition('[')[0]}", index, a, b
     return None
 

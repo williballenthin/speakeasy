@@ -1387,7 +1387,8 @@ impl Ntoskrnl {
     fn PsGetProcessPeb(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u64> {
         let &[Process] = argv else { unreachable!() };
         match emu.get_object_from_addr(Process) {
-            Some(Object::Process(process)) => emu.get_process_peb(&process),
+            Some(Object::Process(process)) if emu.is_kernel_mode => emu.get_process_peb(&process),
+            Some(Object::Process(process)) => Ok(process.borrow().peb.address),
             _ => Err(missing_attribute("peb_ldr_data")),
         }
     }

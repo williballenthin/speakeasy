@@ -6,7 +6,7 @@ The result is one program file. The CPU specifications, the export lists, the AP
 
 ## Build
 
-A build needs a stable Rust toolchain (edition 2024) and a C compiler, and CMake, because Zydis and zlib are C code. The API signature databases come from two submodules of this repository. Generate them once, from the root of the repository:
+A build needs a stable Rust toolchain (edition 2024), a C compiler and CMake, because Zydis is C code. The API signature databases come from two submodules of this repository. Generate them once, from the root of the repository:
 
 ```console
 $ git submodule update --init --depth 1 deps/win32json deps/phnt

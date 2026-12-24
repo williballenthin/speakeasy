@@ -46,7 +46,7 @@ REGISTERS = {
 
 class Session:
     def __init__(self, scenario):
-        self.se = Speakeasy(config=scenario.get("config") or {})
+        self.se = Speakeasy(config=scenario.get("config") or {}, auto_mount=False)
         module = self.se.load_module(scenario["sample"])
         self.emu = self.se.emu
         self.is_user = hasattr(self.emu, "load_container")
@@ -121,6 +121,9 @@ class Session:
             emu._active_api_frame = previous
         return value, args
 
+    def set_return_value(self, value):
+        self.emu.reg_write(e_arch.AMD64_REG_RAX if self.emu.get_ptr_size() == 8 else e_arch.X86_REG_EAX, value)
+
     def resume(self, value):
         emu = self.emu
         if emu.curr_run.error is not None:
@@ -130,7 +133,7 @@ class Session:
         frame = next(reversed(emu.curr_run.guest_callbacks), None)
         if frame is None or frame.handler is None:
             return "no coroutine handler waits"
-        emu.reg_write(e_arch.AMD64_REG_RAX if emu.get_ptr_size() == 8 else e_arch.X86_REG_EAX, value)
+        self.set_return_value(value)
         guest_callbacks.resume(emu, frame)
         return {
             "resume": value,
@@ -157,6 +160,7 @@ class Session:
             address = self.emu.mem_map(len(data), 0x20000000, tag="test")
             self.emu.mem_write(address, data)
             self.names[step[1]] = address
+            self.contents[step[1]] = step[2]
             self.blocks.append((step[1], address, len(data)))
             return None
         if kind == "write_ptr":
@@ -186,6 +190,8 @@ class Session:
             self.names[step[1]] = 0
             return {"call": step[2], "error": True, "exception": repr(error)}
         value = None if value is None or isinstance(value, guest_callbacks.Resume) else value & self.mask
+        if value is not None:
+            self.set_return_value(value)
         self.names[step[1]] = value or 0
         return {
             "call": step[2],

@@ -1,9 +1,9 @@
 //! The events that stop the CPU engine: memory faults, interrupts, privileged and invalid instructions, and hooks.
 use crate::{
-    disasm::DecodedInstruction,
     common::{
         HookId, HookKind, InstructionCallback, InvalidAccess, MemAccessKind, PERM_MEM_EXEC, PERM_MEM_RW,
     },
+    disasm::DecodedInstruction,
     engines::icicle_eng::EngineExit,
     errors::{EmuError, Result},
     memmgr::PAGE_SIZE,
