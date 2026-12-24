@@ -268,6 +268,45 @@ fn a_stop_that_the_client_adds_after_the_code_ran_works() {
 }
 
 #[test]
+fn an_interrupt_directly_after_a_resume_stops_the_target() {
+    // jmp $
+    let mut target = Target::start_code("ebfe");
+    for _ in 0..50 {
+        target.client.0.write_all(b"$c#63\x03").unwrap();
+        assert!(target.client.receive().starts_with("T02"));
+    }
+}
+
+#[test]
+fn a_stop_reply_gives_the_pc_and_the_stack_pointer() {
+    // push eax; nop; ret
+    let mut target = Target::start_code("5090c3");
+    let nop = target.addresses[0] + 1;
+    let esp = target.client.read_register(ESP) - 4;
+    target.client.insert(&format!("Z0,{nop:x},1"));
+    let stop = target.client.resume("c", "T05", "swbreak:;");
+    for (index, value) in [(ESP, esp), (EIP, nop)] {
+        let value = (value as u32).swap_bytes();
+        assert!(stop.contains(&format!(";{index:02x}:{value:08x};")), "{stop}");
+    }
+}
+
+#[test]
+fn a_binary_read_gives_the_escaped_bytes_of_the_memory() {
+    // jmp $ and the four bytes that a packet must escape
+    let mut target = Target::start_code("ebfe23247d2a41");
+    let address = target.addresses[0] + 2;
+    target.client.0.write_all(format!("$x{address:x},5#00").as_bytes()).unwrap();
+    assert_eq!(target.client.read_byte(), b'-');
+    target.client.send(&format!("x{address:x},5"));
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"A#") {
+        reply.push(target.client.read_byte());
+    }
+    assert_eq!(reply, b"+$b}\x03}\x04}]}\x0aA#");
+}
+
+#[test]
 fn a_fault_stops_at_its_instruction_and_ends_the_target() {
     let cases = [
         ("a110000000c3", 0, "invalid_read"),
