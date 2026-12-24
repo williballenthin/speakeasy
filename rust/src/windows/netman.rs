@@ -16,21 +16,36 @@ use crate::winenv::defs::enums::{INTERNET_FLAGS, SOCKET_TYPE};
 
 /// Test if a text is an IPv4 address in a form that `inet_aton` accepts, for example `1.2.3.4`, `0x7f.1` or `10`.
 pub fn is_ip_address(ip: &str) -> bool {
+    inet_aton(ip).is_some()
+}
+
+/// Get the bytes of an IPv4 address in network order, or `None` if the text is not an address.
+///
+/// White space and any text after it can follow the address. The last part gives all bytes that the parts before it do
+/// not give.
+pub fn inet_aton(ip: &str) -> Option<[u8; 4]> {
     let is_space = |c: char| matches!(c, ' ' | '\t'..='\r');
     if ip.contains('\0') {
-        return false;
+        return None;
     }
     let address = ip.split_once(is_space).map_or(ip, |(address, _)| address);
-    let parts: Vec<Option<u64>> = address.split('.').map(parse_c_number).collect();
-    let Some((Some(last), first)) = parts.split_last() else { return false };
+    let parts: Vec<u64> = address.split('.').map(parse_c_number).collect::<Option<_>>()?;
+    let (last, first) = parts.split_last()?;
     let max = match first.len() {
         0 => 0xffff_ffff,
         1 => 0x00ff_ffff,
         2 => 0xffff,
         3 => 0xff,
-        _ => return false,
+        _ => return None,
     };
-    *last <= max && first.iter().all(|part| part.is_some_and(|part| part <= 0xff))
+    if *last > max || first.iter().any(|part| *part > 0xff) {
+        return None;
+    }
+    let mut bytes = (*last as u32).to_be_bytes();
+    for (byte, part) in bytes.iter_mut().zip(first) {
+        *byte = *part as u8;
+    }
+    Some(bytes)
 }
 
 /// Parse a number as C does: 0x starts a hex number and 0 starts an octal number.

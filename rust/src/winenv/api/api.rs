@@ -694,6 +694,18 @@ pub fn write_back(emu: &mut WindowsEmulator, address: u64, object: &impl EmuStru
     emu.mem_write(address, &object.get_bytes())
 }
 
+/// Write a structure that a handler read from `address` back to it. The padding bytes keep their guest data.
+pub fn write_cast(emu: &mut WindowsEmulator, address: u64, object: &impl EmuStruct) -> Result<()> {
+    let mut data = object.get_bytes();
+    let mut fields = object.clone();
+    fields.cast(&vec![0xff; data.len()]);
+    let guest = emu.mem_read(address, data.len())?;
+    for ((byte, mask), old) in data.iter_mut().zip(fields.get_bytes()).zip(guest) {
+        *byte |= old & !mask;
+    }
+    mem_write(emu, address, &data)
+}
+
 pub fn write_dword(emu: &mut WindowsEmulator, address: u64, value: u32) -> Result<()> {
     mem_write(emu, address, &value.to_le_bytes())
 }

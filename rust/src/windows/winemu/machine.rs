@@ -814,6 +814,7 @@ impl WindowsEmulator {
         if base.is_none() && native_path.is_none() && data.is_none() {
             base = Some(DEFAULT_MODULE_BASE);
         }
+        winapi::init_api_module(self, &name)?;
 
         let mut image = if data.is_some() {
             PeLoader::new(None, data, &emu_path).make_image(None)?

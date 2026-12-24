@@ -256,6 +256,8 @@ impl WindowsEmulator {
         let handle_allocator = HandleAllocator::new(
             config.processes.iter().filter_map(|process| process.pid.map(|pid| pid as u32)),
         );
+        // a kernel mode run has no GUI objects, so they must not take values from the handles of the run
+        let gui_handles = if is_kernel_mode { HandleAllocator::new([]) } else { handle_allocator.clone() };
         let start_time = get_filetime(&parse_start_time(&config.system.start_time)?);
         let profiler = Profiler::new(config.memory.clone(), config.code.clone());
         let input = profiler.meta.clone();
@@ -337,7 +339,7 @@ impl WindowsEmulator {
             driveman: DriveManager::new(config.system.drives.clone()),
             ioman: IoManager::new(),
             cryptman: CryptoManager::new(&handle_allocator),
-            sessman: SessionManager::new(&handle_allocator),
+            sessman: SessionManager::new(&gui_handles),
             com: Com::default(),
             rng: Random::new(Some(config.system.random_seed)),
             start_time,

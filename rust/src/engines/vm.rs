@@ -1121,7 +1121,13 @@ impl Vm {
     }
 
     /// Read memory, whatever its permissions are. Return false if a part of the range is not mapped.
+    ///
+    /// The last 15 bytes of the address space are never mapped.
     pub fn read(&mut self, address: u64, buf: &mut [u8]) -> bool {
+        const LAST_ALIGNED: u64 = !0xf;
+        if address > LAST_ALIGNED {
+            return buf.is_empty();
+        }
         self.cpu.mem.read_bytes_large(address, buf, perm::NONE).is_ok()
     }
 

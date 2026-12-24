@@ -2,10 +2,11 @@
 use std::{collections::HashMap, sync::LazyLock};
 
 use crate::{
-    windows::api_image::HandlerNames,
+    errors::Result,
+    windows::{api_image::HandlerNames, winemu::WindowsEmulator},
     winenv::api::{
         api::{ApiHandler, DataHook, FunctionHook},
-        usermode,
+        kernelmode, usermode,
     },
 };
 
@@ -75,7 +76,34 @@ macro_rules! api_modules {
 }
 
 api_modules! {
+    kernelmode::fwpkclnt::Fwpkclnt,
+    kernelmode::ndis::Ndis,
+    kernelmode::netio::Netio,
+    kernelmode::wdfldr::Wdfldr,
+    usermode::dnsapi::DnsApi,
+    usermode::iphlpapi::Iphlpapi,
+    usermode::mpr::Mpr,
+    usermode::netapi32::NetApi32,
+    usermode::netutils::NetUtils,
+    usermode::rpcrt4::RPCRT4,
+    usermode::secur32::Secur32,
+    usermode::urlmon::Urlmon,
+    usermode::winhttp::WinHttp,
+    usermode::wininet::Wininet,
+    usermode::winmm::Winmm,
     usermode::wkscli::Wkscli,
+    usermode::ws2_32::Ws2_32,
+    usermode::wtsapi32::WtsApi32,
+}
+
+/// Prepare the handlers of a DLL when the emulator loads it.
+///
+/// The netio handlers have callbacks from the start, so these callbacks have the same addresses in each run.
+pub fn init_api_module(emu: &mut WindowsEmulator, name: &str) -> Result<()> {
+    if name == kernelmode::netio::Netio::NAME {
+        kernelmode::netio::init_provider_dispatch(emu)?;
+    }
+    Ok(())
 }
 
 /// Get the hooks of a DLL name without its extension. The case of the name does not matter.
