@@ -139,6 +139,9 @@ fn count_chars(string: &str) -> u64 {
     string.chars().count() as u64
 }
 
+/// The flag of `OBJECT_ATTRIBUTES` that opens an object with the name if there is one.
+const OBJ_OPENIF: u32 = 0x80;
+
 /// Read the ObjectName of an OBJECT_ATTRIBUTES.
 ///
 /// Both the attributes and the name are optional, so return `None` when either is NULL.
@@ -2892,6 +2895,18 @@ impl Ntoskrnl {
         }
         let name = read_object_name(emu, ObjectAttributes)?;
         ctx.arg("ObjectAttributes").set_display(&name);
+        if let Some(name) = &name
+            && let Some(section) = FileManager::find_mapping(emu, name)
+        {
+            let attributes = read_struct(emu, ntos::OBJECT_ATTRIBUTES::new(emu.ptr_size), ObjectAttributes)?;
+            if attributes.Attributes & OBJ_OPENIF == 0 {
+                return Ok(ddk::STATUS_OBJECT_NAME_COLLISION);
+            }
+            let handle = emu.new_handle(Object::FileMap(section));
+            api::write_ptr(emu, SectionHandle, handle)?;
+            ctx.arg("SectionHandle").set_display(format!("{handle:#x}"));
+            return Ok(ddk::STATUS_OBJECT_NAME_EXISTS);
+        }
         let size = if MaximumSize != 0 { emu.read_u64(MaximumSize)? } else { 0 };
         let protection = (SectionPageProtection | AllocationAttributes) as u32;
         let handle = FileManager::file_create_mapping(emu, FileHandle, name, size, protection);

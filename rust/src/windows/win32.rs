@@ -868,7 +868,7 @@ impl WindowsEmulator {
         if let Some(thread) = run.borrow().thread.clone() {
             thread.borrow_mut().exit_code.get_or_insert(value & 0xFFFF_FFFF);
         }
-        FileManager::save_file_views(self)?;
+        FileManager::save_all_views(self)?;
         let mut files = Vec::new();
         for file in self.get_dropped_files()? {
             let mut file = file.borrow_mut();

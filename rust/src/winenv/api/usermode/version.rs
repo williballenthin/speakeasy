@@ -111,7 +111,7 @@ fn get_module_resource(emu: &mut WindowsEmulator, path: &str) -> Result<Option<V
 
 fn get_file_resource(emu: &mut WindowsEmulator, path: &str) -> Result<Option<Vec<u8>>> {
     let Some(file) = FileManager::get_file_from_path(emu, path) else { return Ok(None) };
-    let data = file.borrow_mut().get_contents()?;
+    let data = FileManager::read_contents(emu, &file)?;
     let Ok(pe) = Pe::parse(&data) else { return Ok(None) };
     let resources = pe.read_resources();
     let resource = resources.iter().find(|resource| resource.type_id == ResourceId::Id(RT_VERSION));

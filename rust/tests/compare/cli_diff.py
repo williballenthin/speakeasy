@@ -9,6 +9,7 @@ it also removes the instruction counts.
 """
 
 import argparse
+import base64
 import concurrent.futures
 import difflib
 import io
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -276,8 +278,13 @@ RUN_CASES = [
 
 
 def normalize_report(report):
+    """Remove the times, and decompress the data, which each zlib library compresses to different bytes."""
     report = dict(report)
     report["emulation_total_runtime"] = report["timestamp"] = 0
+    report["data"] = {
+        name: {**item, "data": zlib.decompress(base64.b64decode(item["data"])).hex()}
+        for name, item in (report.get("data") or {}).items()
+    }
     return report
 
 

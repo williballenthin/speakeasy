@@ -272,16 +272,13 @@ impl Ntdll {
 
     // NTSTATUS NtQueueApcThread(
     //     HANDLE ThreadHandle, PPS_APC_ROUTINE ApcRoutine, PVOID ApcArgument1, PVOID ApcArgument2, PVOID ApcArgument3);
-    /// The routine gets only its first argument.
+    /// The routine gets only its first argument. A thread that ended also accepts the APC, as in `QueueUserAPC`.
     #[apihook("NtQueueApcThread", argc = 5)]
     fn NtQueueApcThread(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[ThreadHandle, ApcRoutine, ApcArgument1, ..] = argv else { unreachable!() };
         let Some(thread) = emu.get_handle_object::<Shared<Thread>>(ThreadHandle) else {
             return Ok(ddk::STATUS_INVALID_HANDLE);
         };
-        if thread.borrow().exit_code.is_some() {
-            return Ok(ddk::STATUS_UNSUCCESSFUL);
-        }
         emu.queue_apc(&thread, ApcRoutine, ApcArgument1)?;
         Ok(ddk::STATUS_SUCCESS)
     }

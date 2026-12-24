@@ -36,19 +36,28 @@ def unescape(data):
     return re.sub(rb"}(.)", lambda match: bytes([match[1][0] ^ 0x20]), data, flags=re.DOTALL)
 
 
-# The hexadecimal digits of fctrl, ftag and mxcsr in the reply to g, by the length of the reply
-FPU_CONTROL = {616: ((288, 296), (304, 312), (608, 616)), 1072: ((488, 496), (504, 512), (1064, 1072))}
+# The hexadecimal digits of ss, fctrl, ftag and mxcsr in the reply to g, by the length of the reply
+CHANGED_REGISTERS = {
+    616: ((88, 96), (288, 296), (304, 312), (608, 616)),
+    1072: ((288, 296), (488, 496), (504, 512), (1064, 1072)),
+}
+# The values of the same registers in the reply to p
+CHANGED_VALUES = (
+    *(b"23000000", b"2b000000", b"83000000", b"8b000000", b"90000000"),
+    *(b"7f030000", b"ffff0000", b"55550000", b"56550000", b"801f0000"),
+)
 
 
-def remove_fpu_control(reply):
+def remove_changed_registers(reply):
     """
-    Clear the x87 and SSE control fields of a new engine.
+    Clear SS and the x87 and SSE control fields of a new engine.
 
-    Unicorn starts with zeros, and icicle with the values of a processor after FNINIT.
+    Unicorn starts with zeros in the control fields, and icicle with the values of a processor after FNINIT. Unicorn
+    also needs a ring 0 selector in SS.
     """
-    for begin, end in FPU_CONTROL.get(len(reply), ()):
+    for begin, end in CHANGED_REGISTERS.get(len(reply), ()):
         reply = reply[:begin] + b"0" * (end - begin) + reply[end:]
-    return reply if reply not in (b"7f030000", b"ffff0000", b"55550000", b"56550000", b"801f0000") else b"00000000"
+    return b"00000000" if reply in CHANGED_VALUES else reply
 
 
 class Client:
@@ -108,7 +117,7 @@ class Client:
         assert int(match[3], 16) == sum(match[2]) & 0xFF
         if self.has_acks:
             self.socket.sendall(b"+")
-        reply = remove_fpu_control(unescape(match[2]))
+        reply = remove_changed_registers(unescape(match[2]))
         if is_recorded:
             acks = f"{match[1]!r} " if match[1] else ""
             self.record(f"<- {acks}{reply!r}")

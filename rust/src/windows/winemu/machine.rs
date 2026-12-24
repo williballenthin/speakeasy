@@ -834,9 +834,7 @@ impl WindowsEmulator {
     /// `FileSystem`: if the configuration names a host file that does not exist.
     pub fn get_module_data_from_emu_file(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
         let Some(file) = FileManager::get_file_by_path(self, path)? else { return Ok(None) };
-        // get_contents keeps the file pointer of the guest.
-        let data = file.borrow_mut().get_contents()?;
-        Ok(Some(data))
+        FileManager::read_contents(self, &file).map(Some)
     }
 
     /// Load the modules of a config section.

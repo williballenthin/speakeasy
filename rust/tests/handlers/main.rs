@@ -297,6 +297,32 @@ fn a_file_and_its_shared_view_have_the_same_contents() {
 }
 
 #[test]
+fn the_views_of_all_sections_of_a_file_show_its_current_contents() {
+    let results = run_steps(json!([
+        ["alloc", "name", encode_text("C:\\view.bin")],
+        ["alloc", "copy", encode_text("C:\\copy.bin")],
+        ["alloc", "count", "00000000"],
+        ["alloc", "out", "0000"],
+        ["call", "f", "kernel32!CreateFileA", ["name", 0xc000_0000_u32, 0, 0, 2, 0, 0]],
+        ["call", "m1", "kernel32!CreateFileMappingA", ["f", 0, 4, 0, 4, 0]],
+        ["call", "m2", "kernel32!CreateFileMappingA", ["f", 0, 4, 0, 4, 0]],
+        ["call", "v1", "kernel32!MapViewOfFile", ["m1", 2, 0, 0, 0]],
+        ["write_ptr", "v1", 0x6463_6261],
+        ["call", "v2", "kernel32!MapViewOfFile", ["m2", 2, 0, 0, 0]],
+        ["write_ptr", "v1", 0x6867_6665],
+        ["read", "v2", 4],
+        ["call", "v3", "kernel32!MapViewOfFile", ["m1", 1, 0, 0, 0]],
+        ["read", "v3", 4],
+        ["call", "r", "kernel32!CopyFileA", ["name", "copy", 0]],
+        ["call", "c", "kernel32!CreateFileA", ["copy", 0x8000_0000_u32, 0, 0, 3, 0, 0]],
+        ["call", "r", "kernel32!ReadFile", ["c", "out", 2, "count", 0]],
+    ]));
+    assert_eq!(results[5], "65666768");
+    assert_eq!(results[7], "65666768");
+    assert_eq!(results[10]["memory"]["out"], "6566");
+}
+
+#[test]
 fn an_image_view_can_be_larger_than_its_file() {
     const CREATE_ALWAYS: u32 = 2;
     const SEC_IMAGE: u32 = 0x100_0000;

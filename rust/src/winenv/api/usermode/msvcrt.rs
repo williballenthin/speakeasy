@@ -6091,6 +6091,7 @@ impl Msvcrt {
         let file = Self::get_stream_file(emu, stream).filter(|_| str != 0 && count > 1);
         let Some(file) = file else { return Ok(0) };
         let position = file.borrow().tell();
+        FileManager::save_file_views(emu, &file)?;
         let mut data = file.borrow_mut().get_data(count as u64 - 1)?;
         if data.is_empty() {
             return Ok(0);
@@ -6110,6 +6111,7 @@ impl Msvcrt {
     fn fgetc(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<i32> {
         let &[stream] = argv else { unreachable!() };
         let Some(file) = Self::get_stream_file(emu, stream) else { return Ok(-1) };
+        FileManager::save_file_views(emu, &file)?;
         let data = file.borrow_mut().get_data(1)?;
         Ok(data.first().map_or(-1, |c| (*c).into()))
     }

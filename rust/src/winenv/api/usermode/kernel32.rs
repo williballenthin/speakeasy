@@ -3470,7 +3470,7 @@ impl Kernel32 {
             }
         }
         if let Some(file) = file.filter(|_| flProtect & u64::from(PAGE_PROTECTION_FLAGS::SEC_IMAGE) != 0) {
-            let data = file.borrow_mut().get_contents()?;
+            let data = FileManager::read_contents(emu, &file)?;
             if Pe::parse(&data).is_err() {
                 fail!(emu, ERROR_BAD_EXE_FORMAT, Some(0));
             }
@@ -5051,13 +5051,11 @@ impl Kernel32 {
         Ok(length)
     }
 
+    /// A thread that ended also accepts the APC, because a thread that waits for APCs on Windows ends here.
     #[apihook("QueueUserAPC", argc = 3)]
     fn QueueUserAPC(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<u32> {
         let &[pfnAPC, hThread, dwData] = argv else { unreachable!() };
         let Some(thread) = get_thread(emu, hThread) else { fail!(emu, ERROR_INVALID_HANDLE, 0) };
-        if thread.borrow().exit_code.is_some() {
-            fail!(emu, ERROR_GEN_FAILURE, 0);
-        }
         Ok(emu.queue_apc(&thread, pfnAPC, dwData)?.into())
     }
 
