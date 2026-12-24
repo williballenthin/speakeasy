@@ -1,0 +1,51 @@
+# Design of the Rust version
+
+The Rust version follows the architecture of the Python version, which [`../../doc/architecture.md`](../../doc/architecture.md) describes: the run queue, the native exits, the API resolution order, the loader and the exception dispatch are the same, with the same names. This page gives the place of each part, the places where the structure differs, and the known differences in results.
+
+## Where the parts are
+
+A Python module `speakeasy/x/y.py` is `src/x/y.rs`, and a class or a method has the same name as in Python. A few large Python modules are split:
+
+| Python | Rust |
+|---|---|
+| `windows/winemu.py` | `windows/winemu.rs` and `windows/winemu/{runs,faults,api_calls,machine,regions}.rs` |
+| `profiler.py`, `profiler_events.py` | the same names; the counts of memory accesses are in `engines/access_counts.rs` |
+| `engines/unicorn_eng.py` | `engines/icicle_eng.rs`, on top of the other modules of `engines` |
+| `config.py` | `config.rs` and `config/schema.rs`, which validates values and writes the messages of Pydantic |
+| `struct.py` | `emu_struct.rs` and the macros of the `macros` crate |
+| the standard library of Python | `pyutil/`, only the functions whose exact results the report or the guest sees |
+
+Each emulated DLL has one module in `src/winenv/api`, with the handlers in the order of the Python class. The `#[apihook]` attributes keep the export name, the argument count and the calling convention of the Python decorator.
+
+Python objects with more than one owner, such as a process, a thread or an open file, are `Shared<T>`, a reference-counted cell with identity comparison. Errors are variants of `EmuError`, one for each Python exception class that some code catches.
+
+## Where the structure differs
+
+Unicorn calls the hooks of the emulator while guest code runs. The Rust engine calls no code of the emulator. `EmuEngine::start` returns an `EngineExit` when something happens that the emulator must handle, for example a memory fault, an interrupt, an instruction with a code hook, or the end of the instruction count. The loop in `windows/winemu/faults.rs` handles the exit with the code of the matching Python hook and then resumes the engine. So a handler has exclusive access to the emulator, and no state is shared with a callback.
+
+An API handler that calls guest code is a generator in Python. In Rust, the handler returns `HandlerResult::Call` with a function that uses a coroutine object to run the guest and to wait for its result. `windows/guest_callbacks.rs` keeps the frames as in Python.
+
+The counts of instructions, blocks and memory accesses need no hook. The engine adds p-code to each translated block that counts the runs of the block and appends the address of each memory access to a buffer.
+
+## The CPU engine
+
+icicle supplies the lifter, the p-code interpreter and the JIT. `engines/vm.rs` has the code cache and the run loop. It runs a block in the interpreter first, and the JIT compiles the block when it is hot.
+
+The instruction semantics come from the SLEIGH specification of Ghidra in `deps/sleigh-x86`. The build script compiles the specification, and the binary contains the result. A specification for a decompiler does not need exact flags, faults or access orders, and malware and the report depend on them. So these modules correct it to the results of Unicorn:
+
+- `decode.rs` finds the instructions that need a special path and the encodings that are invalid.
+- `integer.rs`, `lift.rs` and `emit.rs` replace p-code whose flags, order of accesses or address computation differ.
+- `system.rs` runs the instructions that touch segments, descriptor tables, time stamps and other machine state.
+- `vector.rs`, `string_compare.rs`, `x87.rs` and `softfloat.rs` implement the vector and floating-point instructions that the specification leaves open.
+
+`tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, accesses and exits.
+
+## Known differences
+
+The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.
+
+In kernel mode, the report gives the base of `KUSER_SHARED_DATA` as `0xfffff78000000000`. The Python version gives `0xff78000000000`, because it removes the upper bits.
+
+The library has the current names only. The deprecated aliases `add_IN_hook` and `add_SYSCALL_hook` do not exist.
+
+Where the Python version has a defect that the report or the guest shows, the Rust version has the same behavior.

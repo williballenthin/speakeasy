@@ -1,0 +1,44 @@
+# Speakeasy in Rust
+
+This directory holds the Rust version of Speakeasy. It runs guest code with [icicle](https://github.com/icicle-emu/icicle-emu) where the Python version uses Unicorn. The command line, the config file, the JSON report and the GDB server are the same as in the Python version, so the pages in [`../doc`](../doc/index.md) apply to both.
+
+The result is one program file. The CPU specifications, the export lists, the API signatures and the emulated files are inside it, and it needs no Python, Unicorn or capstone installation.
+
+## Build
+
+A build needs a stable Rust toolchain (edition 2024) and a C compiler, because capstone and zlib are C code. The API signature databases come from two submodules of this repository. Generate them once, from the root of the repository:
+
+```console
+$ git submodule update --init --depth 1 deps/win32json deps/phnt
+$ python3 scripts/gen_win32_signatures.py
+$ python3 scripts/gen_phnt_signatures.py
+```
+
+Without the databases, the build prints a warning, and an API that has no handler ends the run with an `unsupported_api` error. Then build the program:
+
+```console
+$ cd rust
+$ cargo build --profile dist
+$ target/dist/speakeasy -t sample.exe -o report.json
+```
+
+The `release` profile has line tables for debuggers and profilers, and the `dist` profile is stripped.
+
+## Test
+
+`cargo test` runs the tests. Their expected values come from the Python version, from Unicorn or from another reference program: each `generate.py` below `tests/` records them.
+
+The scripts in `tests/compare` run both versions and compare what they do. `baseline.py` stores the reports of the Python version for a directory of samples, and `compare.py` runs the Rust version on the same samples:
+
+```console
+$ python tests/compare/baseline.py --corpus samples --out baseline
+$ python tests/compare/compare.py --corpus samples --baseline baseline --command target/release/speakeasy
+```
+
+`handler_diff.py` calls single API handlers in both versions, `cli_diff.py` compares command lines with their output and exit codes, and `gdb_diff.py` compares GDB sessions packet by packet. Each script has a `--help` page.
+
+[doc/design.md](doc/design.md) describes how the code follows the Python version and where the two are different.
+
+## Licences
+
+The code has the licence of Speakeasy. `deps/sleigh-x86` holds the x86 processor specification of Ghidra with corrections, under the Apache License 2.0 (see `LICENCE` and `NOTICE` there). icicle is available under the MIT licence or the Apache License 2.0.
