@@ -462,7 +462,7 @@ impl Ntdll {
             return Ok(ddk::STATUS_INVALID_PARAMETER);
         };
 
-        let Some(resource) = kernel32::find_resource(&pe, &name, &r#type) else {
+        let Some(resource) = kernel32::find_resource(&pe.borrow(), &name, &r#type) else {
             return Ok(ddk::STATUS_RESOURCE_DATA_NOT_FOUND);
         };
         let Some(entry_rva) = resource.entry_rva else {

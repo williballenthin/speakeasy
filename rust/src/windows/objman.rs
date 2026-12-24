@@ -267,14 +267,17 @@ impl Object {
 #[derive(Clone, Debug)]
 pub struct NoStruct;
 
-/// A `CreateToolhelp32Snapshot` snapshot.
-#[derive(Clone, Debug)]
+/// A `CreateToolhelp32Snapshot` snapshot, with the index of the next entry of each kind.
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    pub flags: u64,
-    pub pid: u64,
-    /// The next entry to give for the processes, threads, modules and heaps of the snapshot.
-    pub positions: HashMap<&'static str, usize>,
-    pub entries: HashMap<&'static str, Vec<Object>>,
+    pub pid: u32,
+    pub has_processes: bool,
+    /// The process whose threads the snapshot has.
+    pub thread_owner: Option<Shared<Process>>,
+    pub modules: Vec<Shared<RuntimeModule>>,
+    pub process_index: usize,
+    pub thread_index: usize,
+    pub module_index: usize,
 }
 
 /// An I/O completion port with the packets that wait in it.

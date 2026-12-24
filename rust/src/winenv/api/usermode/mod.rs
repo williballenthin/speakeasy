@@ -15,6 +15,7 @@ pub mod gdiplus;
 pub mod imagehlp;
 pub mod iphlpapi;
 pub mod kernel32;
+pub mod kernelbase;
 pub mod lz32;
 pub mod mpr;
 pub mod mscoree;

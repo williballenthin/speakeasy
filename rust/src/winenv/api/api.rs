@@ -672,8 +672,8 @@ pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result
         Some((source, mapping.views.values().cloned().collect::<Vec<_>>()))
     });
     if let Some((source, views)) = views {
-        let start = source.offset + (address - source.base);
-        let end = start + data.len() as u64;
+        let start = source.offset.saturating_add(address - source.base);
+        let end = start.saturating_add(data.len() as u64);
         for view in views {
             if view.base == source.base
                 || !emu.get_address_map(view.base).is_some_and(|map| map.borrow().shared)
@@ -681,7 +681,7 @@ pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result
                 continue;
             }
             let low = start.max(view.offset);
-            let high = end.min(view.offset + view.size);
+            let high = end.min(view.offset.saturating_add(view.size));
             if low < high {
                 emu.mem_write(
                     view.base + (low - view.offset),

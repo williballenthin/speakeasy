@@ -14,6 +14,7 @@ pub mod pathlib;
 pub mod posixpath;
 pub mod repr;
 pub mod shlex;
+mod strftime;
 pub mod urllib;
 pub mod subprocess;
 pub mod textwrap;

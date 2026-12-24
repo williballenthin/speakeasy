@@ -888,14 +888,16 @@ impl WindowsEmulator {
         is_child: bool,
         cd: &str,
     ) -> Result<Shared<Process>> {
+        // Unicode white space, and the ASCII separators 0x1C to 0x1F
+        let is_space = |c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c);
         let file_path = if !path.is_empty() {
-            path.trim().trim_matches('"')
+            path.trim_matches(is_space).trim_matches('"')
         } else {
             // As CreateProcess does: a quoted program name ends at the next quote, any other at white space
-            let head = cmdline.trim_start();
+            let head = cmdline.trim_start_matches(is_space);
             match head.strip_prefix('"') {
                 Some(quoted) => quoted.split('"').next().unwrap_or(""),
-                None => head.split_whitespace().next().unwrap_or(""),
+                None => head.split(is_space).next().unwrap_or(""),
             }
         };
         if file_path.is_empty() {

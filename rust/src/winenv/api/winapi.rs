@@ -99,6 +99,8 @@ api_modules! {
     usermode::gdiplus::Gdiplus,
     usermode::imagehlp::Imagehlp,
     usermode::iphlpapi::Iphlpapi,
+    usermode::kernel32::Kernel32 + ExceptionApis,
+    usermode::kernelbase::Kernelbase,
     usermode::lz32::Lz32,
     usermode::mpr::Mpr,
     usermode::mscoree::Mscoree,

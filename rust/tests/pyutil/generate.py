@@ -42,6 +42,10 @@ def get_fields(micros):
     return [when.year, when.month, when.day, when.weekday(), when.hour, when.minute, when.second, when.microsecond]
 
 
+def format_time(fields, text):
+    return datetime.datetime(*fields).strftime(text)
+
+
 def dump(value):
     return [json.dumps(value), json.dumps(value, indent=4, sort_keys=True), repr(value)]
 
@@ -66,6 +70,7 @@ FUNCTIONS = {
     "repr_str": repr,
     "fromisoformat": parse_time,
     "from_unix_micros": get_fields,
+    "strftime": format_time,
     "json": lambda text: dump(json.loads(text)),
 }
 
@@ -192,8 +197,25 @@ def get_cases(rng, count):
         yield "from_unix_micros", [micros]
     for time in TIMES:
         yield "fromisoformat", [time]
+    yield from get_strftime_cases(random.Random(0), count)
     for text in ['{"a": 1,}', "[1,]", "[1 2]", '{"a" 1}', '{a: 1}', '{"b":{},"a":[],"b":[1.0,1e16,1e-5,{"z":0,"y":"\\u00e9"}]}', "\ufeff1", ""]:  # fmt: skip
         yield "json", [text]
+
+
+def get_strftime_cases(rng, count):
+    # The result of %s depends on the time zone of the machine.
+    directives = "aAbBcCdDeFgGhHIjklmMnpPrRStTuUVwWxXyYzZ%fEOq:.\u00e9"
+    for i in range(20 * count):
+        day = datetime.date.fromordinal(rng.randint(1, datetime.date.max.toordinal()))
+        if i % 2:
+            day = datetime.date(rng.randint(1890, 2100), rng.choice([1, 12]), rng.choice([1, 2, 3, 4, 28, 29, 30, 31]))
+        fields = [day.year, day.month, day.day, rng.randrange(24), rng.randrange(60), rng.randrange(60)]
+        text = rng.choice(["", "x\0", "\u65e5 ", "%%"])
+        for _ in range(rng.randint(1, 3)):
+            flags = "".join(rng.choices("_-0^#", k=rng.choice([0, 0, 0, 1, 2])))
+            width = rng.choice(["", "", "", "1", "5", "05", "20", "99999"])
+            text += "%" + flags + width + rng.choice(["", "", "", "E", "O"]) + rng.choice(directives) + rng.choice("| ")
+        yield "strftime", [[*fields, rng.randrange(1000000)], text + rng.choice(["", "", "%", "%5", "%-", "%E"])]
 
 
 def main():

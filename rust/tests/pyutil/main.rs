@@ -77,6 +77,16 @@ fn call(name: &str, args: &[Value]) -> Result<Value> {
                 t.microsecond()
             ])
         }
+        "strftime" => {
+            let fields: Vec<u32> =
+                args[0].as_array().unwrap().iter().map(|field| field.as_u64().unwrap() as u32).collect();
+            let time = DateTime::new(
+                [fields[0], fields[1], fields[2]],
+                [fields[3], fields[4], fields[5]],
+                fields[6],
+            )?;
+            json!(time.strftime(text(1)))
+        }
         "json" => match loads(text(0)) {
             Ok(value) => json!([dumps(&value, None, false), dumps(&value, Some(4), true), value.to_string()]),
             Err(error) => return Err(speakeasy::errors::EmuError::Value(error.to_string())),

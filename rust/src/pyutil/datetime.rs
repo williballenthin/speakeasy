@@ -86,6 +86,23 @@ impl DateTime {
                 repr_timedelta(offset)
             );
         }
+        Self::from_fields([year, month, day], time)
+    }
+
+    /// Create a time in UTC: `datetime.datetime`.
+    ///
+    /// # Errors
+    /// `EmuError::Value` if a field is out of range.
+    pub fn new(date: [u32; 3], time: [u32; 3], microsecond: u32) -> Result<Self> {
+        if microsecond > 999_999 {
+            bail!(Value, "microsecond must be in 0..999999");
+        }
+        let [hour, minute, second] = time.map(i64::from);
+        let time = Time { hour, minute, second, micro: microsecond.into(), utc_offset: Some(0) };
+        Self::from_fields(date.map(i64::from), time)
+    }
+
+    fn from_fields([year, month, day]: [i64; 3], time: Time) -> Result<Self> {
         if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
             bail!(Value, "year {year} is out of range");
         }
