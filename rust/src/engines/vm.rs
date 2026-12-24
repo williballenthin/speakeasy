@@ -14,7 +14,7 @@
 //! `decode`.
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -29,6 +29,7 @@ use pcode::{Op, RAM_SPACE, Value, VarNode};
 use super::{
     decode::{self, Decoded, OpcodeMap},
     lift::{DIVIDE_ERROR, Instruction, Patcher, SYSTEM_INSTRUCTION},
+    optimize::{DeadWriteRemover, Simplifier},
     x87::X87,
 };
 
@@ -182,6 +183,7 @@ pub struct Region {
 pub struct Vm {
     pub cpu: Box<Cpu>,
     lifter: BlockLifter,
+    dead_write_remover: DeadWriteRemover,
     code: BlockTable,
     jit: icicle_jit::JIT,
     entries: HashMap<EntryKey, Entry>,
@@ -201,6 +203,8 @@ pub struct Vm {
     /// The ranges, with inclusive ends, of code that must not run before the owner looks at it.
     watched_code: Vec<(u64, u64)>,
     watched_writes: Vec<(u64, u64)>,
+    /// The pages that the guest can run without execute permission.
+    executable_pages: BTreeSet<u64>,
     regions: Vec<Region>,
     /// The instruction that the lifter decoded last.
     instruction: Rc<Cell<Instruction>>,
@@ -249,12 +253,17 @@ impl Vm {
         let instruction: Rc<Cell<Instruction>> = Rc::default();
         let x87 = X87::new(&mut cpu)?;
         let mut patcher = Patcher::new(&mut cpu, x87, is_64bit, instruction.clone())?;
-        lifter.patchers.push(Box::new(move |block| patcher.patch(block)));
+        let mut simplifier = Simplifier::default();
+        lifter.patchers.push(Box::new(move |block| {
+            patcher.patch(block);
+            simplifier.run(block);
+        }));
         cpu.mem.set_capacity(usize::MAX);
         let jit = icicle_jit::JIT::new(&cpu);
         Ok(Self {
             cpu,
             lifter,
+            dead_write_remover: DeadWriteRemover::default(),
             code: BlockTable::default(),
             jit,
             entries: HashMap::new(),
@@ -271,6 +280,7 @@ impl Vm {
             divide_hook,
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
+            executable_pages: BTreeSet::new(),
             regions: Vec::new(),
             instruction,
             stops_at_accesses: false,
@@ -339,7 +349,7 @@ impl Vm {
     pub fn run_watched(&mut self, fuel: u64) -> VmExit {
         self.cpu.update_fuel(fuel);
         let exit = match self.get_or_lift((self.pc(), false)) {
-            Ok(group) => self.interpret(group.blocks.0, 0, 0),
+            Ok(group) => self.run_group(group),
             Err(exit) => Some(exit),
         };
         self.cpu.update_fuel(0);
@@ -384,7 +394,7 @@ impl Vm {
 
     fn run_blocks(&mut self) -> VmExit {
         if let Some(suspended) = self.suspended.take()
-            && let Some(exit) = self.resume(suspended, false)
+            && let Some(exit) = self.finish_instruction(suspended)
         {
             return exit;
         }
@@ -412,10 +422,31 @@ impl Vm {
                 self.compile(group);
                 continue;
             }
-            if let Some(exit) = self.interpret(group.blocks.0, 0, 0) {
+            if let Some(exit) = self.run_group(group) {
                 return exit;
             }
         }
+    }
+
+    /// Run a block group in the interpreter. The registers are correct only at some places in a block, see
+    /// `DeadWriteRemover`, so run one instruction if the fuel ends in the block.
+    fn run_group(&mut self, group: BlockGroup) -> Option<VmExit> {
+        let size: u32 = self.code.blocks[group.range()].iter().map(|block| block.num_instructions).sum();
+        if self.cpu.fuel.remaining >= size as i64 {
+            return self.interpret(group.blocks.0, 0, 0);
+        }
+        match self.get_or_lift((group.start, true)) {
+            Ok(group) => self.interpret(group.blocks.0, 0, 0),
+            Err(exit) => Some(exit),
+        }
+    }
+
+    /// Run an instruction that stopped before its end to its end.
+    fn finish_instruction(&mut self, suspended: Suspended) -> Option<VmExit> {
+        let fuel = std::mem::replace(&mut self.cpu.fuel.remaining, 0);
+        let exit = self.resume(suspended, false);
+        self.cpu.fuel.remaining = fuel;
+        exit.filter(|exit| *exit != VmExit::Fuel)
     }
 
     /// Run compiled code from `pc` until the guest stops or gets to code that is not compiled.
@@ -439,7 +470,12 @@ impl Vm {
             return None;
         }
         if self.cpu.exception == SWITCH_TO_INTERPRETER {
-            return self.interpret(block, offset, 0);
+            // The fuel ends in the block.
+            let start = self.code.blocks[block].entry.map(|key| (key.vaddr, false));
+            return match start.and_then(|key| self.entries.get(&key)) {
+                Some(entry) if entry.group.blocks.0 == block => self.run_group(entry.group),
+                _ => self.interpret(block, offset, 0),
+            };
         }
         // The compiled code takes the fuel of a block at the end of the block.
         self.cpu.fuel.remaining -= self.count_executed(block, offset) as i64;
@@ -581,13 +617,8 @@ impl Vm {
             }
             // The write changes code. Drop the translation, end the instruction, and look the next code up again.
             self.release_code_bytes(address, last);
-            let fuel = std::mem::replace(&mut self.cpu.fuel.remaining, 0);
             let suspended = self.suspended.take().expect("the instruction was just suspended");
-            let stops = self.stops_at_accesses;
-            let exit = self.resume(suspended, false);
-            self.stops_at_accesses = stops;
-            self.cpu.fuel.remaining = fuel;
-            return exit.filter(|exit| *exit != VmExit::Fuel);
+            return self.finish_instruction(suspended);
         };
         self.forget_accesses(&access, fault.0);
         Some(fault.1)
@@ -721,6 +752,9 @@ impl Vm {
             Err(_) => self.add_system_block(address)?,
         };
         self.instrument(&group);
+        let temporaries = &self.cpu.arch.temporaries;
+        let is_temporary = |id| id < 0 || temporaries.contains(&id);
+        self.dead_write_remover.run(&mut self.code.blocks[group.range()], is_temporary);
         for block in &self.code.blocks[group.range()] {
             for op in &block.pcode.instructions {
                 assert!(self.cpu.validate(op), "invalid p-code at {:#x}: {op:?}", block.start);
@@ -773,7 +807,7 @@ impl Vm {
         let blocks: Vec<usize> = group.range().collect();
         let target = icicle_jit::CompilationTarget::new(&self.code.blocks, &blocks);
         if let Err(error) = self.jit.compile(&target) {
-            log::warn!("0x{:x}: the JIT cannot compile the block: {error}", group.start);
+            eprintln!("0x{:x}: the JIT cannot compile the block: {error}", group.start);
             self.entries.get_mut(&(group.start, false)).expect("the group has an entry").runs = 0;
         }
     }
@@ -823,10 +857,19 @@ impl Vm {
         for region in regions {
             let (from, to) = (region.begin.max(begin), region.end.min(end));
             self.update_permissions(from, to, region.perms);
+            for page in self.executable_pages.range(from..=to).copied().collect::<Vec<_>>() {
+                self.update_permissions(page, page | 0xfff, region.perms | perm::EXEC);
+            }
             for (watch_begin, watch_end) in self.watched_writes.clone() {
                 let (from, to) = (from.max(watch_begin), to.min(watch_end));
-                if from <= to {
-                    self.update_permissions(from, to, region.perms & !perm::WRITE);
+                if from > to {
+                    continue;
+                }
+                self.update_permissions(from, to, region.perms & !perm::WRITE);
+                let pages = self.executable_pages.range(from & !0xfff..=to).copied().collect::<Vec<_>>();
+                for page in pages {
+                    let perms = (region.perms | perm::EXEC) & !perm::WRITE;
+                    self.update_permissions(page.max(from), (page | 0xfff).min(to), perms);
                 }
             }
         }
@@ -856,6 +899,13 @@ impl Vm {
     pub fn watch_writes(&mut self, begin: u64, end: u64) {
         self.watched_writes.push((begin, end));
         self.update_protection(begin & !0xfff, end | 0xfff);
+    }
+
+    /// Let the guest run the code of a page, and keep the permissions of its region.
+    pub fn allow_execution(&mut self, page: u64) {
+        self.executable_pages.insert(page);
+        self.invalidate_code(page, page | 0xfff);
+        self.update_protection(page, page | 0xfff);
     }
 
     pub fn unwatch_writes(&mut self, begin: u64, end: u64) {
@@ -929,6 +979,7 @@ impl Vm {
             return Err(anyhow!("0x{begin:x}-0x{end:x} is not mapped"));
         }
         self.invalidate_code(begin, end);
+        self.executable_pages.retain(|page| !(begin..=end).contains(page));
         let regions = self.split_regions(begin, end);
         self.regions.drain(regions);
         self.cpu.mem.unmap_memory_len(begin, end - begin + 1);
@@ -941,6 +992,7 @@ impl Vm {
             return Err(anyhow!("0x{begin:x}-0x{end:x} is not mapped"));
         }
         self.invalidate_code(begin, end);
+        self.executable_pages.retain(|page| !(begin..=end).contains(page));
         for i in self.split_regions(begin, end) {
             self.regions[i].perms = perms;
         }

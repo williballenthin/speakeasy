@@ -7,6 +7,7 @@ use crate::{
     emu_struct::EmuStruct,
     errors::Result,
     windows::winemu::WindowsEmulator,
+    winenv::api::api,
     winenv::defs::{enums::TOKEN_INFORMATION_CLASS, nt::ddk, windows::windows as windefs},
 };
 
@@ -30,7 +31,7 @@ pub fn query_token_information(
             return Ok((ddk::STATUS_ACCESS_VIOLATION, 4));
         }
         let elevation = u32::from(emu.config.user.admin);
-        emu.mem_write(buf, &elevation.to_le_bytes())?;
+        api::mem_write(emu, buf, &elevation.to_le_bytes())?;
         return Ok((ddk::STATUS_SUCCESS, 4));
     }
 
@@ -56,7 +57,7 @@ pub fn query_token_information(
         let mut label = sid_address.to_le_bytes()[..ptr_size].to_vec();
         label.extend_from_slice(&u64::from(attributes).to_le_bytes()[..ptr_size]);
         label.extend_from_slice(&sid);
-        emu.mem_write(buf, &label)?;
+        api::mem_write(emu, buf, &label)?;
         return Ok((ddk::STATUS_SUCCESS, size as u32));
     }
 

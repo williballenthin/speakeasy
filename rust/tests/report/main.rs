@@ -1,13 +1,13 @@
 //! Compare the report models, the profiler and the random numbers with values that the Python version of Speakeasy
 //! gives. `generate.py` writes these values.
-use std::{collections::BTreeSet, fs, io::Read, path::PathBuf};
+use std::{collections::BTreeSet, fs, io::Read, path::PathBuf, rc::Rc};
 
 use flate2::read::GzDecoder;
 use indexmap::IndexMap;
 use serde_json::Value;
 use speakeasy::{
     artifacts,
-    config::{CodeConfig, DynamicCodeContentsConfig, MemoryConfig},
+    config::{CodeConfig, DynamicCodeContentsConfig, MemoryConfig, get_default_config},
     profiler::{
         AccessDetails, AccessKind, ApiLoopTracker, ExceptionDetails, InputMetadata, ProcessEventDetails,
         Profiler, Run,
@@ -23,7 +23,11 @@ use speakeasy::{
     report_types::model_dump_json,
     rng::{Random, swap_uuid_byte_order},
     shared::Shared,
-    windows::objman::Process,
+    windows::{
+        objman::{Process, ProcessOptions, Thread},
+        winemu::{EmulatorOptions, WindowsEmulator},
+    },
+    winenv::arch::ARCH_X86,
 };
 
 fn directory() -> PathBuf {
@@ -171,8 +175,11 @@ fn models_reject_a_report_that_they_cannot_represent() {
     assert!(matches!(&events[0], AnyEvent::Unknown(event) if event.model_extra["path"] == "a"));
 }
 
-fn new_process(id: u32, path: &str, cmdline: &str) -> Shared<Process> {
-    Shared::new(Process { id, path: path.to_string(), cmdline: cmdline.to_string() })
+fn make_process(emu: &mut WindowsEmulator, id: u32, path: &str, cmdline: &str) -> Shared<Process> {
+    let options = ProcessOptions { path, cmdline, ..Default::default() };
+    let process = Process::new(emu, options).unwrap();
+    process.borrow_mut().id = id;
+    process
 }
 
 fn pos(tick: u64) -> TracePosition {
@@ -188,9 +195,11 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     let mut profiler = Profiler::new(memory, code);
     profiler.start_time = 1700000000.75;
     profiler.runtime = 1.0625;
-    let explorer = new_process(2, "C:\\Windows\\explorer.exe", "");
-    let sample = new_process(3, "C:\\sample.exe", "sample.exe -x");
-    let child = new_process(9, "C:\\child.exe", "child.exe");
+    let config = Rc::new(get_default_config());
+    let mut emu = WindowsEmulator::new(config, ARCH_X86, false, EmulatorOptions::default()).unwrap();
+    let explorer = make_process(&mut emu, 2, "C:\\Windows\\explorer.exe", "");
+    let sample = make_process(&mut emu, 3, "C:\\sample.exe", "sample.exe -x");
+    let child = make_process(&mut emu, 9, "C:\\child.exe", "child.exe");
     let meta = Shared::new(InputMetadata {
         path: Some("sample.exe".to_string()),
         sha256: Some("00".to_string()),
@@ -217,7 +226,9 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
     run.start_addr = Some(0x401000);
     run.args = vec![0x10000, 0];
     run.process_context = Some(sample.clone());
-    run.thread = Some(Shared::new(speakeasy::windows::objman::Thread { tid: 4 }));
+    let mut thread = Thread::new(&mut emu, 0, 0).unwrap();
+    thread.tid = 4;
+    run.thread = Some(Shared::new(thread));
     run.instr_cnt = 77;
     run.return_value = Some(0);
 

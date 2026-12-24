@@ -41,7 +41,7 @@ use crate::{
 const MAX_EXPORTS_TO_EMULATE: usize = 32;
 
 /// The most bytes of static TLS data of a module.
-const TLS_TEMPLATE_MAX: u64 = 0x100000;
+const TLS_TEMPLATE_MAX: u64 = 0x100_0000;
 
 /// The base of the synthetic modules that have no base in the config.
 const DEFAULT_MODULE_BASE: u64 = 0x6F00_0000;
@@ -219,6 +219,8 @@ impl WindowsEmulator {
         // NtMajorVersion, NtMinorVersion
         put(0x26C, &(version.major.unwrap_or(0) as u32).to_le_bytes());
         put(0x270, &(version.minor.unwrap_or(0) as u32).to_le_bytes());
+        // QpcFrequency
+        put(0x3B8, &10_000_000u64.to_le_bytes());
         data
     }
 
@@ -718,6 +720,7 @@ impl WindowsEmulator {
         let name = normalize_dll_name(&requested).to_owned();
         let existing = self.get_mod_by_name(&name);
         let data = if existing.is_none() { self.get_module_data_from_emu_file(mod_name)? } else { None };
+        let is_guest_file = data.as_ref().is_some_and(|data| data.starts_with(b"MZ"));
         let result = if let Some(module) = existing {
             Ok(module)
         } else if let Some(data) = data.filter(|data| data.starts_with(b"MZ")) {
@@ -734,7 +737,9 @@ impl WindowsEmulator {
         };
         let module = match result {
             Ok(module) => module,
-            Err(error) if error.is_windows_error() || matches!(error, EmuError::Value(_)) => {
+            Err(error)
+                if error.is_windows_error() || is_guest_file && matches!(error, EmuError::Value(_)) =>
+            {
                 log::warn!("failed to load {mod_name}: {error}");
                 return Ok(0);
             }

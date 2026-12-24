@@ -59,7 +59,8 @@ pub struct Disassembler {
 impl Disassembler {
     pub fn new(arch: u32) -> Result<Self> {
         let build = |has_detail| {
-            let mode = if arch == ARCH_AMD64 { arch::x86::ArchMode::Mode64 } else { arch::x86::ArchMode::Mode32 };
+            let mode =
+                if arch == ARCH_AMD64 { arch::x86::ArchMode::Mode64 } else { arch::x86::ArchMode::Mode32 };
             let engine = Capstone::new().x86().mode(mode).detail(has_detail).build();
             engine.map_err(|error| EmuError::Cpu(error.to_string()))
         };
@@ -92,9 +93,11 @@ impl Disassembler {
         }
         let opcode = data.iter().take(MAX_INSTRUCTION_SIZE).position(|byte| *byte == 0x63)?;
         let prefixes = &data[..opcode];
-        let is_known = |byte: &u8| matches!(byte, 0x26 | 0x2E | 0x36 | 0x3E | 0x40..=0x4F | 0x64..=0x66 | 0xF2 | 0xF3);
+        let is_known = |byte: &u8| matches!(byte, 0x26 | 0x2E | 0x36 | 0x3E | 0x40..=0x4F | 0x64..=0x66 | 0xF0 | 0xF2 | 0xF3);
         let rex = prefixes.last().copied().filter(|byte| (0x40..=0x4F).contains(byte)).unwrap_or(0x40);
-        if !prefixes.iter().all(is_known) || rex & 8 != 0 {
+        // The last of these prefixes has an effect, and `movsxd` does not accept LOCK.
+        let has_lock = prefixes.iter().rfind(|byte| matches!(byte, 0xF0 | 0xF2 | 0xF3)) == Some(&0xF0);
+        if !prefixes.iter().all(is_known) || has_lock || rex & 8 != 0 {
             return None;
         }
         let segment = prefixes.iter().rfind(|byte| matches!(byte, 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65));
@@ -138,7 +141,8 @@ impl Disassembler {
             },
             X86OperandType::Invalid => Operand::Reg(Reg::default()),
         });
-        let detail = InstructionDetail { operands: operands.collect(), opcode: *detail.opcode(), rex: detail.rex() };
+        let detail =
+            InstructionDetail { operands: operands.collect(), opcode: *detail.opcode(), rex: detail.rex() };
         Some((make_instruction(instruction), detail))
     }
 

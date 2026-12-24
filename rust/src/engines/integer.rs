@@ -11,6 +11,15 @@ use super::{
     emit::{Emitter, Operand, RAX, RBX, RCX, RDI, RDX, RSI, RSP},
 };
 
+/// An operation of `compute_bits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitOperation {
+    SwapBytes,
+    Checksum,
+    Deposit,
+    Extract,
+}
+
 /// An instruction whose p-code this module writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntegerInstruction {
@@ -37,6 +46,8 @@ pub enum IntegerInstruction {
     /// `jmp` and `call` with the target in an operand.
     IndirectJump,
     IndirectCall,
+    /// `movbe`, `crc32`, `pdep` and `pext`.
+    Bits(BitOperation),
 }
 
 impl IntegerInstruction {
@@ -44,7 +55,11 @@ impl IntegerInstruction {
         use IntegerInstruction::*;
 
         if decoded.vex.is_some() {
-            return None;
+            return match (decoded.map, decoded.opcode, decoded.repeat) {
+                (OpcodeMap::Map38, 0xF5, Some(0xF2)) => Some(Bits(BitOperation::Deposit)),
+                (OpcodeMap::Map38, 0xF5, Some(_)) => Some(Bits(BitOperation::Extract)),
+                _ => None,
+            };
         }
         let is_memory = decoded.is_memory();
         Some(match (decoded.map, decoded.opcode) {
@@ -75,6 +90,11 @@ impl IntegerInstruction {
                 0xB0 | 0xB1 => CompareExchange,
                 0xBC | 0xBD => BitScan,
                 0xC7 if is_memory && decoded.reg() == 1 => CompareExchangeWide,
+                _ => return None,
+            },
+            (OpcodeMap::Map38, 0xF0 | 0xF1) => match decoded.repeat {
+                Some(0xF2) => Bits(BitOperation::Checksum),
+                None if is_memory => Bits(BitOperation::SwapBytes),
                 _ => return None,
             },
             _ => return None,
@@ -165,6 +185,7 @@ impl Emitter<'_> {
             IntegerInstruction::AdjustPrivilegeLevel => self.emit_adjust_privilege_level(),
             IntegerInstruction::IndirectJump => self.emit_indirect_branch(false),
             IntegerInstruction::IndirectCall => self.emit_indirect_branch(true),
+            IntegerInstruction::Bits(_) => unreachable!("the operation needs another helper"),
         }
     }
 
@@ -728,6 +749,45 @@ impl Emitter<'_> {
         self.block.push((Op::Branch(hint), (1_u8, target)));
     }
 
+    pub fn emit_bits(&mut self, operation: BitOperation, helper: u16) {
+        let decoded = self.decoded;
+        let mut size = decoded.operand_size;
+        let operand = self.operand();
+        let destination = decoded.reg_index();
+        let (first, second): (Value, Value) = match operation {
+            BitOperation::SwapBytes if decoded.opcode == 0xF1 => {
+                (self.extend(self.register(destination, size), 8).into(), 0_u64.into())
+            }
+            BitOperation::SwapBytes => {
+                let value = self.read(operand, size);
+                (self.extend(value, 8).into(), 0_u64.into())
+            }
+            BitOperation::Checksum => {
+                size = if decoded.opcode == 0xF0 { 1 } else { size };
+                let value = self.read(operand, size);
+                let checksum = self.extend(self.register(destination, 4), 8);
+                (checksum.into(), self.extend(value, 8).into())
+            }
+            BitOperation::Deposit | BitOperation::Extract => {
+                let mask = self.read(operand, size);
+                let register = decoded.vex.map_or(0, |vex| vex.register);
+                let source = self.extend(self.register(register, size), 8);
+                (source.into(), self.extend(mask, 8).into())
+            }
+        };
+        self.block.push((Op::Arg(0), Value::Const(operation as u64 | (size as u64) << 8, 2)));
+        let output = self.block.alloc_tmp(8);
+        self.block.push((output, Op::PcodeOp(helper), (first, second)));
+        match operation {
+            BitOperation::SwapBytes if decoded.opcode == 0xF1 => self.write(operand, output.truncate(size)),
+            BitOperation::Checksum => {
+                let size = decoded.operand_size.max(4);
+                self.set_register(destination, output.truncate(size));
+            }
+            _ => self.set_register(destination, output.truncate(size)),
+        }
+    }
+
     fn emit_decimal_adjust(&mut self, helper: u16) {
         let flags = self.registers.flags;
         let accumulator = self.registers.general[RAX as usize].truncate(2);
@@ -747,6 +807,30 @@ impl Emitter<'_> {
             self.copy(flags.overflow, 0_u8);
         }
     }
+}
+
+/// Run a `BitOperation`. The first argument has its number and the size of the operand.
+pub fn compute_bits(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
+    const POLYNOMIAL: u32 = 0x82F6_3B78;
+
+    let [operation, size, ..] = cpu.args[0].to_le_bytes();
+    let (a, b) = (cpu.read::<u64>(inputs[0]), cpu.read::<u64>(inputs[1]));
+    let set_bits = (0..64).filter(|bit| b >> bit & 1 != 0).enumerate();
+    let result = match operation {
+        _ if operation == BitOperation::SwapBytes as u8 => a.swap_bytes() >> (64 - 8 * size as u32),
+        _ if operation == BitOperation::Checksum as u8 => {
+            b.to_le_bytes()[..size as usize].iter().fold(a as u32, |checksum, byte| {
+                (0..8).fold(checksum ^ *byte as u32, |checksum, _| {
+                    checksum >> 1 ^ if checksum & 1 != 0 { POLYNOMIAL } else { 0 }
+                })
+            }) as u64
+        }
+        _ if operation == BitOperation::Deposit as u8 => {
+            set_bits.fold(0, |result, (i, bit)| result | (a >> i & 1) << bit)
+        }
+        _ => set_bits.fold(0, |result, (i, bit)| result | (a >> bit & 1) << i),
+    };
+    cpu.write_var::<u64>(output, result);
 }
 
 /// Run `aaa`, `aas`, `aam`, `aad`, `daa` or `das`. The lower half of the input and of the output is AX, then come the

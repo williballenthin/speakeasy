@@ -10,17 +10,16 @@ import struct
 from pathlib import Path
 
 from speakeasy.config import SpeakeasyConfig
-from speakeasy.profiler_events import NetTrafficProtocol
+from speakeasy.profiler import Run
 from speakeasy.windows import fileman, netman
-from speakeasy.windows.cryptman import CryptoApiError, CryptoApiKey, CryptoManager
-from speakeasy.windows.driveman import DriveManager
-from speakeasy.windows.fileman import FileManager
-from speakeasy.windows.handles import HandleTable
+from speakeasy.windows.cryptman import CryptoApiError, CryptoApiKey
 from speakeasy.windows.ioman import IoManager
-from speakeasy.windows.netman import NetworkManager, WininetComponent, WininetInstance, WininetRequest, WininetSession
-from speakeasy.windows.objman import HandleAllocator
-from speakeasy.windows.regman import RegistryManager, get_program_files_values
-from speakeasy.windows.sessman import SessionManager, Window
+from speakeasy.windows.netman import WininetComponent, WininetInstance, WininetRequest, WininetSession
+from speakeasy.windows.objman import Process
+from speakeasy.windows.regman import get_program_files_values
+from speakeasy.windows.sessman import Window
+from speakeasy.windows.win32 import Win32Emulator
+from speakeasy.winenv.arch import ARCH_AMD64, ARCH_X86
 from speakeasy.winenv.defs.enums import REG_VALUE_TYPE
 
 FILL = {"byte": "0x41", "size": 5}
@@ -36,8 +35,8 @@ CONFIG = {
         ]
     },
     "modules": {
-        "user": [{"name": "ntdll", "base_addr": 1, "path": "C:\\Windows\\system32\\ntdll.dll"}],
-        "system": [{"name": "hal", "base_addr": 2, "path": "C:\\Windows\\hal.dll"}],
+        "user": [{"name": "ntdll", "base_addr": 0x7C000000, "path": "C:\\Windows\\system32\\ntdll.dll"}],
+        "system": [{"name": "hal", "base_addr": 0x7D000000, "path": "C:\\Windows\\hal.dll"}],
     },
     "registry": {
         "keys": [
@@ -153,56 +152,14 @@ URLS = [
 ]
 
 
-class Emulator:
-    """The part of the emulator that the managers use. It keeps the events."""
-
-    def __init__(self, config):
-        self.config = config
-        self.events = []
-        self.allocator = HandleAllocator(p.pid for p in config.processes if p.pid is not None)
-        self.table = HandleTable(self.allocator, lambda obj: None)
-        self.process = None
-        self.fileman = FileManager(config, self)
-        self.regman = RegistryManager(self.get_handle_table, config.registry, os_ver=config.system.os_ver, emu=self)
-        self.netman = NetworkManager(self.allocator, config=config.network, emu=self)
-        self.cryptman = CryptoManager(self.allocator)
-        self.driveman = DriveManager(config=config.system.drives)
-        self.sessman = SessionManager(config, self.allocator)
-
-    def get_handle_table(self):
-        return self.table
-
-    def get_current_process(self):
-        return self.process
-
-    def record_file_event(
-        self, path, event_type, data=None, handle=0, disposition=None, access=None, buffer=0, size=None
-    ):
-        self.record_access("file", path, event_type, None, data, handle, disposition, access, buffer, size)
-
-    def record_registry_event(
-        self, path, event_type, value_name=None, data=None, handle=0, disposition=None, access=None, buffer=0, size=None
-    ):
-        self.record_access("reg", path, event_type, value_name, data, handle, disposition, access, buffer, size)
-
-    def record_access(self, kind, path, event_type, name, data, handle, disposition, access, buffer, size):
-        self.events.append([
-            kind, path, event_type.value, name, list(data or b""), handle or 0, disposition or [], access or [], buffer, size,
-        ])  # fmt: skip
-
-    def record_dns_event(self, domain, ip=""):
-        self.events.append(["dns", domain, ip])
-
-    def record_network_event(self, server, port, typ=None, proto=NetTrafficProtocol.UNKNOWN, data=b"", method=""):
-        self.events.append(["net", server, port, typ and typ.value, proto.value, list(data), method])
-
-    def record_http_event(self, server, port, headers="", body=b"", secure=False):
-        self.events.append(["http", server, port, headers, list(body), secure])
-
-
-class Process:
-    def __init__(self, path):
-        self.path = path
+def make_emulator(config, arch, process_path):
+    """Create the machine, with a process if process_path is given."""
+    emu = Win32Emulator(config)
+    emu.init_machine(arch)
+    if process_path:
+        emu.set_current_process(Process(emu, path=process_path))
+        emu.fileman.add_existing_file("C:\\Sample.exe", b"MZ")
+    return emu
 
 
 def describe_file(f):
@@ -265,7 +222,7 @@ class Files:
             self.handles.append(handle or 0)
             return handle
         if op in ("read", "write", "seek", "append", "clear"):
-            f = self.emu.table.get(args[0], fileman.File)
+            f = self.emu.get_handle_table().get(args[0], fileman.File)
             if f is None:
                 return None
             if op == "read":
@@ -317,7 +274,7 @@ class Files:
         if op == "dropped":
             return [[f.path, f.get_hash(), f.get_size()] for f in fm.get_dropped_files()]
         if op == "close":
-            return self.emu.table.close(args[0])
+            return self.emu.get_handle_table().close(args[0])
         if op == "path_info":
             return [
                 fileman.is_null_device(args[0]),
@@ -724,38 +681,32 @@ def make_config(rng, name):
 
 def run_scenario(rng, name, count):
     config = make_config(rng, name)
-    try:
-        emu = Emulator(SpeakeasyConfig.model_validate(config))
-    except Exception as err:
-        return {"name": name, "config": config, "error": str(err)}
+    arch = rng.choice([ARCH_X86, ARCH_AMD64])
     process_path = rng.choice([None, "C:\\sample.exe", "C:\\other.exe"])
-    if process_path:
-        emu.process = Process(process_path)
-        emu.fileman.add_existing_file("C:\\Sample.exe", b"MZ")
+    start = {"name": name, "config": config, "arch": arch, "process": process_path}
+    try:
+        emu = make_emulator(SpeakeasyConfig.model_validate(config), arch, process_path)
+    except Exception as err:
+        return {**start, "error": str(err)}
     scenario = SCENARIOS[name](emu, rng)
     steps = []
     for _ in range(count):
         op = scenario.make(rng.choice(scenario.names))
+        # The profiler merges the events of one run. A run for each operation shows the events of each operation.
+        emu.curr_run = Run()
         try:
             result = {"ok": scenario.run(*op)}
         except Exception as err:
             result = {"error": str(err)}
-        steps.append([op, result, emu.events])
-        emu.events = []
-    return {
-        "name": name,
-        "config": config,
-        "process": process_path,
-        "setup": getattr(scenario, "setup", None),
-        "steps": steps,
-    }
+        steps.append([op, result, [event.model_dump(mode="json", exclude_none=True) for event in emu.curr_run.events]])
+    return {**start, "setup": getattr(scenario, "setup", None), "steps": steps}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int, default=2, help="number of runs of each scenario")
     parser.add_argument("--steps", type=int, default=60, help="number of operations of each run")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args()
     logging.disable()
     rng = random.Random(args.seed)

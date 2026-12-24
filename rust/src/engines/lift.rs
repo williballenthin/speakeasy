@@ -14,7 +14,7 @@ use super::{
     decode::{self, CS, DecodeError, Decoded, OpcodeMap},
     emit::{Emitter, Operand, Registers},
     integer::{self, IntegerInstruction},
-    system::SystemInstruction,
+    system::{self, SystemInstruction},
     vector::{self, FloatCompare, Inputs, Place, VectorInstruction},
     x87::{self, MemoryKind, MemoryUse, X87},
 };
@@ -35,6 +35,8 @@ enum Source {
     Specification,
     /// The engine runs the instruction, see `system`.
     System,
+    /// The instruction changes nothing.
+    Nothing,
     X87,
     Integer(IntegerInstruction),
     Vector(VectorInstruction),
@@ -46,6 +48,8 @@ impl Source {
     fn from_decoded(decoded: &Decoded) -> Self {
         if SystemInstruction::from_decoded(decoded).is_some() {
             Self::System
+        } else if system::is_ignored(decoded) {
+            Self::Nothing
         } else if decoded.map == OpcodeMap::OneByte && matches!(decoded.opcode, 0xD8..=0xDF) {
             Self::X87
         } else if let Some(instruction) = IntegerInstruction::from_decoded(decoded) {
@@ -133,6 +137,7 @@ pub struct Patcher {
     vector_helper: PcodeOpId,
     compare_helper: PcodeOpId,
     decimal_helper: PcodeOpId,
+    bit_helper: PcodeOpId,
     /// The operation that adds the base of a segment to a 16-bit offset.
     segment_operation: Option<PcodeOpId>,
 }
@@ -167,10 +172,11 @@ impl Patcher {
             x87.run(cpu, opcode, modrm);
         });
         let first = cpu.arch.sleigh.user_ops.len() as PcodeOpId;
-        let (vector_helper, compare_helper, decimal_helper) = (first, first + 1, first + 2);
+        let [vector_helper, compare_helper, decimal_helper, bit_helper] = [0, 1, 2, 3].map(|i| first + i);
         cpu.set_helper(vector_helper, run_vector);
         cpu.set_helper(compare_helper, run_float_compare);
         cpu.set_helper(decimal_helper, integer::adjust_decimal);
+        cpu.set_helper(bit_helper, integer::compute_bits);
         Ok(Self {
             instruction,
             registers,
@@ -179,6 +185,7 @@ impl Patcher {
             vector_helper,
             compare_helper,
             decimal_helper,
+            bit_helper,
             segment_operation: cpu.arch.sleigh.get_userop("segment"),
         })
     }
@@ -204,10 +211,12 @@ impl Patcher {
                 emitter.complete_integer();
             }
             Source::System => emitter.block.push((Op::Exception, (SYSTEM_INSTRUCTION, 0_u64))),
+            Source::Nothing => {}
             Source::X87 => self.emit_x87(&mut emitter),
             Source::Integer(_) if decoded.opcode == 0xD4 && decoded.immediate == 0 => {
                 emitter.block.push((Op::Exception, (DIVIDE_ERROR, 0_u64)));
             }
+            Source::Integer(IntegerInstruction::Bits(operation)) => emitter.emit_bits(operation, self.bit_helper),
             Source::Integer(instruction) => emitter.emit_integer(instruction, self.decimal_helper),
             Source::Vector(instruction) => self.emit_vector(&mut emitter, &instruction),
             Source::FloatCompare(instruction) => self.emit_float_compare(&mut emitter, instruction),
@@ -456,6 +465,7 @@ fn uses_mmx(decoded: &Decoded) -> bool {
     match decoded.map {
         OpcodeMap::OneByte => false,
         OpcodeMap::TwoByte => match decoded.opcode {
+            0x0F => true,
             0x2A | 0x2C | 0x2D => decoded.repeat.is_none(),
             0xD6 => decoded.repeat.is_some(),
             0x60..=0x77 | 0x7E | 0x7F | 0xC4 | 0xC5 | 0xD1..=0xFE => !has_prefix,

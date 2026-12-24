@@ -826,7 +826,7 @@ fn read_static_import_slots(
             // The PE parser dropped this symbol. Read its ordinal or name from the thunk.
             None if is_ordinal => Symbol::Ordinal(value & 0xFFFF),
             None => match read_name() {
-                // The Python version fails for each name that it reads from relocated file data.
+                // The name check does not accept a name from new file data.
                 Ok(name) if pe.has_new_data && !name.is_empty() && name.is_ascii() => {
                     return Err(PeError::Other("unhashable type: 'bytearray'".to_owned()));
                 }

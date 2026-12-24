@@ -1,7 +1,7 @@
 //! A parser for PE files that accepts malformed files.
 //!
-//! Malware often has headers and tables that do not follow the format. The parser follows the rules of the Python
-//! module `pefile`: it accepts and rejects the same files, and it stops at the same table entries. The names of the
+//! Malware often has headers and tables that do not follow the format. The parser follows the rules of the
+//! library `pefile`: it accepts and rejects the same files, and it stops at the same table entries. The names of the
 //! structs, the fields and the methods are the names of `pefile`. The parser keeps only the values that Speakeasy
 //! uses. It reads the other tables too, because their errors can reject a file and because `write` restores them.
 use std::{
@@ -65,7 +65,7 @@ pub enum PeError {
     Format(String),
     /// The file has a value that the emulator does not support (`ValueError`).
     Value(String),
-    /// The parser cannot continue. The Python version raises an exception that its callers do not expect here.
+    /// The parser cannot continue because of a value that it does not expect.
     Other(String),
 }
 
@@ -162,7 +162,7 @@ fn is_valid_export_name(name: &[u8]) -> bool {
     name.iter().all(|c| c.is_ascii_alphanumeric() || b"!\"#$%&'()*+,-./:<>?[\\]^_`{|}~@".contains(c))
 }
 
-/// Get the range of `data[start:end]` in Python, where a negative index counts from the end.
+/// Get the range between two indexes, where a negative index counts from the end.
 fn slice_range(start: i128, end: i128, length: usize) -> Range<usize> {
     let clamp = |index: i128| {
         let index = if index < 0 { index + length as i128 } else { index };
@@ -528,7 +528,8 @@ impl Pe {
             return format_error("Invalid e_lfanew value, probably not a PE file");
         }
 
-        let signature = self.data.get(nt_headers_offset..nt_headers_offset + 4).map_or(0, |data| get_u32(data, 0));
+        let signature =
+            self.data.get(nt_headers_offset..nt_headers_offset + 4).map_or(0, |data| get_u32(data, 0));
         self.records.add(nt_headers_offset as u64, 4);
         match (signature, signature as u16) {
             (0, _) => return format_error("NT Headers not found."),
@@ -595,7 +596,11 @@ impl Pe {
                 header.resize(header.len() + 128, 0);
             }
             header.truncate(size);
-            this.records.records.push(Record { offset: offset as u64, size, bytes: Some(header.clone().into()) });
+            this.records.records.push(Record {
+                offset: offset as u64,
+                size,
+                bytes: Some(header.clone().into()),
+            });
             Some(header)
         };
         let missing = || PeError::Format("No Optional Header found, invalid PE32 or PE32+ file.".to_owned());
@@ -664,7 +669,8 @@ impl Pe {
     #[allow(non_snake_case)]
     pub fn adjust_SectionAlignment(&self, value: u32) -> u32 {
         let header = &self.OPTIONAL_HEADER;
-        let alignment = if header.SectionAlignment < 0x1000 { header.FileAlignment } else { header.SectionAlignment };
+        let alignment =
+            if header.SectionAlignment < 0x1000 { header.FileAlignment } else { header.SectionAlignment };
         if alignment == 0 { value } else { value / alignment * alignment }
     }
 
@@ -706,7 +712,7 @@ impl Pe {
                 u64::from(section.PointerToRawData_adj) > file_size,
                 section.Misc_VirtualSize > 0x1000_0000,
                 section.VirtualAddress_adj > 0x1000_0000,
-                file_alignment != 0 && raw_data % file_alignment != 0,
+                file_alignment != 0 && !raw_data.is_multiple_of(file_alignment),
             ];
             if errors.iter().filter(|error| **error).count() >= 3 {
                 break;
@@ -714,7 +720,9 @@ impl Pe {
 
             // `is_driver` parses the import directory. This fails if the parser does not have all sections yet.
             let writable_code = IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE;
-            if section.Characteristics & writable_code == writable_code && trim_nulls(&section.Name) == b"PAGE" {
+            if section.Characteristics & writable_code == writable_code
+                && trim_nulls(&section.Name) == b"PAGE"
+            {
                 self.is_driver_in_parse()?;
             }
             // Windows reads the raw data at the virtual address if the two are equal and the alignment is small.
@@ -878,7 +886,9 @@ impl Pe {
     /// Get the RVA of an offset in the file.
     pub fn get_rva_from_offset(&self, offset: u64) -> Option<u64> {
         if let Some(section) = self.get_section_by_offset(offset) {
-            return Some(offset - u64::from(section.PointerToRawData_adj) + u64::from(section.VirtualAddress_adj));
+            return Some(
+                offset - u64::from(section.PointerToRawData_adj) + u64::from(section.VirtualAddress_adj),
+            );
         }
         // An offset before the first section is in the headers, where the RVA is equal to the offset.
         let lowest = self.sections.iter().map(|section| u64::from(section.VirtualAddress_adj)).min();
@@ -917,7 +927,8 @@ impl Pe {
         let mut data = self.data[self.get_data_range(rva, Some(requested))?].to_vec();
         let mut start = 0;
         let length = loop {
-            let found = data.get(start..).and_then(|data| data.windows(2).position(|window| window == [0, 0]));
+            let found =
+                data.get(start..).and_then(|data| data.windows(2).position(|window| window == [0, 0]));
             match found.map(|position| start + position) {
                 None => {
                     let size = data.len() as i128;
@@ -944,7 +955,11 @@ impl Pe {
     }
 
     /// Get the `N` bytes of a structure from a range in the file, and the record of the structure.
-    fn unpack<const N: usize>(&mut self, range: Range<usize>, offset: u64) -> Option<([u8; N], Option<usize>)> {
+    fn unpack<const N: usize>(
+        &mut self,
+        range: Range<usize>,
+        offset: u64,
+    ) -> Option<([u8; N], Option<usize>)> {
         let bytes = self.data[range].first_chunk::<N>().copied()?;
         Some((bytes, self.records.add(offset, N)))
     }
@@ -973,7 +988,11 @@ impl Pe {
     // The data directories.
 
     /// Parse the import directory. With `dllnames_only`, the descriptors have no symbols.
-    pub fn parse_import_directory(&mut self, mut rva: u64, dllnames_only: bool) -> PeResult<Vec<ImportDescData>> {
+    pub fn parse_import_directory(
+        &mut self,
+        mut rva: u64,
+        dllnames_only: bool,
+    ) -> PeResult<Vec<ImportDescData>> {
         let mut descriptors = Vec::new();
         let mut error_count = 0;
         while let Some(range) = catch_format(self.get_data_range(rva, Some(20)))? {
@@ -989,7 +1008,8 @@ impl Pe {
 
             let mut imports = Vec::new();
             if !dllnames_only {
-                let table = self.parse_imports(original_first_thunk.into(), first_thunk.into(), max_length, false);
+                let table =
+                    self.parse_imports(original_first_thunk.into(), first_thunk.into(), max_length, false);
                 imports = catch_format(table)?.unwrap_or_default();
                 if error_count > 5 {
                     break;
@@ -1064,7 +1084,9 @@ impl Pe {
                 continue;
             }
             let ordinal = import_by_ordinal.then_some(value as u16);
-            if ordinal.is_some_and(|ordinal| ordinal != 0) || name.as_ref().is_some_and(|name| !name.is_empty()) {
+            if ordinal.is_some_and(|ordinal| ordinal != 0)
+                || name.as_ref().is_some_and(|name| !name.is_empty())
+            {
                 let address = first_thunk.wrapping_add(self.OPTIONAL_HEADER.ImageBase) + index as u64 * width;
                 imports.push(ImportData {
                     import_by_ordinal,
@@ -1088,7 +1110,12 @@ impl Pe {
     }
 
     /// Read a thunk table. Return an empty table if its entries are not those of a table of names and ordinals.
-    fn get_import_table(&mut self, mut rva: u64, max_length: i64, contains_addresses: bool) -> PeResult<Vec<Thunk>> {
+    fn get_import_table(
+        &mut self,
+        mut rva: u64,
+        max_length: i64,
+        contains_addresses: bool,
+    ) -> PeResult<Vec<Thunk>> {
         const MAX_ADDRESS_SPREAD: u64 = 128 << 20;
         const MAX_REPEATED_ADDRESSES: u32 = 15;
         let is_pe_plus = self.PE_TYPE == Some(OPTIONAL_HEADER_MAGIC_PE_PLUS);
@@ -1129,7 +1156,8 @@ impl Pe {
                     return Ok(Vec::new());
                 }
             } else if address_of_data != 0 {
-                let addresses = if address_of_data >> 32 != 0 { &mut addresses_64 } else { &mut addresses_32 };
+                let addresses =
+                    if address_of_data >> 32 != 0 { &mut addresses_64 } else { &mut addresses_32 };
                 if !addresses.add(address_of_data) {
                     repeated_address += 1;
                 }
@@ -1169,7 +1197,8 @@ impl Pe {
                 let [new_name, new_addresses, new_names, new_bound, new_unload] =
                     [name, addresses, names, bound, unload].map(normalize);
                 // `pefile` writes the address of the unload table also in the field of the module handle.
-                let values = [new_name, normalize(new_unload), new_addresses, new_names, new_bound, new_unload];
+                let values =
+                    [new_name, normalize(new_unload), new_addresses, new_names, new_bound, new_unload];
                 (name, addresses, names) = (new_name, new_addresses, new_names);
                 for (index, value) in values.into_iter().enumerate() {
                     self.records.change(record, 4 + 4 * index, 4, value.into());
@@ -1190,7 +1219,13 @@ impl Pe {
                 break;
             }
             if let Some(dll) = self.get_dll_name(name)? {
-                descriptors.push(DelayImportDescData { szName: name, pIAT: addresses, pINT: names, dll, imports });
+                descriptors.push(DelayImportDescData {
+                    szName: name,
+                    pIAT: addresses,
+                    pINT: names,
+                    dll,
+                    imports,
+                });
             }
         }
         Ok(descriptors)
@@ -1208,9 +1243,12 @@ impl Pe {
         };
         let Some(names) = catch_format(read_table(names_rva, name_count))? else { return Ok(None) };
         let Some(ordinals) = catch_format(read_table(ordinals_rva, name_count))? else { return Ok(None) };
-        let Some(functions) = catch_format(read_table(functions_rva, function_count))? else { return Ok(None) };
+        let Some(functions) = catch_format(read_table(functions_rva, function_count))? else {
+            return Ok(None);
+        };
         let (names, ordinals, functions) = (&self.data[names], &self.data[ordinals], &self.data[functions]);
-        let get_dword = |table: &[u8], index: usize| table.get(index * 4..index * 4 + 4).map(|data| get_u32(data, 0));
+        let get_dword =
+            |table: &[u8], index: usize| table.get(index * 4..index * 4 + 4).map(|data| get_u32(data, 0));
 
         // The number of entries between the start of a table and the end of the raw data of its section.
         let get_limit = |rva: u32, count: u32| -> PeResult<usize> {
@@ -1233,7 +1271,9 @@ impl Pe {
             let Some(ordinal) = ordinal.filter(|ordinal| ordinal * 4 < functions.len()) else {
                 return Ok(None);
             };
-            let Some(address) = get_dword(functions, ordinal).filter(|address| *address != 0) else { continue };
+            let Some(address) = get_dword(functions, ordinal).filter(|address| *address != 0) else {
+                continue;
+            };
             if in_directory(address) {
                 self.get_string_at_rva(address.into(), MAX_STRING_LENGTH)?;
                 if catch_format(self.get_offset_from_rva(address.into()))?.is_none() {
@@ -1320,7 +1360,12 @@ impl Pe {
             if block_rva > image_size || block_size > image_size {
                 break;
             }
-            blocks.push(self.parse_relocations(rva + 8, block_rva, i128::from(block_size) - 8, entry_size)?);
+            blocks.push(self.parse_relocations(
+                rva + 8,
+                block_rva,
+                i128::from(block_size) - 8,
+                entry_size,
+            )?);
             if block_size == 0 {
                 break;
             }
@@ -1336,8 +1381,12 @@ impl Pe {
         size: i128,
         entry_size: Option<usize>,
     ) -> PeResult<Vec<RelocationData>> {
-        let Some(range) = catch_format(self.get_data_range(data_rva, Some(size)))? else { return Ok(Vec::new()) };
-        let Some(file_offset) = catch_format(self.get_offset_from_rva(data_rva))? else { return Ok(Vec::new()) };
+        let Some(range) = catch_format(self.get_data_range(data_rva, Some(size)))? else {
+            return Ok(Vec::new());
+        };
+        let Some(file_offset) = catch_format(self.get_offset_from_rva(data_rva))? else {
+            return Ok(Vec::new());
+        };
         // Two equal entries in one block are not valid. An entry of the base relocation table is its offset and type.
         let key_mask = if entry_size.is_none() { 0xFFFF } else { 0xFFF };
         let entry_size = entry_size.unwrap_or(2);
@@ -1369,8 +1418,9 @@ impl Pe {
             Some(OPTIONAL_HEADER_MAGIC_PE_PLUS) => LOAD_CONFIG_DIRECTORY64,
             _ => return Ok(None),
         };
-        let size = catch_format(self.get_data_range(rva, Some(4)))?
-            .and_then(|range| self.data[range].first_chunk::<4>().map(|data| u32::from_le_bytes(*data) as usize));
+        let size = catch_format(self.get_data_range(rva, Some(4)))?.and_then(|range| {
+            self.data[range].first_chunk::<4>().map(|data| u32::from_le_bytes(*data) as usize)
+        });
         // An old structure has only the first fields. If the size is not the end of a field, use all fields.
         let mut end = 0;
         let last = format.iter().position(|(field_size, _)| {
@@ -1455,7 +1505,9 @@ impl Pe {
 
     fn parse_debug_directory(&mut self, rva: u64, size: u64) -> PeResult<()> {
         for index in 0..size / 28 {
-            let Some(range) = catch_format(self.get_data_range(rva + 28 * index, Some(28)))? else { return Ok(()) };
+            let Some(range) = catch_format(self.get_data_range(rva + 28 * index, Some(28)))? else {
+                return Ok(());
+            };
             let file_offset = self.get_offset_from_rva(rva + 28 * index)?;
             let Some((entry, _)) = self.unpack::<28>(range, file_offset) else { return Ok(()) };
             let data_size = get_u32(&entry, 16) as usize;
@@ -1463,7 +1515,8 @@ impl Pe {
             let range = slice_range(offset.into(), i128::from(offset) + data_size as i128, self.data.len());
             let data = &self.data[range];
             // Record a structure with a header and a variable part of the given total size.
-            let mut unpack = |size: usize| (data.len() >= size).then(|| self.records.add(offset, size)).is_some();
+            let mut unpack =
+                |size: usize| (data.len() >= size).then(|| self.records.add(offset, size)).is_some();
             match get_u32(&entry, 12) {
                 2 if data.starts_with(b"RSDS") => {
                     unpack(data_size.max(24));
@@ -1504,7 +1557,8 @@ impl Pe {
                 // The table can end at the first section after it.
                 let next = self.sections.iter().map(|section| section.PointerToRawData);
                 let next = next.filter(|pointer| i64::from(*pointer) > file_offset).min();
-                let Some(section) = next.and_then(|pointer| self.get_section_by_offset(pointer.into())) else {
+                let Some(section) = next.and_then(|pointer| self.get_section_by_offset(pointer.into()))
+                else {
                     return Ok(());
                 };
                 i64::from(section.PointerToRawData) - file_offset
@@ -1617,15 +1671,22 @@ impl Pe {
                 name_index = Some(names.len() - 1);
             }
 
-            let mut resource =
-                ResourceDirEntryData { Id: name as u16, name: None, id: entry_id, directory: None, data: None };
+            let mut resource = ResourceDirEntryData {
+                Id: name as u16,
+                name: None,
+                id: entry_id,
+                directory: None,
+                data: None,
+            };
             if is_directory {
                 // A directory that contains itself has no end.
                 if directories.contains(&target) {
                     break;
                 }
                 let directories = [directories, &[target]].concat();
-                let Some(directory) = self.parse_resources_directory(target, base_rva, level + 1, &directories)? else {
+                let Some(directory) =
+                    self.parse_resources_directory(target, base_rva, level + 1, &directories)?
+                else {
                     break;
                 };
                 if entry_id == Some(RT_STRING) {
@@ -1643,7 +1704,9 @@ impl Pe {
                 let versions: Vec<_> = entries
                     .last()
                     .and_then(|entry| entry.directory.as_ref()?.entries.first()?.directory.as_ref())
-                    .map(|directory| directory.entries.iter().filter_map(|entry| entry.data.clone()).collect())
+                    .map(|directory| {
+                        directory.entries.iter().filter_map(|entry| entry.data.clone()).collect()
+                    })
                     .unwrap_or_default();
                 for version in versions {
                     self.parse_version_information(version.OffsetToData.into(), version.Size)?;
@@ -1665,7 +1728,11 @@ impl Pe {
     /// Read the string resources, because a read selects the section of the next lookup.
     fn read_resource_strings(&self, directory: &ResourceDirData) -> PeResult<()> {
         for resource in directory.entries.iter().filter(|resource| resource.id.is_some()) {
-            for data in resource.directory.iter().flat_map(|languages| &languages.entries).filter_map(|e| e.data.as_ref())
+            for data in resource
+                .directory
+                .iter()
+                .flat_map(|languages| &languages.entries)
+                .filter_map(|e| e.data.as_ref())
             {
                 catch_format(self.get_data_range(data.OffsetToData.into(), Some(data.Size.into())))?;
             }
@@ -1746,7 +1813,12 @@ impl Pe {
                         let language = self.get_string_u_at_rva(rva + position + HEADER_SIZE, 1 << 16);
                         let Some(language) = catch_format(language)? else { break };
                         let first = align(position + HEADER_SIZE + get_text_size(&language));
-                        strings.extend(self.parse_version_strings(rva, first, position + table_length, &read)?);
+                        strings.extend(self.parse_version_strings(
+                            rva,
+                            first,
+                            position + table_length,
+                            &read,
+                        )?);
                         let next = align(table_length + position);
                         if next == position {
                             break;
@@ -1811,7 +1883,12 @@ impl Pe {
     /// If the file has no relocation directory, the image base does not change.
     pub fn relocate_image(&mut self, new_image_base: u64) -> PeResult<()> {
         let difference = i128::from(new_image_base) - i128::from(self.OPTIONAL_HEADER.ImageBase);
-        if self.OPTIONAL_HEADER.DATA_DIRECTORY.get(IMAGE_DIRECTORY_ENTRY_BASERELOC).is_none_or(|entry| entry.Size == 0) {
+        if self
+            .OPTIONAL_HEADER
+            .DATA_DIRECTORY
+            .get(IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            .is_none_or(|entry| entry.Size == 0)
+        {
             return Ok(());
         }
         if self.DIRECTORY_ENTRY_BASERELOC.is_none() {
@@ -1821,7 +1898,8 @@ impl Pe {
             self.original_data = Some(self.data.clone());
         }
         let blocks = self.DIRECTORY_ENTRY_BASERELOC.take();
-        let result = blocks.iter().flatten().try_for_each(|entries| self.apply_relocations(entries, difference));
+        let result =
+            blocks.iter().flatten().try_for_each(|entries| self.apply_relocations(entries, difference));
         self.DIRECTORY_ENTRY_BASERELOC = blocks;
         result?;
 
@@ -1831,7 +1909,9 @@ impl Pe {
         // The optional header is the last header before the data directories.
         let header = 3 + usize::from(is_pe_plus);
         self.records.change(Some(header), base_offset, width, new_image_base.into());
-        for import in self.DIRECTORY_ENTRY_IMPORT.iter_mut().flatten().flat_map(|descriptor| &mut descriptor.imports) {
+        for import in
+            self.DIRECTORY_ENTRY_IMPORT.iter_mut().flatten().flat_map(|descriptor| &mut descriptor.imports)
+        {
             // `pefile` writes the address of the IAT slot also in the import lookup table.
             let address = i128::from(import.address) + difference;
             import.address = address as u64;
@@ -1870,9 +1950,13 @@ impl Pe {
         let mut entries = entries.iter();
         while let Some(entry) = entries.next() {
             let (width, value) = match entry.r#type {
-                IMAGE_REL_BASED_HIGH => (2, ((self.read_relocated(entry.rva, 2, "+")? + difference) >> 16) & 0xFFFF),
+                IMAGE_REL_BASED_HIGH => {
+                    (2, ((self.read_relocated(entry.rva, 2, "+")? + difference) >> 16) & 0xFFFF)
+                }
                 IMAGE_REL_BASED_LOW => (2, (self.read_relocated(entry.rva, 2, "+")? + difference) & 0xFFFF),
-                IMAGE_REL_BASED_HIGHLOW => (4, (self.read_relocated(entry.rva, 4, "+")? + difference) & 0xFFFF_FFFF),
+                IMAGE_REL_BASED_HIGHLOW => {
+                    (4, (self.read_relocated(entry.rva, 4, "+")? + difference) & 0xFFFF_FFFF)
+                }
                 IMAGE_REL_BASED_HIGHADJ => {
                     let Some(next) = entries.next() else { break };
                     let value = self.read_relocated(entry.rva, 2, "<<")? << 16;
@@ -1897,7 +1981,8 @@ impl Pe {
 
     /// Read the value of a relocation. The bytes of the headers are those before the relocation.
     fn read_relocated(&self, rva: u64, width: usize, operator: &str) -> PeResult<i128> {
-        let is_header = self.get_section_by_rva(rva)?.is_none() && self.header_size.is_some_and(|size| rva < size as u64);
+        let is_header =
+            self.get_section_by_rva(rva)?.is_none() && self.header_size.is_some_and(|size| rva < size as u64);
         let data = self.original_data.as_ref().filter(|_| is_header).unwrap_or(&self.data);
         // A word and a quadword can end at the end of the raw data only.
         let length = if width == 4 { Some(4) } else { None };
@@ -1954,7 +2039,8 @@ impl Pe {
         if self.DIRECTORY_ENTRY_IMPORT.is_none() {
             return Ok(false);
         }
-        let system_dlls: [&[u8]; 5] = [b"ntoskrnl.exe", b"hal.dll", b"ndis.sys", b"bootvid.dll", b"kdcom.dll"];
+        let system_dlls: [&[u8]; 5] =
+            [b"ntoskrnl.exe", b"hal.dll", b"ndis.sys", b"bootvid.dll", b"kdcom.dll"];
         if self.imports_from(&system_dlls) {
             return Ok(true);
         }
@@ -1963,12 +2049,20 @@ impl Pe {
             [b"page".as_slice(), b"paged"].contains(&trim_nulls(&name))
         };
         Ok(self.sections.iter().any(is_paged)
-            && [IMAGE_SUBSYSTEM_NATIVE, IMAGE_SUBSYSTEM_NATIVE_WINDOWS].contains(&self.OPTIONAL_HEADER.Subsystem))
+            && [IMAGE_SUBSYSTEM_NATIVE, IMAGE_SUBSYSTEM_NATIVE_WINDOWS]
+                .contains(&self.OPTIONAL_HEADER.Subsystem))
     }
 
     /// Test whether the file imports from one of the kernel modules that Speakeasy knows.
     pub(crate) fn is_speakeasy_driver(&self) -> bool {
-        self.imports_from(&[b"ntoskrnl.exe", b"hal.dll", b"ndis.sys", b"bootvid.dll", b"kdcom.dll", b"win32k.sys"])
+        self.imports_from(&[
+            b"ntoskrnl.exe",
+            b"hal.dll",
+            b"ndis.sys",
+            b"bootvid.dll",
+            b"kdcom.dll",
+            b"win32k.sys",
+        ])
     }
 
     fn imports_from(&self, dlls: &[&[u8]]) -> bool {

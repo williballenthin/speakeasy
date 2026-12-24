@@ -6,21 +6,22 @@ use std::{
 };
 
 use flate2::{Compression, read::GzDecoder, write::ZlibEncoder};
+use sleigh_data::Encoded;
 
 #[allow(dead_code)]
 #[path = "src/winenv/api/signature_tables.rs"]
 mod signature_tables;
+#[path = "src/engines/sleigh_compiler.rs"]
+mod sleigh_compiler;
+#[allow(dead_code)]
+#[path = "src/engines/sleigh_data.rs"]
+mod sleigh_data;
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    embed(
-        &root.join("deps").join("sleigh-x86"),
-        &["ldefs", "pspec", "cspec", "slaspec", "sinc"],
-        "include_str",
-        &out_dir.join("sleigh_files.rs"),
-    );
+    compile_specifications(&root.join("deps").join("sleigh-x86"), &out_dir);
     let resources = root.join("..").join("speakeasy").join("resources").join("win32");
     embed_export_files(&resources, &out_dir);
     for name in ["win32json_signatures", "phnt_signatures"] {
@@ -28,18 +29,16 @@ fn main() {
     }
 }
 
-/// Write `out`, Rust source for `FILES`: the name and contents of each file in `dir`
-/// with one of the `extensions`, included with `include` (`include_str` or `include_bytes`).
-fn embed(dir: &Path, extensions: &[&str], include: &str, out: &Path) {
-    println!("cargo:rerun-if-changed={}", dir.display());
-    let names = get_file_names(dir, extensions);
-    let ty = if include == "include_str" { "&str" } else { "&[u8]" };
-    let mut src = format!("pub static FILES: &[(&str, {ty})] = &[\n");
-    for name in names {
-        src.push_str(&format!("    ({name:?}, {include}!({:?})),\n", dir.join(&name)));
+/// Write the compiled specifications `x86.sleigh` and `x86-64.sleigh`.
+fn compile_specifications(directory: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed={}", directory.display());
+    println!("cargo:rerun-if-changed=src/engines/sleigh_compiler.rs");
+    println!("cargo:rerun-if-changed=src/engines/sleigh_data.rs");
+    for (name, is_64bit) in [("x86", false), ("x86-64", true)] {
+        let mut data = Vec::new();
+        sleigh_compiler::compile(directory, is_64bit).unwrap().encode(&mut data);
+        fs::write(out_dir.join(format!("{name}.sleigh")), data).unwrap();
     }
-    src.push_str("];\n");
-    fs::write(out, src).unwrap();
 }
 
 /// Get the names of the files in `dir` with one of the `extensions`, sorted.

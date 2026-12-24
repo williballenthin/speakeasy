@@ -58,10 +58,6 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 impl Case {
-    fn pc(&self) -> u64 {
-        self.result.registers[if self.bits == 64 { "RIP" } else { "EIP" }]
-    }
-
     /// Whether the case is a program that writes to its own code.
     fn changes_code(&self) -> bool {
         self.count > 1 && self.result.accesses.iter().any(|(address, is_write)| *is_write != 0 && address & !0xFFF == CODE)
@@ -104,6 +100,9 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
 
     const OWN_CODE: &str = "Unicorn starts an instruction a second time if it changes the code of its own block";
     const FLAGS: &str = "Unicorn does not always report the carry, adjust and overflow flags correctly after it stops";
+    const LOWEST_BIT: &str = "Unicorn inverts the carry flag of `blsi`";
+    const HIGH_BITS: &str = "Unicorn clears the highest bit for `bzhi` if the index is not smaller than the size";
+    const DEPOSIT: &str = "Unicorn does not clear the upper half of the result of `pdep` with a size of 4 bytes";
     const FLOAT_STATE: &str = "Unicorn does not stop the instructions that store an 80-bit value or the x87 state at a failed \
                                access, and changes the registers";
 
@@ -130,6 +129,9 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
             (last_event("memory") && case.result.events[0][1] == "read").then_some(INVALID)
         }
         "neg" if code.has_lock && matches!(part, "accesses" | "EFLAGS") => Some(LOCKED_NEG),
+        "blsi" if part == "EFLAGS" && difference == 1 => Some(LOWEST_BIT),
+        "bzhi" if problem.expected != problem.actual && difference & !0x8000_0000_8000_00C4 == 0 => Some(HIGH_BITS),
+        "pdep" if part.starts_with('R') && difference & 0xFFFF_FFFF == 0 => Some(DEPOSIT),
         "fscale" if problem.actual == "ffffc000000000000000" || part == "FPTAG" => Some(SCALE),
         "fbstp" if part == "memory" => Some(BCD),
         "fisttp" if matches!(part, "memory" | "events") => Some(FISTTP),
@@ -142,6 +144,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         _ if code.map == OpcodeMap::TwoByte && matches!(code.opcode, 0x60..=0x62) && part == "events" => {
             Some(LOW_HALF)
         }
+        "pi2fd" if part == "FPSW" => Some(MMX),
         _ if matches!(part, "FPSW" | "FPTAG") && last_event("memory") && code.map != OpcodeMap::OneByte => {
             Some(MMX)
         }
@@ -276,6 +279,7 @@ impl<'a> Machine<'a> {
         let engine = &mut self.engine;
         let mut code = unhex(&case.code);
         code.extend([0x90; 16]);
+        code.resize(0x1000, 0);
         engine.mem_write(CODE, &code).unwrap();
         let mut before = self.memory.to_vec();
         for (address, data) in &case.memory {
@@ -285,6 +289,7 @@ impl<'a> Machine<'a> {
         }
         engine.mem_write(DATA, &before).unwrap();
         engine.mem_write(GDT, &self.descriptors).unwrap();
+        engine.mem_write(TEB, &[0; 0x1000]).unwrap();
         engine.reset_registers();
         for (name, value) in self.selectors {
             write(engine, name, *value as u128);

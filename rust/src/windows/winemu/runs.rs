@@ -677,11 +677,16 @@ impl WindowsEmulator {
             self.count_executed_instructions(run, limits);
             match exit {
                 EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent => return Ok(()),
-                exit => match self.handle_engine_exit(exit) {
-                    Ok(EngineResult::Continue) => {}
-                    Ok(EngineResult::Fail(error)) => return Err(error),
-                    Err(error) => self.end_run_on_hook_error(&error),
-                },
+                exit => {
+                    let ends_emulation =
+                        matches!(exit, EngineExit::InvalidMemory { .. } | EngineExit::WatchedBlock { .. });
+                    match self.handle_engine_exit(exit) {
+                        Ok(EngineResult::Continue) => {}
+                        Ok(EngineResult::Fail(error)) => return Err(error),
+                        Err(error) if ends_emulation => self.end_run_on_hook_error(&error),
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             if self.stop_requested
                 || self.native_exit.is_some()
@@ -1337,7 +1342,8 @@ impl WindowsEmulator {
     /// Remove all access from the pages. The first access restores `perms` and raises a guard page exception.
     pub fn set_guard_pages(&mut self, address: u64, size: u64, perms: u32) -> Result<()> {
         let base = address & !(PAGE_SIZE - 1);
-        let end = address.saturating_add(size).next_multiple_of(PAGE_SIZE);
+        let end =
+            address.saturating_add(size).checked_next_multiple_of(PAGE_SIZE).unwrap_or(!(PAGE_SIZE - 1));
         for page in (base..end).step_by(PAGE_SIZE as usize) {
             self.guard_pages.insert(page, perms);
         }

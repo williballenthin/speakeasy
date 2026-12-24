@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import struct
 import sys
 import tempfile
@@ -62,9 +63,11 @@ class Memory:
 
     def __init__(self) -> None:
         self.ranges: list[tuple[int, bytearray]] = []
+        self.used: list[bytearray] = []
 
     def add(self, address: int, data: bytes) -> None:
         self.ranges.append((address, bytearray(data)))
+        self.used.append(bytearray(len(data)))
 
     def write(self, address: int, data: bytes) -> None:
         for start, contents in self.ranges:
@@ -72,20 +75,19 @@ class Memory:
                 contents[address - start : address - start + len(data)] = data
 
     def read(self, address: int, size: int) -> bytes:
-        for start, contents in self.ranges:
+        for (start, contents), used in zip(self.ranges, self.used, strict=True):
             if start <= address and address + size <= start + len(contents):
-                return bytes(contents[address - start : address - start + size])
+                offset = address - start
+                used[offset : offset + size] = b"\1" * size
+                return bytes(contents[offset : offset + size])
         raise ValueError("unmapped memory")
 
     def dump(self) -> list:
-        """Get the ranges and their bytes that are not zero."""
+        """Get the ranges and the bytes that were read, except zeros."""
         result = []
-        for start, contents in self.ranges:
-            chunks = [
-                [offset, contents[offset : offset + 32].hex()]
-                for offset in range(0, len(contents), 32)
-                if any(contents[offset : offset + 32])
-            ]
+        for (start, contents), used in zip(self.ranges, self.used, strict=True):
+            data = bytes(value if read else 0 for value, read in zip(contents, used, strict=True))
+            chunks = [[match.start(), match[0].hex()] for match in re.finditer(rb"[^\0]+(?:\0{1,4}[^\0]+)*", data)]
             result.append([start, len(contents), chunks])
         return result
 
@@ -493,7 +495,7 @@ def make_unwind_cases(rng: random.Random, scale: int) -> list:
             setattr(context, name, value)
         pc = base + rng.randrange(0xF00, 0x2100)
         handler_type = rng.choice([0, 1, 2])
-        case = {"memory": memory.dump(), "base": base, "pc": pc, "registers": registers, "type": handler_type}
+        case = {"base": base, "pc": pc, "registers": registers, "type": handler_type}
         table = unwind.FunctionTable(base + 0x2800, base, base + 0x1000, base + 0x2000, rng.choice([6, 6, 3, 900]))
         case["count"] = table.count
         for key, find in (
@@ -520,7 +522,7 @@ def make_unwind_cases(rng: random.Random, scale: int) -> list:
                 xmm = [[getattr(context, f"Xmm{i}").Low, getattr(context, f"Xmm{i}").High & U64] for i in range(16)]
                 frame = [info.establisher_frame & U64, info.handler, info.handler_data]
                 case["unwound"] = [frame, state, xmm]
-        cases.append(case)
+        cases.append(case | {"memory": memory.dump()})
     return cases
 
 

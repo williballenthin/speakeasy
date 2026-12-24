@@ -355,6 +355,12 @@ impl Unit<'_> {
         if a.is_unsupported() || b.is_unsupported() {
             return F80::DEFAULT_NAN;
         }
+        // Unicorn loses the carry of the sum of two significands with the exponent 0.
+        let is_sum = matches!(operation, 0 | 4 | 5) && (operation == 0) == (a.sign() == b.sign());
+        if is_sum && a.exponent() == 0 && b.exponent() == 0 {
+            let sign = if operation == 5 { b.high() } else { a.high() };
+            return self.pack(F80::new(sign, a.significand().wrapping_add(b.significand())).unpack());
+        }
         let (a, b) = (a.unpack(), b.unpack());
         let value = match operation {
             0 => a.add(b, rounding),

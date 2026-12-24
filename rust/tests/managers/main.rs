@@ -1,11 +1,14 @@
 //! Run the operations of `fixtures.json`, which `generate.py` writes with the Python version, and compare the results
 //! and the recorded events.
+use std::rc::Rc;
+
 use serde_json::{Value, json};
 use speakeasy::config::SpeakeasyConfig;
 use speakeasy::errors::Result;
+use speakeasy::profiler::Run;
 use speakeasy::shared::Shared;
-use speakeasy::windows::objman::Process;
-use speakeasy::windows::winemu::WindowsEmulator;
+use speakeasy::windows::objman::{Process, ProcessOptions};
+use speakeasy::windows::winemu::{EmulatorOptions, WindowsEmulator};
 
 mod crypto;
 mod files;
@@ -64,21 +67,31 @@ fn run_mixed(emu: &mut WindowsEmulator, op: &str, args: Args) -> Value {
     json!([status, to_hex(&data)])
 }
 
+/// Create the machine, with a process if `process_path` is given.
+fn make_emulator(
+    config: SpeakeasyConfig,
+    arch: u32,
+    process_path: Option<&str>,
+) -> Result<Box<WindowsEmulator>> {
+    let mut emu = WindowsEmulator::new(Rc::new(config), arch, false, EmulatorOptions::default())?;
+    if let Some(path) = process_path {
+        let process = Process::new(&mut emu, ProcessOptions { path, ..Default::default() })?;
+        emu.set_current_process(&process);
+        emu.fileman.add_existing_file("C:\\Sample.exe", b"MZ".to_vec());
+    }
+    Ok(emu)
+}
+
 /// Run one scenario and return the operations with another result.
 fn run_scenario(run: &Value) -> Vec<String> {
     let config = SpeakeasyConfig::model_validate(&run["config"].clone().into()).unwrap();
-    let mut emu = match WindowsEmulator::new(config) {
+    let mut emu = match make_emulator(config, run["arch"].as_u64().unwrap() as u32, run["process"].as_str()) {
         Ok(emu) => emu,
         Err(error) if error.to_string() == run["error"] => return Vec::new(),
         Err(error) => return vec![format!("{error} for {}", run["error"])],
     };
     if run["error"].is_string() {
         return vec![format!("no error for {}", run["error"])];
-    }
-    if let Some(path) = run["process"].as_str() {
-        let process = Process { id: 0x400, path: path.to_string(), cmdline: String::new() };
-        emu.current_process = Some(Shared::new(process));
-        emu.fileman.add_existing_file("C:\\Sample.exe", b"MZ".to_vec());
     }
     let name = run["name"].as_str().unwrap();
     let mut crypto = crypto::State::default();
@@ -89,6 +102,8 @@ fn run_scenario(run: &Value) -> Vec<String> {
     for step in run["steps"].as_array().unwrap() {
         let op = step[0][0].as_str().unwrap();
         let args = Args(&step[0].as_array().unwrap()[1..]);
+        let current_run = Shared::new(Run::new());
+        emu.curr_run = Some(current_run.clone());
         let result: Result<Value> = match name {
             "files" => files::run(&mut emu, op, args),
             "registry" => registry::run(&mut emu, op, args),
@@ -101,7 +116,7 @@ fn run_scenario(run: &Value) -> Vec<String> {
             Ok(value) => json!({"ok": value}),
             Err(error) => json!({"error": error.to_string()}),
         };
-        let events = json!(std::mem::take(&mut emu.events));
+        let events = json!(current_run.borrow().events);
         if result != step[1] || events != step[2] {
             let expected = format!("{} {}", step[1], step[2]);
             differences

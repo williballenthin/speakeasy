@@ -13,6 +13,7 @@ use crate::{
         common::{EMU_RESERVE_SIZE, EMU_RESERVED, EMU_RESERVED_END, EMU_RETURN_ADDR},
         cpu_exceptions::{self, CpuException},
         guest_callbacks::{self, CallbackError},
+        loaders::ImageSource,
         seh,
         winemu::{NativeExit, WindowsEmulator, runs::RaisedCpuException},
     },
@@ -123,8 +124,8 @@ impl WindowsEmulator {
     /// Handle the first instruction of a block that comes from other code into a watched range.
     fn hook_block(&mut self, address: u64) -> Result<()> {
         let is_api = self.api_registry.get_entry(address).is_some_and(|entry| entry.borrow().trap.is_some());
-        if is_api && self.emu_eng.previous_address != 0 {
-            self.api_call_site = Some((address, self.emu_eng.previous_address));
+        if is_api && self.prev_pc != 0 {
+            self.api_call_site = Some((address, self.prev_pc));
         }
         self.enter_changed_dyn_code(address)
     }
@@ -484,8 +485,16 @@ impl WindowsEmulator {
     fn handle_prot_fetch(&mut self, address: u64) -> Result<bool> {
         let is_synthetic = self.get_mod_from_addr(address).is_some_and(|module| Self::is_synthetic(&module));
         if !self.should_stop_on_faults && !is_synthetic && !self.api_registry.overlaps_traps(address, 1) {
-            let Some(region) = self.get_mem_region(address) else { return Ok(false) };
-            self.mem_protect(address & !(PAGE_SIZE - 1), PAGE_SIZE, region.perms | PERM_MEM_EXEC)?;
+            let page = address & !(PAGE_SIZE - 1);
+            let is_guest_pe = self
+                .get_mod_from_addr(address)
+                .is_some_and(|module| module.borrow().image.source == ImageSource::GuestPe);
+            if is_guest_pe {
+                let Some(region) = self.get_mem_region(address) else { return Ok(false) };
+                self.mem_protect(page, PAGE_SIZE, region.perms | PERM_MEM_EXEC)?;
+            } else {
+                self.emu_eng.allow_execution(page);
+            }
             return Ok(true);
         }
         let error = self.get_error_info(ErrorType::InvalidProtectFetch, address, Some("fetch"), None, None);
@@ -535,8 +544,7 @@ impl WindowsEmulator {
     /// The engine does not run the instructions that AVX, AVX2, AVX-512 and FMA add in all forms. A valid VEX or EVEX
     /// instruction is an `unsupported_cpu_feature`, because a CPU with AVX runs it.
     pub(super) fn get_invalid_instruction_error(&mut self, pc: u64) -> ErrorType {
-        let available = self.get_mem_region(pc).map_or(0, |region| region.end - pc + 1);
-        let data = self.mem_read(pc, available.min(DISASM_SIZE as u64) as usize).unwrap_or_default();
+        let Ok(data) = self.mem_read(pc, DISASM_SIZE) else { return ErrorType::InvalidInstruction };
         let is_vex = self.disasm_eng.disasm_detail(&data, pc).is_some_and(|(instruction, detail)| {
             VEX_PREFIXES.contains(&detail.opcode[0])
                 && !LEGACY_VEX_PREFIX_MNEMONICS.contains(&instruction.mnemonic.as_str())

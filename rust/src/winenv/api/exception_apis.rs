@@ -11,8 +11,19 @@ use crate::{
         seh, seh32, seh64,
         winemu::WindowsEmulator,
     },
-    winenv::api::api::{self, ApiContext},
+    winenv::{
+        api::api::{self, ApiContext},
+        defs::windows::windows::ExceptionContinueSearch,
+    },
 };
+
+/// `__C_specific_handler`, which the C runtimes also export.
+pub async fn c_specific_handler(co: &mut Coroutine, argv: &[u64]) -> Result<HandlerResult> {
+    if !co.emu().is_x64() {
+        return Ok(HandlerResult::Return(Some(ExceptionContinueSearch as u64)));
+    }
+    seh64::c_specific_handler(co, argv[0], argv[1], argv[2], argv[3]).await
+}
 
 pub struct ExceptionApis;
 
@@ -42,7 +53,7 @@ impl ExceptionApis {
         argv: Vec<u64>,
         _ctx: ApiContext,
     ) -> Result<HandlerResult> {
-        seh64::c_specific_handler(co, argv[0], argv[1], argv[2], argv[3]).await
+        c_specific_handler(co, &argv).await
     }
 
     #[apihook("RtlCaptureContext", argc = 1)]

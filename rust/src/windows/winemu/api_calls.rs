@@ -223,7 +223,7 @@ impl WindowsEmulator {
         param: &ParamSig,
         value: &crate::report_types::WideInt,
         index: usize,
-    ) -> Result<RenderedArg> {
+    ) -> RenderedArg {
         const XMM: [arch::Register; 4] =
             [arch::X86_REG_XMM0, arch::X86_REG_XMM1, arch::X86_REG_XMM2, arch::X86_REG_XMM3];
         let ptr_size = self.ptr_size;
@@ -238,15 +238,14 @@ impl WindowsEmulator {
             read_mem: &mut |address, size| self.mem_read(address, size),
             read_xmm: Some(&mut read_xmm),
         };
-        formatter.render_param(param, value, index)
+        formatter.render_param(param, value, index).unwrap_or_else(|error| {
+            log::debug!("failed to render {} ({}): {error}", param.name, param.code);
+            RenderedArg::new(format!("{value:#x}"), ApiArgType::Int)
+        })
     }
 
     /// Render the arguments of a call as the report shows them.
-    pub fn render_signature_args(
-        &mut self,
-        signature: &'static FuncSig,
-        argv: &[u64],
-    ) -> Result<Vec<RenderedArg>> {
+    pub fn render_signature_args(&mut self, signature: &'static FuncSig, argv: &[u64]) -> Vec<RenderedArg> {
         let values = signature.values_from_slots(argv, self.ptr_size);
         let params = signature.params.iter().zip(&values).enumerate();
         params.map(|(index, (param, value))| self.render_signature_arg(param, value, index)).collect()
@@ -324,7 +323,7 @@ impl WindowsEmulator {
 
         let argv = self.get_func_argv(conv, argc)?;
         let values = signature.values_from_slots(&argv, self.ptr_size);
-        let rendered = self.render_signature_args(signature, &argv)?;
+        let rendered = self.render_signature_args(signature, &argv);
         let args = sigfmt::get_call_args(signature, self.ptr_size, &rendered, &argv)?;
 
         let value = self.get_default_return(signature);
@@ -504,7 +503,7 @@ impl WindowsEmulator {
         // Render the arguments before the handler runs, while the memory they point to still holds what the caller passed.
         let args = match self.get_handler_signature(&call.dll, name, argc) {
             Some(signature) => {
-                let rendered = self.render_signature_args(signature, &argv)?;
+                let rendered = self.render_signature_args(signature, &argv);
                 HandlerArgs::from_signature(signature, self.ptr_size, &rendered, &argv)?
             }
             None => HandlerArgs::from_slots(&argv),

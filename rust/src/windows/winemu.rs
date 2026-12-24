@@ -29,7 +29,7 @@ use crate::{
     disasm::Disassembler,
     engines::icicle_eng::EmuEngine,
     errors::{EmuError, Result},
-    memmgr::{MapOptions, MemoryManager},
+    memmgr::MemoryManager,
     profiler::{AccessDetails, GuestCallbackFrame, InputMetadata, Profiler, Run},
     profiler_events::{EventType, NetTrafficProtocol, NetTrafficType, TracePosition},
     pyutil::ntpath,

@@ -25,9 +25,8 @@ icicle-cpu = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c0
 icicle-jit = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
 
 pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
-# icicle's SLEIGH compiler, to build the VM from the embedded specifications (see src/engines/sleigh.rs)
 sleigh-parse = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
-sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
+sleigh-runtime = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
@@ -47,10 +46,21 @@ flate2 = { version = "1", default-features = false, features = ["zlib"] }
 libz-sys = { version = "1", default-features = false, features = ["static"] }
 rustc-hash = "2"
 base64 = "0.22"
-serde-xml-rs = "0.8"
 target-lexicon = "0.13"
 
+[dev-dependencies]
+sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
+serde-xml-rs = "0.8"
+
 [build-dependencies]
+# icicle's SLEIGH compiler, for the specifications in deps/sleigh-x86 (see src/engines/sleigh_compiler.rs)
+sleigh-parse = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", features = ["ldefs"] }
+anyhow = "1"
+pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+serde = { version = "1", features = ["derive"] }
+serde-xml-rs = "0.8"
+sleigh-runtime = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

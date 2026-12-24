@@ -18,6 +18,11 @@ use crate::common::InvalidAccess;
 const CR0: u64 = 0x11;
 const MXCSR_MASK: u32 = 0xFFFF;
 
+/// The parts of the extended state that `xsave` and `xrstor` know.
+const X87_PART: u64 = 1;
+const SSE_PART: u64 = 2;
+const EXTENDED_STATE: u64 = X87_PART | SSE_PART;
+
 pub const DIVIDE_ERROR: u32 = 0;
 pub const DEBUG_EXCEPTION: u32 = 1;
 const OVERFLOW: u32 = 4;
@@ -85,12 +90,12 @@ pub enum SystemInstruction {
     GetExtendedControl,
     ReadControl(u8),
     ReadDebug(u8),
-    /// An instruction that changes only state that the engine does not model.
-    Ignored,
     SaveX87State,
     RestoreX87State,
     SaveFloatState,
     RestoreFloatState,
+    SaveExtendedState,
+    RestoreExtendedState,
 }
 
 /// Whether a LOCK prefix is allowed: the instruction must change a memory operand.
@@ -112,6 +117,25 @@ fn can_have_lock(decoded: &Decoded) -> bool {
                 0xC7 => reg == 1,
                 _ => false,
             },
+            _ => false,
+        }
+}
+
+/// Whether an instruction changes only state that the engine does not model.
+pub fn is_ignored(decoded: &Decoded) -> bool {
+    let (reg, is_memory) = (decoded.reg(), decoded.is_memory());
+    decoded.map == OpcodeMap::TwoByte
+        && decoded.vex.is_none()
+        && match decoded.opcode {
+            // `swapgs` and `invlpg`
+            0x01 => decoded.modrm == Some(0xF8) && decoded.is_64bit || reg == 7 && is_memory,
+            // `clts`, `invd` and `wbinvd`, and moves to control registers and debug registers
+            0x06 | 0x08 | 0x09 | 0x22 | 0x23 => true,
+            // hints, and the instructions of the MPX and CET extensions
+            0x0D | 0x18 => is_memory,
+            0x19..=0x1F => true,
+            0xAE if is_memory => reg == 7 && !decoded.has_operand_prefix,
+            0xAE => reg >= 5,
             _ => false,
         }
 }
@@ -184,12 +208,10 @@ impl SystemInstruction {
                 Self::Undefined
             }
             0x78..=0x7B | 0xA6 | 0xA7 | 0xAA | 0xB9 | 0xFF => Self::Undefined,
-            0x06 | 0x08 | 0x09 => Self::Ignored,
             0x02 => Self::LoadAccessRights,
             0x03 => Self::LoadLimit,
             0x20 => Self::ReadControl(decoded.reg_index()),
             0x21 => Self::ReadDebug(decoded.reg_index()),
-            0x22 | 0x23 => Self::Ignored,
             0x30 => Self::WriteMsr,
             0x31 => Self::Rdtsc,
             0x32 => Self::ReadMsr,
@@ -203,13 +225,16 @@ impl SystemInstruction {
             },
             0xBA if reg < 4 => Self::Undefined,
             0xC7 if is_memory && reg != 1 => Self::Undefined,
-            0x0D | 0x18 if is_memory => Self::Ignored,
-            0xAE if is_memory && reg == 7 => Self::Ignored,
             0xAE if is_memory && decoded.repeat.is_none() && !decoded.has_operand_prefix => match reg {
                 0 => Self::SaveFloatState,
                 1 => Self::RestoreFloatState,
+                4 => Self::SaveExtendedState,
+                5 => Self::RestoreExtendedState,
                 _ => return None,
             },
+            // `clwb`, `clflushopt` and `rdpid` belong to extensions that the processor does not have.
+            0xAE if is_memory && reg >= 6 && !is_ignored(decoded) => Self::Undefined,
+            0xC7 if reg == 7 && decoded.repeat == Some(0xF3) => Self::Undefined,
             0x00 => match reg {
                 0 => Self::StoreLdt,
                 1 => Self::StoreTask,
@@ -221,14 +246,13 @@ impl SystemInstruction {
             0x01 => match (reg, is_memory) {
                 _ if decoded.modrm == Some(0xF9) => Self::Rdtscp,
                 _ if decoded.modrm == Some(0xD0) => Self::GetExtendedControl,
-                _ if decoded.modrm == Some(0xF8) && decoded.is_64bit => Self::Ignored,
+                _ if is_ignored(decoded) => return None,
                 (0, true) => Self::StoreGdt,
                 (1, true) => Self::StoreIdt,
                 (2, true) => Self::LoadGdt,
                 (3, true) => Self::LoadIdt,
                 (4, _) => Self::StoreMachineStatus,
                 (6, _) => Self::LoadMachineStatus,
-                (7, true) => Self::Ignored,
                 _ => Self::Undefined,
             },
             _ => return None,
@@ -635,7 +659,6 @@ impl EmuEngine {
                 }
                 return Err(FAULT);
             }
-            Ignored => {}
             LoadMachineStatus => {
                 self.read_operand(decoded, 2)?;
             }
@@ -782,6 +805,8 @@ impl EmuEngine {
             }
             SaveFloatState => self.save_float_state(decoded)?,
             RestoreFloatState => self.restore_float_state(decoded)?,
+            SaveExtendedState => self.save_extended_state(decoded)?,
+            RestoreExtendedState => self.restore_extended_state(decoded)?,
         }
         Ok(None)
     }
@@ -933,11 +958,8 @@ impl EmuEngine {
         }
     }
 
-    fn save_float_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
-        let address = self.get_operand_address(decoded);
-        if address & 15 != 0 {
-            return Err(FAULT);
-        }
+    /// Write the x87 part of the area of `fxsave` and `xsave`.
+    fn save_x87_area(&mut self, address: u64) -> Result<(), EngineExit> {
         let x87 = self.x87;
         let tags = self.read_varnode(x87.tags) as u16;
         let valid = (0..8).filter(|i| tags >> (2 * i) & 3 == 0).fold(0, |valid, i| valid | 1 << i);
@@ -945,7 +967,11 @@ impl EmuEngine {
         for (offset, size, value) in [(0, 2, control), (2, 2, status), (4, 2, valid), (8, 8, 0), (16, 8, 0)] {
             self.guest_write_integer(address.wrapping_add(offset), size, value)?;
         }
-        self.save_x87_registers(address.wrapping_add(32), 16)?;
+        self.save_x87_registers(address.wrapping_add(32), 16)
+    }
+
+    /// Write MXCSR and the SSE registers.
+    fn save_sse_area(&mut self, address: u64) -> Result<(), EngineExit> {
         let mxcsr = self.read_varnode(self.mxcsr) as u64;
         self.guest_write_integer(address.wrapping_add(24), 4, mxcsr)?;
         self.guest_write_integer(address.wrapping_add(28), 4, MXCSR_MASK as u64)?;
@@ -958,32 +984,110 @@ impl EmuEngine {
         Ok(())
     }
 
-    fn restore_float_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
-        let address = self.get_operand_address(decoded);
-        if address & 15 != 0 {
-            return Err(FAULT);
-        }
+    fn load_x87_words(&mut self, address: u64) -> Result<[u16; 3], EngineExit> {
         let mut words = [0; 3];
         for (i, word) in words.iter_mut().enumerate() {
             *word = self.guest_read_integer(address.wrapping_add(2 * i as u64), 2)? as u16;
         }
-        let [control, status, valid] = words;
-        for offset in [8, 16] {
-            self.guest_read_integer(address.wrapping_add(offset), 8)?;
-        }
-        let registers = self.load_x87_registers(address.wrapping_add(32), 16)?;
-        let mxcsr = self.guest_read_integer(address.wrapping_add(24), 4)?;
+        Ok(words)
+    }
+
+    fn write_x87_area(&mut self, [control, status, valid]: [u16; 3], registers: [F80; 8]) {
+        let tags = (0..8).filter(|i| valid >> i & 1 == 0).fold(0, |tags, i| tags | 3 << (2 * i));
+        self.write_x87_state(control, status, tags, Some(registers));
+    }
+
+    fn load_sse_registers(&mut self, address: u64) -> Result<Vec<u128>, EngineExit> {
         let mut vectors = Vec::with_capacity(self.xmm.len());
         for i in 0..self.xmm.len() {
             let at = address.wrapping_add(160 + 16 * i as u64);
             let low = self.guest_read_integer(at, 8)? as u128;
             vectors.push((self.guest_read_integer(at.wrapping_add(8), 8)? as u128) << 64 | low);
         }
-        let tags = (0..8).filter(|i| valid >> i & 1 == 0).fold(0, |tags, i| tags | 3 << (2 * i));
-        self.write_x87_state(control, status, tags, Some(registers));
+        Ok(vectors)
+    }
+
+    fn write_sse_state(&mut self, mxcsr: u64, vectors: Vec<u128>) {
         self.write_varnode(self.mxcsr, (mxcsr & MXCSR_MASK as u64) as u128);
         for (i, value) in vectors.into_iter().enumerate() {
             self.write_varnode(self.xmm[i], value);
+        }
+    }
+
+    /// Get the address of the operand, which must be a multiple of `alignment`.
+    fn get_aligned_address(&self, decoded: &Decoded, alignment: u64) -> Result<u64, EngineExit> {
+        let address = self.get_operand_address(decoded);
+        if address % alignment == 0 { Ok(address) } else { Err(FAULT) }
+    }
+
+    fn save_float_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
+        let address = self.get_aligned_address(decoded, 16)?;
+        self.save_x87_area(address)?;
+        self.save_sse_area(address)
+    }
+
+    fn restore_float_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
+        let address = self.get_aligned_address(decoded, 16)?;
+        let words = self.load_x87_words(address)?;
+        for offset in [8, 16] {
+            self.guest_read_integer(address.wrapping_add(offset), 8)?;
+        }
+        let registers = self.load_x87_registers(address.wrapping_add(32), 16)?;
+        let mxcsr = self.guest_read_integer(address.wrapping_add(24), 4)?;
+        let vectors = self.load_sse_registers(address)?;
+        self.write_x87_area(words, registers);
+        self.write_sse_state(mxcsr, vectors);
+        Ok(())
+    }
+
+    /// Run `xsave`. EAX tells which parts to save.
+    fn save_extended_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
+        let address = self.get_aligned_address(decoded, 64)?;
+        let parts = self.read_general(ACCUMULATOR, 4) & EXTENDED_STATE;
+        if parts & X87_PART != 0 {
+            self.save_x87_area(address)?;
+        }
+        if parts & SSE_PART != 0 {
+            self.save_sse_area(address)?;
+        }
+        let header = address.wrapping_add(512);
+        let saved = self.guest_read_integer(header, 8)?;
+        self.guest_write_integer(header, 8, saved | parts)
+    }
+
+    /// Run `xrstor`. EAX tells which parts to load. A part that is not in the area gets its initial state.
+    fn restore_extended_state(&mut self, decoded: &Decoded) -> Result<(), EngineExit> {
+        let address = self.get_aligned_address(decoded, 64)?;
+        let parts = self.read_general(ACCUMULATOR, 4) & EXTENDED_STATE;
+        let header = address.wrapping_add(512);
+        let saved = self.guest_read_integer(header, 8)?;
+        if saved & !EXTENDED_STATE != 0 {
+            return Err(FAULT);
+        }
+        for offset in [8, 16] {
+            if self.guest_read_integer(header.wrapping_add(offset), 8)? != 0 {
+                return Err(FAULT);
+            }
+        }
+        let mut x87 = None;
+        if parts & saved & X87_PART != 0 {
+            let words = self.load_x87_words(address)?;
+            x87 = Some((words, self.load_x87_registers(address.wrapping_add(32), 16)?));
+        }
+        let mut sse = None;
+        if parts & SSE_PART != 0 {
+            let mxcsr = self.guest_read_integer(address.wrapping_add(24), 4)?;
+            let is_saved = saved & SSE_PART != 0;
+            let vectors = if is_saved { self.load_sse_registers(address)? } else { vec![0; self.xmm.len()] };
+            sse = Some((mxcsr, vectors));
+        }
+        if parts & X87_PART != 0 {
+            self.x87.reset(&mut self.vm.cpu);
+            let (words, registers) = x87.unwrap_or(([0x37F, 0, 0], [F80::ZERO; 8]));
+            self.write_x87_area(words, registers);
+        }
+        if let Some((mxcsr, vectors)) = sse {
+            self.write_sse_state(mxcsr, vectors);
         }
         Ok(())
     }

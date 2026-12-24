@@ -4,7 +4,6 @@ use speakeasy::shared::Shared;
 use speakeasy::windows::fileman::{
     File, FileKind, FileManager, OpenOptions, get_object_name_key, get_path_key, is_null_device,
 };
-use speakeasy::windows::objman::Object;
 use speakeasy::windows::winemu::WindowsEmulator;
 
 use crate::Args;
@@ -41,7 +40,7 @@ pub fn run(emu: &mut WindowsEmulator, op: &str, args: Args) -> Result<Value> {
             json!(FileManager::file_open(emu, args.text(0), options)?)
         }
         "read" | "write" | "seek" | "append" | "clear" => {
-            let Some(Object::File(file)) = emu.get_handle_object(args.number(0)) else {
+            let Some(file) = emu.get_handle_object::<Shared<File>>(args.number(0)) else {
                 return Ok(Value::Null);
             };
             match op {

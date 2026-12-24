@@ -13,10 +13,10 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use icicle_cpu::{ValueSource, mem::perm};
-use indexmap::IndexMap;
 use pcode::VarNode;
 
 use super::{
+    access_counts::AccessCounts,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, Progress},
     vm::{Vm, VmExit},
     softfloat::F80,
@@ -30,7 +30,7 @@ use crate::{
 /// The number of instructions between two checks of the timeout.
 const FUEL_CHUNK: u64 = 1 << 20;
 /// The number of memory accesses that the engine keeps in their order.
-const ORDERED_ACCESSES: usize = 1 << 20;
+const ORDERED_ACCESSES: usize = 1 << 16;
 
 const MSR_TSC: u32 = 0x10;
 const MSR_FS_BASE: u32 = 0xC000_0100;
@@ -117,10 +117,11 @@ pub struct EmuEngine {
     reported_block: Option<u64>,
     /// The instruction that ran before the PC. The caller can change it, for code that the engine does not run.
     pub previous_address: u64,
-    /// The memory accesses since the last call of `drain_accesses`, without those that the VM still has.
+    /// The memory accesses since the last call of `drain_accesses`, without those that the VM still has. It is empty
+    /// if `access_counts` has them.
     accesses: Vec<(u64, bool)>,
-    /// The number of accesses for each address, for the accesses before those in `accesses`.
-    access_counts: IndexMap<(u64, bool), u64>,
+    /// The number of accesses for each address, if there are more than `ORDERED_ACCESSES`.
+    access_counts: AccessCounts,
     pub(super) progress: Progress,
 }
 
@@ -284,7 +285,7 @@ impl EmuEngine {
             reported_block: None,
             previous_address: 0,
             accesses: Vec::new(),
-            access_counts: IndexMap::new(),
+            access_counts: AccessCounts::default(),
             progress: Progress::default(),
             vm,
         };
@@ -338,6 +339,11 @@ impl EmuEngine {
             return Ok(());
         }
         self.vm.protect(address, address + (size - 1), to_native_perms(perms))
+    }
+
+    /// Let the guest run the code of the page at `address`. The protection that `get_region` gives does not change.
+    pub fn allow_execution(&mut self, address: u64) {
+        self.vm.allow_execution(address & !0xfff);
     }
 
     /// Get the mapped regions that end at or after `start`, in address order.
@@ -579,12 +585,10 @@ impl EmuEngine {
 
     /// Hand the addresses of the memory accesses since the last call to `consume`, with whether it is a write and the
     /// number of accesses. The addresses come in the order of the accesses, but if there are more than
-    /// `ORDERED_ACCESSES`, the older ones come once for each address.
+    /// `ORDERED_ACCESSES`, each address comes once, in the order of the first accesses.
     pub fn drain_accesses(&mut self, mut consume: impl FnMut(u64, bool, u64)) {
         self.collect_accesses();
-        for ((address, is_write), count) in self.access_counts.drain(..) {
-            consume(address, is_write, count);
-        }
+        self.access_counts.drain(&mut consume);
         for (address, is_write) in self.accesses.drain(..) {
             consume(address, is_write, 1);
         }
@@ -592,20 +596,26 @@ impl EmuEngine {
 
     /// Take the memory accesses of the VM.
     fn collect_accesses(&mut self) {
-        if self.accesses.len() > ORDERED_ACCESSES {
-            for access in self.accesses.drain(..) {
-                *self.access_counts.entry(access).or_insert(0) += 1;
+        let (accesses, counts) = (&mut self.accesses, &mut self.access_counts);
+        if counts.is_empty() {
+            self.vm.drain_accesses(|address, is_write| accesses.push((address, is_write)));
+            if accesses.len() > ORDERED_ACCESSES {
+                accesses.drain(..).for_each(|(address, is_write)| counts.add(address, is_write));
             }
+        } else {
+            self.vm.drain_accesses(|address, is_write| counts.add(address, is_write));
         }
-        let accesses = &mut self.accesses;
-        self.vm.drain_accesses(|address, is_write| accesses.push((address, is_write)));
     }
 
     /// Record a memory access of an instruction that `system` runs.
     pub(super) fn record_access(&mut self, address: u64, is_write: bool) {
         if self.vm.enable_trace {
             self.collect_accesses();
-            self.accesses.push((address, is_write));
+            if self.access_counts.is_empty() {
+                self.accesses.push((address, is_write));
+            } else {
+                self.access_counts.add(address, is_write);
+            }
         }
     }
 

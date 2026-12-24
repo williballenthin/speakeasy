@@ -35,7 +35,7 @@ pub struct RenderedArg {
 }
 
 impl RenderedArg {
-    fn new(text: impl Into<String>, kind: ApiArgType) -> Self {
+    pub(crate) fn new(text: impl Into<String>, kind: ApiArgType) -> Self {
         Self { text: text.into(), kind }
     }
 

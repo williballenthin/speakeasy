@@ -6,6 +6,7 @@ writes one JSON object for each run.
 """
 
 import argparse
+import itertools
 import json
 import random
 import struct
@@ -26,8 +27,14 @@ TEB = 0x40000
 GDT = 0x50000
 NEVER = 0x8000000000000000
 
+# The index of a descriptor for the stack with the flags that Windows gives to it.
+FLAT_STACK = 19
+
 # Unicorn 2.1.4 crashes on these.
 CRASHING = {"pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm"}
+# Unicorn 2.1.4 runs these in functions that get wrong flags from some of the instructions before them.
+READS_FLAGS = {"cmpxchg8b", "cmpxchg16b", "fcomi", "fcompi", "fucomi", "fucompi", "lar", "lsl", "verr", "verw"}
+READS_FLAGS |= {"aaa", "aas", "daa", "das"}
 # Unicorn 2.1.4 changes these flags in a way that the engine follows, although the manual does not define them.
 FOLLOWED = {"shl", "sal", "shr", "sar", "mul", "imul", "and", "or", "xor", "test", "bsf", "bsr"}
 
@@ -54,6 +61,16 @@ SPECIAL_F80 = [
     (0x3FFF, 0x7FFFFFFFFFFFFFFF),
     (0x7FFF, 0x4000000000000000),
 ]
+# Instructions of the extensions of the processor that PE files rarely have.
+EXTENSIONS = """
+    660f38f6c1 f30f38f6c1 660fae33 660fae3b f30f1b03 660f1ac8 f30f1ac8 f20f1a03 0f1a0419 0f1b0419 660f1b03 0f3accc100
+    0f38ccc1 0f38cdc1 0f01cf 0f01d7 0f37 f30f1efa f30f1efb f30f1ec8 f30faee8 0f18d8 0f1900 0f1c03 0f1d00 0f1f0419
+    f30fbdc1 660fbdc1 f30fbd03 f30fbcc1 f30fbc03 660f3a44c100 660f3a44c111 660f3a440310 660f38dcc1 660f38ddc1 660f38dec1
+    660f38dfc1 660f38db03 660f3adfc101 660f3adf0310 f20f38f0c1 f20f38f103 f30fb8c1 f30fb803 0f38f003 0f38f103 660f38f003
+    660f38f103 0f01ca 0f01cb 0f01d5 0f01d6 f30fc7f8 0faee8 0faef0 0faef8 0f0b 0fb9c1 0fff 0f0ec1 0f0f030d 0fae23 0fae2b
+    c4e268f2c1 c4e272f5c1 c4e273f5c1 c4e273f6c1 c4e271f7c1 c4e272f7c1 c4e273f7c1 c4e370f0c105 c4e278f3d1 c4e278f3d9
+    c4e278f3c9 c4e268f203 c4e272f503 c4e268f501 d6 f1 9b 0f05 0f34 0f35 0f07 0fa7c0
+"""
 STRING_NAMES = ("movs", "stos", "lods", "cmps", "scas", "ins", "outs")
 
 
@@ -121,8 +138,12 @@ class Machine:
             emu.hook_add(uc.UC_HOOK_INSN, lambda e, d, name=name: self.on_syscall(name), None, 1, 0, instruction)
         native = bits == 32
         data, code, teb = (4, 3, 7) if native else (16, 17, 15)
+        table = bytearray(31 * 8)
         for index, base, access in ((data, 0, 0x72), (code, 0, 0x7A), (18, 0, 0x12), (teb, TEB, 0x72)):
-            emu.mem_write(GDT + 8 * index, make_descriptor(base, access))
+            table[8 * index : 8 * index + 8] = make_descriptor(base, access)
+        table[8 * FLAT_STACK : 8 * FLAT_STACK + 8] = bytes.fromhex("ffff00000093cf00")
+        self.descriptors = bytes(table)
+        emu.mem_write(GDT, self.descriptors)
         emu.reg_write(u.UC_X86_REG_GDTR, (0, GDT, 31 * 8 - 1, 0))
         selectors = {"DS": data << 3 | 3, "CS": code << 3 | 3, "SS": 18 << 3, "FS" if native else "GS": teb << 3 | 3}
         if native:
@@ -141,7 +162,7 @@ class Machine:
 
     def on_invalid(self, _emu, access, address, size, value, _data):
         names = {19: "read", 20: "write", 21: "exec", 22: "write_prot", 23: "read_prot", 24: "exec_prot"}
-        if not self.log:
+        if not self.log or self.log[-1][0] != "memory":
             self.log.append(["memory", names.get(access, access), address, size, value & (2**64 - 1)])
         return False
 
@@ -167,9 +188,11 @@ class Machine:
     def run(self, code, count, state, memory, start=CODE):
         emu = self.emu
         emu.context_restore(self.context)
-        emu.mem_write(CODE, code + b"\x90" * 16)
+        emu.mem_write(CODE, (code + b"\x90" * 16).ljust(0x1000, b"\0"))
         emu.ctl_remove_cache(CODE, CODE + 0x1000)
         emu.mem_write(DATA, self.pristine)
+        emu.mem_write(GDT, self.descriptors)
+        emu.mem_write(TEB, bytes(0x1000))
         for address, data in memory:
             emu.mem_write(address, data)
         before = bytes(emu.mem_read(DATA, DATA_SIZE))
@@ -238,7 +261,7 @@ def is_float_instruction(insn):
 
 def is_vex(insn):
     """Tell whether the instruction has a VEX prefix. Unicorn 2.1.4 runs these as their SSE forms, or not at all."""
-    return insn.mnemonic.startswith("v") and not insn.mnemonic.startswith(("ver", "vm"))
+    return insn.mnemonic.startswith("v") and not insn.mnemonic.startswith("ver") and not insn.group(x86.X86_GRP_VM)
 
 
 def get_register_names(bits):
@@ -264,6 +287,55 @@ def make_float_state(rng, bits, insn, is_float):
     state["FPTAG"] = 0xFFFF if rng.random() < 0.1 else 0
     state["FPCW"] = 0x27F if rng.random() < 0.6 else 0x7F | rng.choice([0, 2, 3]) << 8 | rng.getrandbits(2) << 10
     return state
+
+
+def make_far_frame(rng, bits, insn):
+    """Get the stack of a far return: the target, the flags for ``iret``, and the stack for another privilege level."""
+    size = 2 if 0x66 in insn.prefix else 8 if insn.rex & 8 else 4
+    level = 3 if rng.random() < 0.3 else 0
+    code, data = (3, 4) if bits == 32 else (17, 16)
+    selector = code << 3 | level if rng.random() < 0.85 else rng.choice([0, data << 3, 18 << 3, 99 << 3])
+    values = [CODE + rng.randrange(0x800), selector]
+    if insn.mnemonic.startswith("iret"):
+        values.append(rng.getrandbits(12) & ~0x100 | 2)
+    stack = rng.choice([FLAT_STACK << 3, data << 3 | 3, data << 3 | 3, 0])
+    values += [STACK - 0x100, stack]
+    mask = (1 << 8 * size) - 1
+    padding = bytes(insn.operands[0].imm & 0xFF) if insn.operands else b""
+    parts = [(value & mask).to_bytes(size, "little") for value in values]
+    return b"".join(parts[:2]) + padding + b"".join(parts[2:])
+
+
+def choose_selectors(rng, bits, insn, state, memory):
+    """Give selectors of the descriptor table to the instructions that load or examine them."""
+    selectors = [0x1B, 0x23, 0x3B, 0x20, 18 << 3] if bits == 32 else [0x7B, 0x83, 0x8B, 0x80, 18 << 3]
+    selector = rng.choice(selectors)
+    name = insn.mnemonic.split()[-1]
+    segments = ("es", "ss", "ds", "fs", "gs")
+    if name in ("lds", "les", "lss", "lfs", "lgs"):
+        offset = 2 if 0x66 in insn.prefix else 4
+        memory.extend([address + offset, selector.to_bytes(2, "little")] for address in find_operands(insn, bits, state))
+    elif name == "pop" and insn.op_str in segments:
+        memory.append((STACK, selector.to_bytes(8, "little")))
+    elif name in ("lar", "lsl", "verr", "verw") or name == "mov" and insn.op_str.split(",")[0] in segments:
+        source = insn.operands[-1]
+        if source.type == x86.X86_OP_REG and (register := get_register_names(bits).get(insn.reg_name(source.reg).upper())):
+            state[register] = state[register] & ~0xFFFF | selector
+        memory.extend([address, selector.to_bytes(2, "little")] for address in find_operands(insn, bits, state))
+
+
+def find_operands(insn, bits, state):
+    """Get the addresses of the memory operands that are in the data."""
+    names = get_register_names(bits)
+    addresses = []
+    for operand in insn.operands:
+        if operand.type == x86.X86_OP_MEM:
+            base = state.get(names.get(insn.reg_name(operand.mem.base).upper()), 0) if operand.mem.base else 0
+            index = state.get(names.get(insn.reg_name(operand.mem.index).upper()), 0) if operand.mem.index else 0
+            address = base + index * operand.mem.scale + operand.mem.disp & (1 << bits) - 1
+            if DATA <= address < DATA + DATA_SIZE - 16:
+                addresses.append(address)
+    return addresses
 
 
 def make_state(rng, bits, insn, is_float):
@@ -303,6 +375,16 @@ def make_state(rng, bits, insn, is_float):
         state[GENERAL[bits][6]] = DATA + 0x1200 + rng.randrange(64)
         state[GENERAL[bits][7]] = DATA + 0x1800 + rng.randrange(64)
         state[GENERAL[bits][1]] = rng.randrange(6)
+    choose_selectors(rng, bits, insn, state, memory)
+    if insn.mnemonic in ("xsave", "xrstor") and rng.random() < 0.8:
+        # A valid area with the x87 state and the SSE state, or without one of them.
+        state |= {GENERAL[bits][0]: rng.getrandbits(3), GENERAL[bits][3]: DATA + 0x1000}
+        memory.append((DATA + 0x1018, struct.pack("<I", 0x1F80)))
+        memory.append((DATA + 0x1200, struct.pack("<3Q", rng.getrandbits(2), 0, 0)))
+    if insn.mnemonic.split()[-1] in ("retf", "retfq", "iret", "iretd", "iretq"):
+        # The other stack segment has a descriptor that Unicorn does not use correctly for a far return.
+        state["SS"] = FLAT_STACK << 3
+        memory.append((STACK, make_far_frame(rng, bits, insn)))
     state["EFLAGS"] = 2 | sum(rng.getrandbits(1) << b for b in FLAG_BITS.values()) | (rng.random() < 0.2) << 10
     return state | make_float_state(rng, bits, insn, is_float), memory
 
@@ -342,6 +424,15 @@ def make_case(bits, text, code, count, undefined, state, memory, result):
     }
 
 
+def get_extension_forms():
+    """Yield (bits, instruction) for `EXTENSIONS`."""
+    for bits, mode in ((32, cs.CS_MODE_32), (64, cs.CS_MODE_64)):
+        md = cs.Cs(cs.CS_ARCH_X86, mode)
+        md.detail = True
+        for code in EXTENSIONS.split():
+            yield from ((bits, insn) for insn in md.disasm(bytes.fromhex(code), 0x1000, 1))
+
+
 def record_instructions(forms, machines, rng, states, log):
     """Yield a case for each register state of each instruction."""
     for bits, insn in forms:
@@ -354,7 +445,25 @@ def record_instructions(forms, machines, rng, states, log):
             yield make_case(bits, text, code, 1, get_undefined_flags(insn), state, memory, result)
 
 
-def can_join_program(insn):
+def has_known_difference(bits, insn):
+    """Tell whether the engine gives another result than Unicorn on purpose, see ``explain`` in ``examples/replay.rs``."""
+    name = insn.mnemonic.split()[-1]
+    is_memory = any(o.type == x86.X86_OP_MEM for o in insn.operands)
+    return (
+        name in READS_FLAGS
+        or name in ("fisttp", "fprem", "fprem1", "fbstp", "fscale", "ldmxcsr", "fxrstor", "fxrstor64", "pause", "wait")
+        or name in ("cvtps2pd", "cvtps2pi", "cvttps2pi") and is_memory
+        or insn.mnemonic == "lock neg"
+        # In 64-bit code, Unicorn saves the selector of a segment override that has no effect.
+        or bits == 64 and insn.prefix[1] in (0x26, 0x2E, 0x36, 0x3E) and 0xD8 <= insn.opcode[0] <= 0xDF
+        or insn.mnemonic.startswith("lock ") and insn.operands[0].type != x86.X86_OP_MEM
+        or insn.opcode[0] in (0xF6, 0xF7) and insn.modrm >> 3 & 7 == 1
+    )
+
+
+def can_join_program(bits, insn):
+    if has_known_difference(bits, insn):
+        return False
     groups = set(insn.groups)
     control = {x86.X86_GRP_JUMP, x86.X86_GRP_CALL, x86.X86_GRP_RET, x86.X86_GRP_INT, x86.X86_GRP_IRET}
     if groups & (control | {x86.X86_GRP_PRIVILEGE, x86.X86_GRP_BRANCH_RELATIVE}):
@@ -369,7 +478,7 @@ def record_programs(forms, machines, rng, count, log):
     """Yield a case for each of ``count`` random sequences of instructions."""
     pools = {32: {}, 64: {}}
     for bits, insn in forms:
-        if can_join_program(insn):
+        if can_join_program(bits, insn):
             pools[bits].setdefault(insn.mnemonic, []).append(insn)
     pools = {bits: list(pool.values()) for bits, pool in pools.items()}
     for _ in range(count):
@@ -388,10 +497,10 @@ def record_programs(forms, machines, rng, count, log):
             for operand in insn.operands:
                 if operand.type != x86.X86_OP_MEM or rng.random() < 0.01:
                     continue
-                for register, value in (
-                    (operand.mem.index, rng.randrange(8)),
-                    (operand.mem.base, DATA + 0x1000 + rng.randrange(0x400) - operand.mem.disp),
-                ):
+                target = DATA + 0x1000 + rng.randrange(0x400) - operand.mem.disp
+                if operand.mem.index and operand.mem.index == operand.mem.base:
+                    target //= 1 + operand.mem.scale
+                for register, value in ((operand.mem.index, rng.randrange(8)), (operand.mem.base, target)):
                     if register and (name := names.get(insn.reg_name(register).upper())):
                         number_in_code = GENERAL[bits].index(name)
                         value &= (1 << bits) - 1
@@ -411,7 +520,8 @@ def record_programs(forms, machines, rng, count, log):
             continue
         state, memory = make_state(rng, bits, chosen[0], rng.random() < 0.3)
         limit = rng.choice([rng.randrange(1, 100), 1000, 1000])
-        code += b"\xf4"
+        # `lahf`, `seto al` and `hlt`, because Unicorn does not always report the flags correctly after it stops.
+        code += b"\x9f\x0f\x90\xc0\xf4"
         print(bits, code.hex(), file=log, flush=True)
         result = machines[bits].run(code, limit, state, memory)
         yield make_case(bits, "; ".join(texts), code, limit, 0, state, memory, result)
@@ -431,7 +541,10 @@ def main():
     rng = random.Random(args.seed)
     machines = {32: Machine(32), 64: Machine(64)}
     total = 0
-    forms = ((b, i) for b, i in get_forms(paths, args.examples) if i.mnemonic not in CRASHING and not is_vex(i))
+    forms = get_forms(paths, args.examples)
+    if not args.programs:
+        forms = itertools.chain(get_extension_forms(), forms)
+    forms = ((b, i) for b, i in forms if i.mnemonic not in CRASHING and not is_vex(i))
     with args.output.open("w") as out, Path(f"{args.output}.log").open("w") as log:
         header = {"memory": machines[32].pristine.hex()}
         header |= {"selectors": {bits: machine.selectors for bits, machine in machines.items()}}
