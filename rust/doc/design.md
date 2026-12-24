@@ -54,6 +54,22 @@ An instruction counts once when it runs. A write to code takes effect from the n
 
 `tests/handlers` calls the API handlers without a guest program, and `tests/reports` runs the programs of `tests/bins` of the repository. Both compare the results with the recorded results of the Python version. `tests/reports` uses the Python version with the corrections of `tests/compare/corrected.py`. `tests/handlers/overrides.json` replaces the results of the calls where the Python version does not follow Windows. The order of the events must be the same. The numbers of instructions and memory accesses, and the ticks that come from them, can differ, so `tests/reports` does not compare them.
 
+### The version of the specification
+
+The specification comes from [open_sleigh](https://github.com/Garfield1002/open_sleigh), a collection of Ghidra's specifications with corrections that Ghidra does not have yet. The version is commit `b77bd7d` of June 2026, and we maintain no fork of it. A correction of an instruction goes into the modules above, because changes to the specification files would need a merge for each new version.
+
+`b77bd7d` is the last commit that icicle can use. We tested icicle at commit `ee87d6c` with open_sleigh up to commit `62fa63b` of December 2026. None of the later versions builds. The next commit puts port I/O into its own address space, and icicle supports one address space of memory. Later commits do the same for the model-specific registers and the x87 stack, and need 26 floating-point operations that icicle does not have. From commit `a875f2b` on, the SLEIGH compiler of Ghidra also rejects the files. They now target [wazabin-sleigh](https://crates.io/crates/wazabin-sleigh), a decoder by the author of open_sleigh.
+
+The later commits have little value here. In 513 instruction sequences that we compared with an Intel processor, the engine uses the specification for 104, and Rust code for the others. For those 104, the only clear gain of the newest version is GFNI, a rare group of instructions. About half of the later commits rewrite the x87 instructions, which `x87.rs` implements.
+
+A fork with selected commits is possible. Eight of them (`7d48fac`, `7dbc8bc`, `6bee02b`, `871332b`, `a8dde72`, `4e6c2b8`, `377256b` and `d3c02bc`) apply to `b77bd7d` without a conflict. With the specification alone, without our Rust code, they correct 18 of the 513 sequences and break none. The engine already has these instructions in Rust. A larger selection of 34 commits needs merges by hand: when git resolved the conflicts, 39 sequences failed that worked before.
+
+An extension of icicle would cost more. A trial patch of about 60 lines gave it several address spaces, and the newest 64-bit files then built. But icicle left out 232 instruction definitions that it could not compile (32-bit and 64-bit files together), among them the common x87 loads. The p-code of some instructions also became much longer: a sequence with `divss` grew from 13 to 329 operations. We found no plan for several address spaces in the issues of icicle.
+
+If the specification changes, compile it with the warnings of icicle's compiler enabled. icicle leaves out a definition that it cannot compile and reports success, and the instruction is then invalid at run time.
+
+Look at this decision again if icicle supports several address spaces, or if an instruction that uses the specification gives a wrong result that a later commit corrects.
+
 ## Known differences
 
 The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.
