@@ -1,7 +1,8 @@
 //! The events that stop the CPU engine: memory faults, interrupts, privileged and invalid instructions, and hooks.
 use crate::{
     common::{
-        HookId, HookKind, InstructionCallback, InvalidAccess, MemAccessKind, PERM_MEM_EXEC, PERM_MEM_RW,
+        HookId, HookKind, InstructionCallback, InvalidAccess, MemAccessKind, PERM_MEM_EXEC, PERM_MEM_NONE,
+        PERM_MEM_RW,
     },
     disasm::DecodedInstruction,
     engines::icicle_eng::EngineExit,
@@ -122,6 +123,7 @@ impl WindowsEmulator {
             EngineExit::Out { port, size, value } => self.dispatch_out(port, size, value)?,
             EngineExit::Syscall | EngineExit::Sysenter => self.dispatch_syscall()?,
             EngineExit::Halt => self.handle_halt(),
+            EngineExit::PrivilegedInstruction => self.raise_privileged_instruction(self.get_pc()),
             EngineExit::Code { address } => self.hook_code(address)?,
             EngineExit::Access { is_write, address, size, value } => {
                 self.dispatch_access(is_write, address, size, value)?;
@@ -377,7 +379,8 @@ impl WindowsEmulator {
         access_type: &'static str,
         address: u64,
     ) -> Result<bool> {
-        let params = [cpu_exceptions::get_access_code(Some(access_type)), address];
+        let params =
+            cpu_exceptions::memory_fault(0, address, Some(access_type), ddk::STATUS_ACCESS_VIOLATION).params;
         let result = guest_callbacks::start(self, frame, |mut co| {
             Box::pin(
                 async move { seh::raise_in_caller(&mut co, ddk::STATUS_ACCESS_VIOLATION, 0, &params).await },
@@ -424,11 +427,14 @@ impl WindowsEmulator {
             return Ok(true);
         }
         let is_guarded = self.guard_pages.contains_key(&(address & !(PAGE_SIZE - 1)));
+        let has_no_access = self.get_mem_region(address).is_some_and(|region| region.perms == PERM_MEM_NONE);
         match access {
             InvalidAccess::Exec => self.raise_memory_fault(address, "fetch"),
             InvalidAccess::Read => return self.complete_access(address, size, "read"),
             InvalidAccess::Write => return self.complete_access(address, size, "write"),
-            InvalidAccess::PermExec if is_guarded => self.raise_protection_fault(address, "fetch"),
+            InvalidAccess::PermExec if is_guarded || has_no_access => {
+                self.raise_protection_fault(address, "fetch")
+            }
             InvalidAccess::PermExec => return self.handle_prot_fetch(address),
             InvalidAccess::PermRead if !self.is_kernel_mode => self.raise_protection_fault(address, "read"),
             InvalidAccess::PermRead => {}
@@ -547,7 +553,10 @@ impl WindowsEmulator {
             self.stop_requested = true;
             return;
         }
-        let pc = self.get_pc().wrapping_sub(1);
+        self.raise_privileged_instruction(self.get_pc().wrapping_sub(1));
+    }
+
+    fn raise_privileged_instruction(&mut self, pc: u64) {
         self.raise_cpu_exception(
             cpu_exceptions::privileged_instruction(pc),
             ErrorType::PrivilegedInstruction,
@@ -621,10 +630,7 @@ impl WindowsEmulator {
     fn raise_privileged_io(&mut self, pc: u64) -> bool {
         let is_privileged = !self.is_kernel_mode && self.config.exceptions.dispatch;
         if is_privileged {
-            self.raise_cpu_exception(
-                cpu_exceptions::privileged_instruction(pc),
-                ErrorType::PrivilegedInstruction,
-            );
+            self.raise_privileged_instruction(pc);
         }
         is_privileged
     }

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bail;
 use crate::config::{ByteFillConfig, FileEntry, FileEntryFullPath, SpeakeasyConfig};
-use crate::errors::Result;
+use crate::errors::{EmuError, Result};
 use crate::memmgr::{ALLOCATION_GRANULARITY, PAGE_SIZE};
 use crate::profiler::AccessDetails;
 use crate::profiler_events::EventType;
@@ -66,8 +66,6 @@ pub struct MapView {
     pub size: u64,
     pub protect: u32,
     pub process: Option<Shared<Process>>,
-    /// The data of the view when it was last the same as the data of the other views.
-    synced: Vec<u8>,
 }
 
 pub fn get_object_name_key(name: &str) -> String {
@@ -96,7 +94,7 @@ impl FileMap {
     }
 
     pub fn add_view(&mut self, base: u64, offset: u64, size: u64, protect: u32) {
-        let view = MapView { base, offset, size, protect, process: None, synced: Vec::new() };
+        let view = MapView { base, offset, size, protect, process: None };
         self.views.insert(base, view);
     }
 }
@@ -110,51 +108,6 @@ fn get_shared_views(emu: &WindowsEmulator, mapping: &Shared<FileMap>) -> Vec<Map
         })
     };
     mapping.borrow().views.values().filter(is_shared).cloned().collect()
-}
-
-/// Write data at an offset of a section through each shared view that shows the offset.
-fn write_section(
-    emu: &mut WindowsEmulator,
-    mapping: &Shared<FileMap>,
-    offset: u64,
-    data: &[u8],
-) -> Result<()> {
-    let end = offset.saturating_add(data.len() as u64);
-    for view in get_shared_views(emu, mapping) {
-        let (low, high) = (offset.max(view.offset), end.min(view.offset.saturating_add(view.size)));
-        if low < high {
-            let data = &data[(low - offset) as usize..(high - offset) as usize];
-            let position = low - view.offset;
-            emu.mem_write(view.base + position, data)?;
-            let synced = &mut mapping.borrow_mut().views[&view.base].synced;
-            if !synced.is_empty() {
-                synced[position as usize..][..data.len()].copy_from_slice(data);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Copy the writes of the guest in each shared view of a mapping to the other views.
-///
-/// Each view has its own memory in the emulator, so the guest does not see its write in the other views before this copy.
-fn sync_views(emu: &mut WindowsEmulator, mapping: &Shared<FileMap>) -> Result<()> {
-    let views = get_shared_views(emu, mapping);
-    if views.len() < 2 {
-        return Ok(());
-    }
-    // The offsets in the section and the data of the writes
-    let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
-    for view in &views {
-        let data = emu.mem_read(view.base, view.size as usize)?;
-        let is_changed = |index: &usize| view.synced.get(*index).is_some_and(|byte| *byte != data[*index]);
-        let mut position = 0;
-        while let Some(start) = (position..data.len()).find(is_changed) {
-            position = (start..data.len()).find(|index| !is_changed(index)).unwrap_or(data.len());
-            writes.push((view.offset + start as u64, data[start..position].to_vec()));
-        }
-    }
-    writes.iter().try_for_each(|(offset, data)| write_section(emu, mapping, *offset, data))
 }
 
 /// The parameters of a named pipe.
@@ -536,7 +489,7 @@ impl FileManager {
         Some(emu.new_handle(Object::FileMap(mapping)))
     }
 
-    /// Add a view of a mapping at mapped memory, with the data of the shared views that show the same bytes.
+    /// Add a view of a mapping at mapped memory. It has the same memory as the shared views that show the same bytes.
     pub fn add_view(
         emu: &mut WindowsEmulator,
         mapping: &Shared<FileMap>,
@@ -545,23 +498,21 @@ impl FileManager {
         size: u64,
         protect: u32,
     ) -> Result<()> {
-        sync_views(emu, mapping)?;
-        for view in get_shared_views(emu, mapping) {
+        let views = get_shared_views(emu, mapping);
+        mapping.borrow_mut().add_view(base, offset, size, protect);
+        if !get_shared_views(emu, mapping).iter().any(|view| view.base == base) {
+            return Ok(());
+        }
+        for view in views {
             let (low, high) = (
                 offset.max(view.offset),
                 offset.saturating_add(size).min(view.offset.saturating_add(view.size)),
             );
             if low < high {
-                let data = emu.mem_read(view.base + (low - view.offset), (high - low) as usize)?;
-                emu.mem_write(base + (low - offset), &data)?;
-            }
-        }
-        mapping.borrow_mut().add_view(base, offset, size, protect);
-        let views = get_shared_views(emu, mapping);
-        if views.len() > 1 {
-            for view in views {
-                let data = emu.mem_read(view.base, view.size as usize)?;
-                mapping.borrow_mut().views[&view.base].synced = data;
+                let size = (high - low).next_multiple_of(PAGE_SIZE);
+                emu.emu_eng
+                    .share_pages(base + (low - offset), view.base + (low - view.offset), size)
+                    .map_err(|error| EmuError::Cpu(error.to_string()))?;
             }
         }
         Ok(())
@@ -570,23 +521,9 @@ impl FileManager {
     /// Remove the view at the base address from its mapping. The memory stays mapped.
     pub fn remove_view(emu: &mut WindowsEmulator, base: u64) -> Result<()> {
         if let Some(mapping) = emu.fileman.get_mapping_from_addr(base) {
-            sync_views(emu, &mapping)?;
             mapping.borrow_mut().views.shift_remove(&base);
         }
         Ok(())
-    }
-
-    /// Write data to a view of a shared file mapping and to each other view that shows the same bytes. Do nothing if no
-    /// shared view starts at `base`.
-    pub fn write_view(emu: &mut WindowsEmulator, base: u64, position: u64, data: &[u8]) -> Result<()> {
-        let Some(mapping) = emu.fileman.get_mapping_from_addr(base) else { return Ok(()) };
-        let offset = mapping.borrow().views[&base].offset;
-        write_section(emu, &mapping, offset.saturating_add(position), data)
-    }
-
-    /// Copy the writes of the guest in each shared view to the other views of the same mapping.
-    pub fn sync_mappings(emu: &mut WindowsEmulator) -> Result<()> {
-        emu.fileman.mappings.clone().iter().try_for_each(|mapping| sync_views(emu, mapping))
     }
 
     /// Get the mapping that has a view with the base address.

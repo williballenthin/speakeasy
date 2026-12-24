@@ -7,8 +7,9 @@ use std::{
 use common::{decode_hex, get_config, get_config_value};
 use serde_json::{Value, json};
 use speakeasy::{
-    common::HookId,
+    common::{HookId, PERM_MEM_NONE},
     config::SpeakeasyConfig,
+    memmgr::MapOptions,
     profiler_events::AnyEvent,
     report::{Report, RunReport},
     speakeasy::{DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
@@ -593,4 +594,58 @@ fn the_program_name_of_an_unquoted_command_line_keeps_its_backslashes() {
     let module = se.load_module(None, Some(fixtures::read_program(name)), Some(name)).unwrap();
     se.run_module(&module, None).unwrap();
     assert!(FileManager::is_image_alias(se.emu().unwrap(), "c:\\tools\\sample.exe"));
+}
+
+#[test]
+fn a_handler_gets_the_exception_of_a_processor() {
+    const BUFFER: u64 = 0x200;
+    let mut se = make_speakeasy(&[]);
+    let base = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    let options = MapOptions { perms: PERM_MEM_NONE, tag: Some("test"), ..Default::default() };
+    let page = se.emu().unwrap().mem_map(0x1000, options).unwrap();
+    let to_bytes = |address: u64| (address as u32).to_le_bytes();
+    // mov esi, [esp+4]; mov edi, buffer; mov ecx, 7; rep movsd; mov eax, 1; ret
+    let handler =
+        [&decode_hex("8b742404bf"), &to_bytes(base + BUFFER)[..], &decode_hex("b907000000f3a5b801000000c3")];
+    se.mem_write(base + 0x100, &handler.concat()).unwrap();
+    // push handler; push fs:[0]; mov fs:[0], esp
+    let install =
+        [&[0x68], &to_bytes(base + 0x100)[..], &decode_hex("64ff350000000064892500000000")].concat();
+    let zeros = to_bytes(base + 0x300);
+    // The code, and the exception code and the parameters
+    let cases: [(&str, Vec<u8>, u32, &[u64]); 4] = [
+        (
+            "mov eax, 5; bound eax, [zeros]",
+            [&decode_hex("b8050000006205"), &zeros[..]].concat(),
+            0xC000_008C,
+            &[],
+        ),
+        ("cli", vec![0xFA], 0xC000_0096, &[]),
+        ("add dword [0x1000], 1", decode_hex("83050010000001"), 0xC000_0005, &[1, 0x1000]),
+        (
+            "mov eax, page; jmp eax",
+            [&[0xB8], &to_bytes(page)[..], &[0xFF, 0xE0]].concat(),
+            0xC000_0005,
+            &[8, page],
+        ),
+    ];
+    for (name, code, expected, params) in cases {
+        run_code(&mut se, base, &[&install[..], &code].concat());
+        let record = se.mem_read(base + BUFFER, 0x1C).unwrap();
+        let words: Vec<u64> =
+            record.chunks(4).map(|word| u32::from_le_bytes(word.try_into().unwrap()) as u64).collect();
+        assert_eq!((words[0], words[4]), (expected as u64, params.len() as u64), "{name}");
+        assert_eq!(&words[5..5 + params.len()], params, "{name}");
+    }
+}
+
+#[test]
+fn an_access_to_an_address_that_is_not_canonical_has_no_address() {
+    let mut se = make_speakeasy(&[]);
+    let base = se.load_shellcode(None, "x64", Some(vec![0; 0x1000]), None).unwrap();
+    // mov rcx, 0x8000000000000000; mov [rcx], eax
+    run_code(&mut se, base, &decode_hex("48b900000000000000808901"));
+    let report = se.get_report().unwrap();
+    let error = report.runs[0].error.as_ref().unwrap();
+    assert_eq!((error.pc, error.address), (Some(base + 10), Some(u64::MAX)));
 }

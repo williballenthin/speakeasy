@@ -253,8 +253,7 @@ impl WindowsEmulator {
         };
         let create_selector = |index: u64, flags: u64| flags | index << 3;
 
-        // x86 user mode uses the selectors of native 32-bit Windows: CS 0x1B, DS and ES 0x23, FS 0x3B. SS is a ring 0
-        // selector, because the engine runs the guest at CPL 0.
+        // x86 user mode uses the selectors of native 32-bit Windows: CS 0x1B, DS, ES and SS 0x23, FS 0x3B.
         let is_native_x86 = self.arch == ARCH_X86 && !self.is_kernel_mode;
         let (data_index, code_index, fs_index) = if is_native_x86 { (4, 3, 7) } else { (16, 17, 19) };
 
@@ -270,7 +269,6 @@ impl WindowsEmulator {
         self.mem_write(gdt + data_index * ENTRY_SIZE, &make_entry(0, DATA | GDT_ACCESS_BITS::Ring3, LIMIT))?;
         let code = GDT_ACCESS_BITS::Code | GDT_ACCESS_BITS::CodeReadable | GDT_ACCESS_BITS::Ring3;
         self.mem_write(gdt + code_index * ENTRY_SIZE, &make_entry(0, code, LIMIT))?;
-        self.mem_write(gdt + 18 * ENTRY_SIZE, &make_entry(0, DATA | GDT_ACCESS_BITS::Ring0, LIMIT))?;
 
         self.emu_eng.set_gdtr(gdt, (NUM_GDT_ENTRIES * ENTRY_SIZE - 1) as u32);
         let selector = create_selector(data_index, GDT_FLAGS::Ring3);
@@ -279,9 +277,10 @@ impl WindowsEmulator {
             self.reg_write(arch::X86_REG_ES, selector);
         }
         self.reg_write(arch::X86_REG_CS, create_selector(code_index, GDT_FLAGS::Ring3));
-        self.reg_write(arch::X86_REG_SS, create_selector(18, GDT_FLAGS::Ring0));
+        self.reg_write(arch::X86_REG_SS, selector);
 
         let is_user_mode = !self.is_kernel_mode;
+        self.emu_eng.set_user_mode(is_user_mode && self.config.exceptions.dispatch);
         if self.arch == ARCH_X86 {
             // The guest reads the TEB through FS, for example the PEB pointer at fs:[0x30]
             let address = is_user_mode.then_some(TEB_ADDRESS_X86);

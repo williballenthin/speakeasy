@@ -4,9 +4,13 @@
 //! points. This module converts each of these events to the exception code, ExceptionAddress, parameters and context
 //! instruction pointer that a Windows exception handler sees. The conversion follows Wine
 //! (dlls/ntdll/unix/signal_x86_64.c), which copies the quirks that anti-debugging code uses.
-use crate::winenv::{arch, defs::nt::ddk};
+use crate::{
+    common::is_canonical,
+    winenv::{arch, defs::nt::ddk},
+};
 
 pub const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x80000001;
+pub const STATUS_ARRAY_BOUNDS_EXCEEDED: u32 = 0xC000008C;
 pub const STATUS_ASSERTION_FAILURE: u32 = 0xC0000420;
 
 pub const INT_DIVIDE_ERROR: u32 = 0x00;
@@ -14,6 +18,8 @@ pub const INT_DIVIDE_ERROR: u32 = 0x00;
 // Interrupt gates that user mode can use. Any other `int n` is a general protection fault.
 pub const INT_BREAKPOINT: u32 = 0x03;
 pub const INT_OVERFLOW: u32 = 0x04;
+/// `bound` raises this fault, but `int 5` is not a user mode gate.
+const INT_BOUND_RANGE: u32 = 0x05;
 pub const INT_ASSERTION: u32 = 0x2C;
 pub const INT_DEBUG_SERVICE: u32 = 0x2D;
 
@@ -89,6 +95,7 @@ pub fn from_interrupt(
         INT_ASSERTION => CpuException::new(STATUS_ASSERTION_FAILURE, before, before),
         // `int n` through a gate that user mode may not use
         _ if code_bytes == [0xCD, intno as u8] => general_protection(before),
+        INT_BOUND_RANGE => CpuException::new(STATUS_ARRAY_BOUNDS_EXCEEDED, pc, pc),
         // A fault such as #GP: the pc is at the faulting instruction
         _ => general_protection(pc),
     })
@@ -130,6 +137,11 @@ pub fn privileged_instruction(pc: u64) -> CpuException {
 }
 
 /// Get the access violation, or the guard page violation, of an access to `address` by the instruction at `pc`.
+///
+/// The processor raises a general protection fault for an address that is not canonical.
 pub fn memory_fault(pc: u64, address: u64, access_type: Option<&str>, code: u32) -> CpuException {
+    if !is_canonical(address) {
+        return general_protection(pc);
+    }
     CpuException::new(code, pc, pc).with_params(&[get_access_code(access_type), address])
 }

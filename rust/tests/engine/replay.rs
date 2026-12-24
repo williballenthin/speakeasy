@@ -11,6 +11,7 @@ use speakeasy::{
     engines::{
         decode::{Decoded, OpcodeMap, decode},
         icicle_eng::{EmuEngine, EngineExit},
+        vector::needs_alignment,
     },
     winenv::arch,
 };
@@ -63,13 +64,28 @@ struct Problem {
     actual: String,
 }
 
+/// The `nop` instructions after the code of a case.
+const PADDING: [u8; 16] = [0x90; 16];
+
+/// The exception flags, the error summary, the busy flag and C1 of the x87 status word.
+pub const STATUS_FLAGS: u64 = 0x82FF;
+
 /// Whether two 80-bit numbers are denormal, or nearly.
 fn are_smallest(a: &str, b: &str) -> bool {
     [a, b].iter().all(|text| u128::from_str_radix(text, 16).unwrap_or(0) >> 64 & 0x7FFF <= 2)
 }
 
 /// Get the reason why the engine gives another result than Unicorn.
-fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static str> {
+fn explain(case: &Case, code: &Decoded, problem: &Problem, problems: &[Problem]) -> Option<&'static str> {
+    const ALIGNMENT: &str = "Unicorn does not check the alignment of a memory operand";
+    const READ_FIRST: &str = "Unicorn reports the read of an instruction that changes a memory operand, and a processor \
+                              reports a write";
+    const LEVEL: &str =
+        "Unicorn runs the guest at privilege level 0, and the engine at the level of the code selector";
+    const STACK: &str = "Unicorn does not detect an overflow or an underflow of the x87 stack";
+    const EXCEPTIONS: &str = "Unicorn does not set all exception flags and C1 of the x87 status word";
+    const CANONICAL: &str =
+        "Unicorn goes to an address that is not canonical, and on a processor the branch fails";
     const FAR: &str = "Unicorn uses 16 bits of the stack pointer for a far return in 64-bit code without \
                        a REX.W prefix";
     const DATA_SEGMENT: &str = "Unicorn does not know the descriptor of a data segment that the host sets in 64-bit \
@@ -130,7 +146,6 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     const INT1: &str = "Unicorn does not know `int1`, and Intel gives the debug exception";
     const STRING_INPUT: &str = "Unicorn reports the access of a string input twice";
     const BCD_ORDER: &str = "Unicorn accesses each byte of a decimal number";
-    const ZERO_BY_ZERO: &str = "Unicorn reports a division by zero for zero divided by zero";
     const SQUARE_ROOT: &str = "Unicorn sets C2 for the root of a negative number";
     const EXTRACT: &str = "Unicorn takes the parts of infinities and NaNs like those of a number";
     const LOGARITHM: &str =
@@ -149,6 +164,15 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
     let number = |text: &str| u64::from_str_radix(text, 16).unwrap_or(0);
     let difference = number(&problem.expected) ^ number(&problem.actual);
     let last_event = |kind: &str| case.result.events.last().is_some_and(|event| event[0] == kind);
+    let events = problems.iter().find(|problem| problem.part == "events");
+    let events =
+        events.map_or_else(|| json!(case.result.events).to_string(), |problem| problem.actual.clone());
+    let is_protection_fault = events.ends_with(r#"["interrupt",13]]"#);
+    let is_stack_fault =
+        problems.iter().any(|problem| problem.part == "FPSW" && number(&problem.actual) & 0x41 == 0x41);
+    let prefixes = unhex(&case.code);
+    let has_operand_prefix = prefixes.iter().take(code.prefix_count).any(|byte| *byte == 0x66);
+    let is_x87_number = part.strip_prefix("FP").is_some_and(|index| index.parse::<u8>().is_ok());
     match name.strip_prefix('v').filter(|_| code.vex.is_some()).unwrap_or(name) {
         _ if code.has_lock
             && code.map == OpcodeMap::OneByte
@@ -156,7 +180,19 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         {
             Some(LOCK)
         }
-        _ if code.is_64bit && code.has_operand_prefix && is_near_branch(code) => Some(SHORT_BRANCH),
+        _ if code.is_64bit && has_operand_prefix && is_near_branch(code) => Some(SHORT_BRANCH),
+        _ if is_protection_fault && needs_alignment(code) => Some(ALIGNMENT),
+        "lds" | "lss" if is_protection_fault || last_event("interrupt") => Some(LEVEL),
+        _ if is_protection_fault && last_event("memory") && is_near_branch(code) => Some(CANONICAL),
+        _ if part == "events"
+            && code.is_read_modify_write()
+            && problem.actual.replace("write", "read") == problem.expected =>
+        {
+            Some(READ_FIRST)
+        }
+        _ if is_stack_fault && (is_x87_number || matches!(part, "FPSW" | "FPTAG")) => Some(STACK),
+        _ if part == "memory" && case.count > 1 && has_default_values(&problem.actual) => Some(STACK),
+        _ if part == "FPSW" && difference & !STATUS_FLAGS == 0 => Some(EXCEPTIONS),
         _ if part == "events" && is_fetch_after_the_end(case, &problem.actual) => Some(NO_FETCH),
         _ if part == "events" && has_short_address(&case.result.events, &problem.actual) => Some(ADDRESS),
         "int1" => Some(INT1),
@@ -166,7 +202,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         "fcomi" | "fcompi" | "fucomi" | "fucompi" if part == "EFLAGS" && difference & !0x890 == 0 => {
             Some(X87_COMPARE)
         }
-        "fsqrt" if part == "FPSW" && difference == 0x400 => Some(SQUARE_ROOT),
+        "fsqrt" if part == "FPSW" && difference & !STATUS_FLAGS == 0x400 => Some(SQUARE_ROOT),
         "fxtract" if part.starts_with("FP") => Some(EXTRACT),
         "fyl2x" | "fyl2xp1" | "f2xm1" if part.starts_with("FP") => Some(LOGARITHM),
         "sal" | "shl" | "shr"
@@ -203,7 +239,6 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         "fbstp" if part == "memory" => Some(BCD),
         "fisttp" if matches!(part, "memory" | "events") => Some(FISTTP),
         "fprem" | "fprem1" if part.starts_with("FP") => Some(FPREM),
-        _ if part == "FPSW" && name.contains("div") && difference == 4 => Some(ZERO_BY_ZERO),
         "cvtps2pd" | "cvtps2pi" | "cvttps2pi" | "cvtdq2pd" | "roundss" | "roundsd"
             if code.is_memory() && (part == "accesses" || part == "events" && last_event("memory")) =>
         {
@@ -250,7 +285,7 @@ fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static st
         _ if matches!(part, "FPSW" | "FPTAG") && last_event("memory") && code.map != OpcodeMap::OneByte => {
             Some(MMX)
         }
-        _ if part.starts_with("FP") && are_smallest(&problem.expected, &problem.actual) => Some(DENORMAL),
+        _ if is_x87_number && are_smallest(&problem.expected, &problem.actual) => Some(DENORMAL),
         _ if part == "EFLAGS" && case.count > 1 && difference & !0x811 == 0 => Some(FLAGS),
         _ if part == "memory"
             && case.count > 1
@@ -292,6 +327,12 @@ fn is_swapped(expected: &[Value], actual: &str) -> bool {
     (1..=8).contains(&size)
         && value.swap_bytes() >> (64 - 8 * size) == actual.3
         && (expected.0, expected.1, size) == (actual.0, actual.1, actual.2)
+}
+
+/// Whether the bytes in memory can be from the default NaN or from the integer for a value without a result.
+fn has_default_values(actual: &str) -> bool {
+    let bytes = actual.trim_matches(['[', ']', '(', ')']).split("), (");
+    bytes.into_iter().all(|byte| matches!(byte.split(", ").nth(1), Some("0" | "80" | "c0" | "ff")))
 }
 
 /// Whether the bytes in memory differ only in the carry, adjust and overflow flags of a stored EFLAGS.
@@ -479,7 +520,7 @@ impl<'a> Machine<'a> {
         if has_halt {
             code.push(0xF4);
         }
-        code.extend([0x90; 16]);
+        code.extend(PADDING);
         code.resize(0x1000, 0);
         engine.mem_write(CODE, &code).unwrap();
         let mut before = self.memory.to_vec();
@@ -612,11 +653,12 @@ pub fn replay(text: &str, filter: &str) -> Report {
                         ["wrmsr", "lgdt", "lidt"].iter().any(|name| case.text.starts_with(name));
                     // The instruction that failed.
                     let offset = if case.count == 1 { 0 } else { machine.engine.pc().wrapping_sub(CODE) };
-                    let bytes = unhex(&case.code);
+                    let mut bytes = unhex(&case.code);
+                    bytes.extend(PADDING);
                     let bytes = bytes.get(offset as usize..).unwrap_or_default();
                     let decoded = decode(bytes, case.bits == 64).unwrap_or_default();
                     for problem in &problems {
-                        match explain(&case, &decoded, problem) {
+                        match explain(&case, &decoded, problem, &problems) {
                             Some(reason) => {
                                 reasons.insert(reason);
                             }

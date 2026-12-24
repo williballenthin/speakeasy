@@ -166,6 +166,57 @@ impl Decoded {
         self.opcode & 7 | (self.rex & 1) << 3
     }
 
+    /// Whether the instruction is a branch with a distance.
+    pub fn is_relative_branch(&self) -> bool {
+        match self.map {
+            OpcodeMap::OneByte => {
+                matches!(self.opcode, 0x70..=0x7f | 0xe0..=0xe3 | 0xe8 | 0xe9 | 0xeb)
+            }
+            OpcodeMap::TwoByte => matches!(self.opcode, 0x80..=0x8f),
+            _ => false,
+        }
+    }
+
+    /// Whether the instruction is a branch that keeps the code segment.
+    fn is_near_branch(&self) -> bool {
+        self.is_relative_branch()
+            || self.map == OpcodeMap::OneByte
+                && (matches!(self.opcode, 0xc2 | 0xc3) || self.opcode == 0xff && matches!(self.reg(), 2 | 4))
+    }
+
+    /// Whether a LOCK prefix is allowed: the instruction must change a memory operand.
+    pub fn can_have_lock(&self) -> bool {
+        let reg = self.reg();
+        self.is_memory()
+            && match self.map {
+                OpcodeMap::OneByte => match self.opcode {
+                    0x00..=0x37 => self.opcode & 7 < 2,
+                    0x80..=0x83 => reg != 7,
+                    0x86 | 0x87 => true,
+                    0xf6 | 0xf7 => matches!(reg, 2 | 3),
+                    0xfe | 0xff => reg < 2,
+                    _ => false,
+                },
+                OpcodeMap::TwoByte => match self.opcode {
+                    0xab | 0xb3 | 0xbb | 0xb0 | 0xb1 | 0xc0 | 0xc1 => true,
+                    0xba => reg > 4,
+                    0xc7 => reg == 1,
+                    _ => false,
+                },
+                _ => false,
+            }
+    }
+
+    /// Whether the instruction reads and writes its memory operand. The processor reports a fault as a write.
+    pub fn is_read_modify_write(&self) -> bool {
+        let is_shift = match self.map {
+            OpcodeMap::OneByte => matches!(self.opcode, 0xc0 | 0xc1 | 0xd0..=0xd3),
+            OpcodeMap::TwoByte => matches!(self.opcode, 0xa4 | 0xa5 | 0xac | 0xad),
+            _ => false,
+        };
+        self.can_have_lock() || is_shift && self.vex.is_none() && self.is_memory()
+    }
+
     /// Whether the instruction is `ins` or `outs`.
     pub fn is_port_string(&self) -> bool {
         self.map == OpcodeMap::OneByte && matches!(self.opcode, 0x6c..=0x6f)
@@ -366,6 +417,11 @@ pub fn decode(bytes: &[u8], is_64bit: bool) -> Result<Decoded, DecodeError> {
         if !(decoded.map == OpcodeMap::TwoByte && matches!(opcode, 0x20..=0x23)) {
             decoded.read_memory_operand(&mut reader, modrm)?;
         }
+    }
+    if decoded.is_64bit && decoded.is_near_branch() {
+        // The processor ignores the operand size prefix.
+        decoded.has_operand_prefix = false;
+        decoded.operand_size = decoded.operand_size.max(4);
     }
     let (first, second) = decoded.immediate_sizes();
     decoded.immediate = reader.signed(first)?;

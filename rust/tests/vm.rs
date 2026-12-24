@@ -104,9 +104,15 @@ fn run_step(
         engine.mem_read_into(address, &mut data).unwrap();
         data.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
     };
+    // Unicorn does not set all exception flags and C1 of the x87 status word.
+    let get_register = |(name, expected): (&String, &u64)| {
+        let value = replay::read(engine, name) as u64;
+        let is_expected = name == "FPSW" && (value ^ expected) & !replay::STATUS_FLAGS == 0;
+        (name.clone(), if is_expected { *expected } else { value })
+    };
     Outcome {
         events,
-        registers: expected.registers.keys().map(|n| (n.clone(), replay::read(engine, n) as u64)).collect(),
+        registers: expected.registers.iter().map(get_register).collect(),
         flags: engine.reg_read(arch::X86_REG_EFLAGS).unwrap() & 0x7C4,
         accesses: if stops_at_accesses { accesses } else { expected.accesses.clone() },
         data: expected.data.iter().map(|(a, text)| (*a, read(engine, *a, text.len() / 2))).collect(),
@@ -114,12 +120,26 @@ fn run_step(
 }
 
 /// The scenarios that must differ from the results of Unicorn, and the reasons.
-const KNOWN_DIFFERENCES: [(&str, &str); 4] = [
+const KNOWN_DIFFERENCES: [(&str, &str); 14] = [
     ("change_next_instruction", RESTART),
     ("change_own_loop", RESTART),
     ("exit_int1", "Unicorn gives an invalid instruction, and a processor gives the debug exception"),
+    ("fault_add_0_False", READ_FIRST),
+    ("fault_add_4_False", READ_FIRST),
+    ("fault_add_None_False", READ_FIRST),
+    ("fault_add_None_True", READ_FIRST),
+    ("fault_xchg_0_False", READ_FIRST),
+    ("fault_xchg_4_False", READ_FIRST),
+    ("fault_xchg_None_False", READ_FIRST),
+    ("fault_xchg_None_True", READ_FIRST),
+    ("initial_free_32", EMPTY),
+    ("initial_free_64", EMPTY),
     ("high_address_64", "Unicorn reports 52 bits of the address"),
 ];
+const EMPTY: &str =
+    "Unicorn copies the value of an empty x87 register, and a processor gives the default NaN";
+const READ_FIRST: &str = "Unicorn reports the read of an instruction that changes a memory operand, and a processor \
+                          reports a write";
 const RESTART: &str =
     "Unicorn starts an instruction that changes its own block two times, and reports its accesses twice";
 
@@ -192,7 +212,15 @@ struct Guest {
 impl Guest {
     /// A 32-bit guest with `code` at `CODE`, two pages of data at `DATA`, and the end of the stack at `DATA` + 0x1000.
     fn new(code: &str, tier: Option<u32>) -> Self {
-        let mut engine = EmuEngine::new(false).unwrap();
+        Self::with_mode(code, tier, false)
+    }
+
+    fn new_64bit(code: &str, tier: Option<u32>) -> Self {
+        Self::with_mode(code, tier, true)
+    }
+
+    fn with_mode(code: &str, tier: Option<u32>, is_64bit: bool) -> Self {
+        let mut engine = EmuEngine::new(is_64bit).unwrap();
         engine.set_jit_threshold(tier);
         engine.mem_map(CODE, 0x2000, PERM_MEM_RWX).unwrap();
         engine.mem_map(DATA, 0x2000, PERM_MEM_RW).unwrap();
@@ -596,13 +624,17 @@ fn computes_what_a_processor_computes() {
     const STORE: &str = "db3b dd7b20";
     const PI: (u64, u16) = (0xC90F_DAA2_2168_C235, 0x4000);
     const X: u64 = 0xD49A_784B_CD1B_8AFE;
-    // The name, the code between the load and the store, the numbers, the result, and the status word without the exceptions.
-    let cases: [(&str, &str, Numbers, (u64, u16), u16); 6] = [
+    // The name, the code between the load and the store, the numbers, the result, and the status word.
+    const ONE: (u64, u16) = (1 << 63, 0x3FFF);
+    let cases: [(&str, &str, Numbers, (u64, u16), u16); 9] = [
         ("fprem", "d9f8", [(X, 0x4030), PI], (0xB19D_6856_A777_FF00, 0x3FFB), 0x3800),
         ("fprem, not complete", "d9f8", [(X, 0x4080), PI], (0xCBE8_CA4E_5A2C_B2E4, 0x405E), 0x3C00),
         ("fprem1", "d9f5", [(X, 0x4005), PI], (0x8330_003B_31E1_AD28, 0xBFFE), 0x7800),
         ("fdiv, infinity by zero", "d8f1", [(1 << 63, 0x7FFF), (0, 0)], (1 << 63, 0x7FFF), 0x3800),
-        ("fadd, denormal numbers", "d8c1", [(3, 0), (1, 0x8000)], (2, 0), 0x3800),
+        ("fadd, denormal numbers", "d8c1", [(3, 0), (1, 0x8000)], (2, 0), 0x3802),
+        ("fdiv, not exact", "d8f1", [ONE, (3 << 62, 0x4000)], (0xAAAA_AAAA_AAAA_AAAB, 0x3FFD), 0x3820),
+        ("fsqrt of -1", "d9fa", [(1 << 63, 0xBFFF), ONE], (3 << 62, 0xFFFF), 0x3801),
+        ("fstp, empty register", "ddd8 ddd8", [ONE, ONE], (3 << 62, 0xFFFF), 0x0841),
         (
             "fscale, precision of 53 bits",
             "66c7430c7f02 d96b0c d9fd",
@@ -625,7 +657,7 @@ fn computes_what_a_processor_computes() {
             u64::from_le_bytes(bytes)
         };
         let result = (read(DATA), read(DATA + 8) as u16);
-        assert_eq!((result, read(DATA + 0x20) as u16 & 0xFF00), (expected, status), "{name}");
+        assert_eq!((result, read(DATA + 0x20) as u16), (expected, status), "{name}");
     }
 
     // mov eax, 0x7fffffff; add eax, 1; fld1; fldz; fcomi st(1); pushf; pop eax; emms; prefetchw eax; hlt
@@ -722,5 +754,128 @@ fn copies_an_unaligned_buffer_with_a_page_of_zeros() {
         let mut actual = vec![0xAA; 0x6000];
         engine.mem_read_into(DATA, &mut actual).unwrap();
         assert!(actual == expected, "all memory after the write at offset 0x{offset:x}");
+    }
+}
+
+/// The expected results come from an Intel processor.
+#[test]
+fn raises_the_faults_of_a_processor() {
+    const PROTECTION: EngineExit = EngineExit::Interrupt(13);
+    const UNMAPPED: u64 = 0x5_0000;
+    let fault = |access| EngineExit::InvalidMemory { access, address: UNMAPPED, size: 4, value: 0 };
+    let too_long = format!("{} 90", "2e".repeat(15));
+    // The instruction, its code, the exit, and the offset of the instruction that fails.
+    let cases = [
+        ("16 bytes", &*too_long, PROTECTION, 0),
+        ("add [rsi], eax", "0106", fault(InvalidAccess::Write), 0),
+        ("shl dword [rsi], 1", "d126", fault(InvalidAccess::Write), 0),
+        ("cmp [rsi], eax", "3906", fault(InvalidAccess::Read), 0),
+        ("jmp rcx, not canonical", "ffe1", PROTECTION, 0),
+        ("call rcx, not canonical", "ffd1", PROTECTION, 0),
+        ("ret, not canonical", "51 c3", PROTECTION, 1),
+        ("movaps xmm0, [rbx+8]", "0f284308", PROTECTION, 0),
+        ("paddd xmm0, [rbx+8]", "660ffe4308", PROTECTION, 0),
+        ("wbinvd", "0f09", EngineExit::PrivilegedInstruction, 0),
+        ("cli", "fa", EngineExit::PrivilegedInstruction, 0),
+        ("movups xmm0, [rbx+8]; hlt", "0f104308 f4", EngineExit::Halt, 5),
+    ];
+    for (name, code, expected, offset) in cases {
+        for tier in TIERS {
+            let mut guest = Guest::new_64bit(code, tier);
+            guest.engine.set_user_mode(true);
+            guest.set(arch::AMD64_REG_RSI, UNMAPPED);
+            guest.set(arch::AMD64_REG_RBX, DATA);
+            guest.set(arch::AMD64_REG_RCX, 1 << 63);
+            assert_eq!(guest.engine.start(CODE, None, 0), expected, "{name}");
+            assert_eq!(guest.engine.pc(), CODE + offset, "{name}");
+            let pushed = if name.starts_with("ret") { 8 } else { 0 };
+            assert_eq!(guest.get(arch::AMD64_REG_RSP), DATA + 0x1000 - pushed, "{name}");
+        }
+    }
+}
+
+/// The expected results come from an Intel processor.
+#[test]
+fn ignores_the_operand_size_prefix_of_a_near_branch_in_64_bit_code() {
+    for tier in TIERS {
+        // call 1f; hlt; 1: inc ebx; jmp 2f; int3; 2: xor eax, eax; je 3f; int3; 3: ret. Each branch has the prefix 0x66.
+        let mut guest =
+            Guest::new_64bit("66e801000000 f4 ffc3 66e901000000 cc 31c0 660f8401000000 cc 66c3", tier);
+        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+        assert_eq!(guest.get(arch::AMD64_REG_RBX), 1);
+        assert_eq!(guest.get(arch::AMD64_REG_RSP), DATA + 0x1000);
+    }
+}
+
+/// The expected results come from an Intel processor.
+#[test]
+fn keeps_the_register_that_cmpxchg_does_not_write() {
+    const OLD: u64 = 0x1111_1111_2222_2222;
+    const NEW: u64 = 0x3333_3333_4444_4444;
+    // RAX before, and RAX and RBX after `cmpxchg ebx, ecx`
+    let cases = [(OLD, OLD, 0x4444_4444), (0x5555_5555_6666_6666, 0x2222_2222, OLD)];
+    for (accumulator, expected_accumulator, expected) in cases {
+        let mut guest = Guest::new_64bit("0fb1cb f4", None);
+        guest.set(arch::AMD64_REG_RAX, accumulator);
+        guest.set(arch::AMD64_REG_RBX, OLD);
+        guest.set(arch::AMD64_REG_RCX, NEW);
+        assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+        let result = (guest.get(arch::AMD64_REG_RAX), guest.get(arch::AMD64_REG_RBX));
+        assert_eq!(result, (expected_accumulator, expected));
+    }
+}
+
+#[test]
+fn runs_far_transfers_and_stack_segment_loads_in_user_mode() {
+    // A code segment and a data segment of privilege level 3, with the selectors 0x0B and 0x13
+    let descriptors = [0, 0x00CF_FB00_0000_FFFF_u64, 0x00CF_F300_0000_FFFF];
+    // push cs; push 1f; retf; int3; 1: mov eax, ss; mov ss, eax; inc ebx; nop; hlt
+    let mut guest = Guest::new("0e 6809000100 cb cccc 8cd0 8ed0 43 90 f4", None);
+    guest.engine.mem_write(DATA, &descriptors.map(u64::to_le_bytes).concat()).unwrap();
+    guest.engine.set_gdtr(DATA, 23);
+    guest.set(arch::X86_REG_CS, 0x0B);
+    guest.set(arch::X86_REG_SS, 0x13);
+    assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+    assert_eq!(guest.get(arch::X86_REG_EBX), 1);
+
+    // The single step exception comes after the instruction that follows the load of SS.
+    guest.set(arch::X86_REG_EFLAGS, 0x302);
+    assert_eq!(guest.engine.start(CODE + 11, None, 0), EngineExit::Interrupt(1));
+    assert_eq!(guest.engine.pc(), CODE + 14);
+}
+
+#[test]
+fn shows_a_write_through_a_view_in_the_other_view_at_once() {
+    const VIEW: u64 = 0x50000;
+    for tier in TIERS {
+        // mov [VIEW + 6], ecx; nop; nop; nop; nop; mov eax, [VIEW + 6]; hlt
+        let mut guest = Guest::new("890d06000500 90909090 a106000500 f4", tier);
+        guest.engine.mem_map(VIEW, 0x2000, PERM_MEM_RW).unwrap();
+        guest.engine.share_pages(VIEW, CODE, 0x2000).unwrap();
+        // The write changes each nop to inc ebx, and the next one changes them back.
+        for (code, count) in [(0x4343_4343, 4), (0x9090_9090, 0)] {
+            guest.set(arch::X86_REG_EBX, 0);
+            guest.set(arch::X86_REG_ECX, code);
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+            assert_eq!((guest.get(arch::X86_REG_EBX), guest.get(arch::X86_REG_EAX)), (count, code));
+        }
+
+        let read = |engine: &mut EmuEngine, address: u64| {
+            let mut data = [0; 2];
+            engine.mem_read_into(address, &mut data).unwrap();
+            data
+        };
+        guest.engine.mem_write(CODE + 0xFFF, &[1, 2]).unwrap();
+        assert_eq!(read(&mut guest.engine, VIEW + 0xFFF), [1, 2]);
+
+        // Each view has its own protection.
+        guest.engine.mem_protect(VIEW, 0x1000, PERM_MEM_READ).unwrap();
+        let (access, address) = (InvalidAccess::PermWrite, VIEW + 6);
+        let fault = EngineExit::InvalidMemory { access, address, size: 4, value: 0x9090_9090 };
+        assert_eq!(guest.engine.start(CODE, None, 0), fault);
+
+        guest.engine.mem_unmap(CODE, 0x2000).unwrap();
+        assert_eq!(read(&mut guest.engine, VIEW + 0xFFF), [1, 2]);
+        assert_eq!(read(&mut guest.engine, VIEW), [0x89, 0x0D]);
     }
 }

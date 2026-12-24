@@ -649,17 +649,7 @@ pub fn decode_string(data: &[u8], width: usize) -> Result<String> {
 }
 
 /// Write guest memory for an API.
-///
-/// A write to a view of a shared file mapping also goes to each other shared view that shows the same bytes of the
-/// section. Only the part of the write that a view covers goes to it.
 pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result<()> {
-    let shared_base = emu.get_address_map(address).and_then(|map| {
-        let map = map.borrow();
-        map.shared.then_some(map.base)
-    });
-    if let Some(base) = shared_base {
-        FileManager::write_view(emu, base, address - base, data)?;
-    }
     emu.mem_write(address, data)
 }
 

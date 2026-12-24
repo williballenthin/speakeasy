@@ -139,6 +139,33 @@ pub fn decode_vector(decoded: &Decoded) -> Option<VectorInstruction> {
     }
 }
 
+/// Whether the processor raises a general protection fault for a memory operand whose address is not a multiple of 16.
+pub fn needs_alignment(decoded: &Decoded) -> bool {
+    let has_66 = decoded.has_operand_prefix && decoded.repeat.is_none();
+    if !decoded.is_memory() {
+        return false;
+    }
+    let is_aligned_move = match (decoded.map, decoded.opcode) {
+        (OpcodeMap::TwoByte, 0x28 | 0x29 | 0x2B) => decoded.repeat.is_none(),
+        (OpcodeMap::TwoByte, 0x6F | 0x7F | 0xE7) | (OpcodeMap::Map38, 0x2A) => has_66,
+        _ => false,
+    };
+    if is_aligned_move || decoded.vex.is_some() {
+        return is_aligned_move;
+    }
+    match (decoded.map, decoded.opcode) {
+        // `lddqu`
+        (OpcodeMap::TwoByte, 0xF0) => false,
+        (OpcodeMap::TwoByte, 0x12 | 0x16) => decoded.repeat == Some(0xF3),
+        (OpcodeMap::TwoByte, 0x54..=0x57) => decoded.repeat.is_none(),
+        (OpcodeMap::TwoByte, 0xDB | 0xDF | 0xEB | 0xEF) => has_66,
+        (OpcodeMap::Map38, 0x17 | 0xDB..=0xDF) | (OpcodeMap::Map3A, 0x44 | 0xDF) => has_66,
+        _ => decode_vector(decoded).is_some_and(|instruction| {
+            instruction.source == Place::Xmm && instruction.source_size == 16 && !instruction.is_reversed
+        }),
+    }
+}
+
 /// Make an instruction that works on whole MMX or XMM registers.
 fn whole(operation: Operation, decoded: &Decoded) -> VectorInstruction {
     let (place, size) = if decoded.has_operand_prefix || decoded.repeat.is_some() {

@@ -13,7 +13,7 @@
 //! `decode`.
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -24,7 +24,7 @@ use icicle_cpu::{
         Block, BlockExit, BlockGroup, BlockKey, BlockLifter, BlockTable, Context, DecodeError,
         InstructionSource, Target,
     },
-    mem::{MemError, MemoryMapping, Mmu, UnallocatedMemory, perm},
+    mem::{MemError, MemoryMapping, Mmu, UnallocatedMemory, perm, physical::Index},
 };
 use indexmap::IndexMap;
 use pcode::{Op, RAM_SPACE, Value, VarNode};
@@ -34,6 +34,7 @@ use super::{
     decode::{self, Decoded, OpcodeMap},
     lift::{Instruction, Patcher, SYSTEM_INSTRUCTION},
     optimize::{DeadWriteRemover, Simplifier},
+    vector,
     x87::X87,
 };
 
@@ -48,6 +49,8 @@ const PAGE_SHIFT: u32 = 12;
 
 /// The exception code of a set trap flag. icicle uses the codes below 0x10000.
 const TRAP_FLAG_SET: u32 = 0x1_0001;
+/// The exception code of a misaligned memory operand.
+const MISALIGNED: u32 = 0x1_0002;
 /// The argument that has the address for the hooks that count memory accesses.
 const ADDRESS_ARGUMENT: u16 = 7;
 
@@ -90,6 +93,8 @@ pub enum VmExit {
     System,
     /// The PC is at a division that fails.
     DivideError,
+    /// The PC is at an instruction whose memory operand must have an aligned address.
+    Misaligned,
     /// An instruction set the trap flag, and did not end yet.
     TrapFlag,
     /// The emulator cannot run the instruction at the PC.
@@ -163,6 +168,15 @@ impl InstructionSource for CodeSource<'_> {
     }
 }
 
+/// A page of memory that is mapped at more than one address.
+///
+/// icicle keeps the permissions of a page with its data, and the views of a page can have different permissions. So only
+/// the active view has the page. The others have no access, and an access moves the page to them.
+struct SharedPage {
+    active: u64,
+    views: Vec<u64>,
+}
+
 /// A range of mapped memory. `end` is inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
@@ -196,12 +210,15 @@ pub struct Vm {
     access_hooks: [pcode::HookId; 2],
     trap_hook: pcode::HookId,
     divide_hook: pcode::HookId,
+    alignment_hook: pcode::HookId,
     /// The ranges, with inclusive ends, of code that must not run before the owner looks at it.
     watched_code: Vec<(u64, u64)>,
     watched_writes: Vec<(u64, u64)>,
     /// The pages that the guest can run without execute permission.
     executable_pages: BTreeSet<u64>,
     regions: Vec<Region>,
+    /// The pages that have more than one view, by the address of each view.
+    shared_pages: BTreeMap<u64, Rc<RefCell<SharedPage>>>,
     /// The instruction that the lifter decoded last.
     instruction: Rc<Cell<Instruction>>,
     /// In `step`, stop before each memory access.
@@ -275,6 +292,7 @@ impl Vm {
         let divide_hook = cpu.add_hook(|cpu: &mut Cpu, _: u64| {
             cpu.exception = raw_exception(ExceptionCode::DivisionException as u32)
         });
+        let alignment_hook = cpu.add_hook(|cpu: &mut Cpu, _: u64| cpu.exception = raw_exception(MISALIGNED));
         let instruction: Rc<Cell<Instruction>> = Rc::default();
         let x87 = X87::new(&mut cpu)?;
         let mut patcher = Patcher::new(&mut cpu, x87, is_64bit, instruction.clone())?;
@@ -305,10 +323,12 @@ impl Vm {
             access_hooks,
             trap_hook,
             divide_hook,
+            alignment_hook,
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
             executable_pages: BTreeSet::new(),
             regions: Vec::new(),
+            shared_pages: BTreeMap::new(),
             instruction,
             stops_at_accesses: false,
             jit_context_is_stale: true,
@@ -598,6 +618,11 @@ impl Vm {
             self.suspend(block, offset);
             return Some(VmExit::TrapFlag);
         }
+        if exception.code == MISALIGNED {
+            self.restore_shadows(block, instruction);
+            self.cpu.write_pc(instruction);
+            return Some(VmExit::Misaligned);
+        }
         match ExceptionCode::from_u32(exception.code) {
             ExceptionCode::InstructionLimit => {
                 self.cpu.write_pc(exception.value);
@@ -634,6 +659,10 @@ impl Vm {
         let (address, last) = (access.address, access.address.wrapping_add(access.size as u64 - 1));
         self.suspend_with_shadows(block, offset, instruction);
         let Some((announced, fault)) = self.find_fault(&access) else {
+            if self.activate_pages(address, last) {
+                let suspended = self.suspended.take().expect("the instruction was just suspended");
+                return self.finish_instruction(suspended);
+            }
             if !access.is_write {
                 return Some(VmExit::Unsupported(code as u32));
             }
@@ -783,6 +812,7 @@ impl Vm {
 
     fn lift(&mut self, key: EntryKey) -> Result<BlockGroup, VmExit> {
         let (address, is_single) = key;
+        self.activate_pages(address, address.saturating_add(decode::MAX_LENGTH as u64));
         self.code.disasm.clear();
         self.lifter.settings.max_instructions_per_block =
             if is_single { 1 } else { MAX_INSTRUCTIONS_PER_BLOCK };
@@ -929,11 +959,91 @@ impl Vm {
             let group = self.entries[&key].group;
             self.cpu.mem.ensure_executable(group.start, group.end - group.start);
         }
+        for page in self.inactive_views(begin, end) {
+            self.update_permissions(page, page | 0xfff, perm::NONE);
+        }
     }
 
     fn update_permissions(&mut self, begin: u64, end: u64, perms: u8) {
         self.cpu.mem.update_perm(begin, end - begin + 1, perms).expect("the range is mapped");
         self.cpu.mem.mapping_changed = false;
+    }
+
+    /// Get the pages of a range whose data is at another view. `end` is inclusive.
+    fn inactive_views(&self, begin: u64, end: u64) -> Vec<u64> {
+        let pages = self.shared_pages.range(begin & !0xfff..=end);
+        pages.filter(|(page, shared)| shared.borrow().active != **page).map(|(page, _)| *page).collect()
+    }
+
+    /// Move the data of the shared pages in a range to it. `end` is inclusive. Return whether a page moved.
+    fn activate_pages(&mut self, begin: u64, end: u64) -> bool {
+        if self.shared_pages.is_empty() {
+            return false;
+        }
+        let pages = self.inactive_views(begin, end);
+        for &page in &pages {
+            let previous = std::mem::replace(&mut self.shared_pages[&page].borrow_mut().active, page);
+            self.invalidate_code(previous, previous | 0xfff);
+            let physical = self.find_physical(previous);
+            self.map_page(previous, None);
+            self.map_page(page, physical);
+            self.update_protection(page, page | 0xfff);
+        }
+        !pages.is_empty()
+    }
+
+    /// Get the memory of the host of a page. A page without one has only zeros.
+    fn find_physical(&self, address: u64) -> Option<Index> {
+        self.cpu.mem.get_physical_index(address).filter(|index| !index.is_zero_page())
+    }
+
+    /// Replace the mapping of a page. The page has no permissions.
+    fn map_page(&mut self, page: u64, physical: Option<Index>) {
+        let mem = &mut self.cpu.mem;
+        mem.unmap_memory_len(page, 0x1000);
+        let is_mapped = match physical {
+            Some(index) => mem.map_physical(page, index),
+            None => {
+                let memory = UnallocatedMemory { perm: perm::MAP | perm::INIT, value: 0 };
+                mem.map_memory_len(page, 0x1000, MemoryMapping::Unallocated(memory))
+            }
+        };
+        assert!(is_mapped, "the page at {page:#x} was just unmapped");
+        mem.mapping_changed = false;
+    }
+
+    /// Make the pages of a mapped range views of the pages at `source`. The data of the range is lost. A page that is a
+    /// view already does not change.
+    pub fn share_pages(&mut self, address: u64, source: u64, size: u64) {
+        self.invalidate_code(address, address + (size - 1));
+        for offset in (0..size).step_by(0x1000) {
+            let (page, other) = (address + offset, source + offset);
+            if self.shared_pages.contains_key(&page) {
+                continue;
+            }
+            let new = || Rc::new(RefCell::new(SharedPage { active: other, views: vec![other] }));
+            let shared = self.shared_pages.entry(other).or_insert_with(new).clone();
+            shared.borrow_mut().views.push(page);
+            self.shared_pages.insert(page, shared);
+            self.map_page(page, None);
+        }
+    }
+
+    /// Remove the views in a range that the owner unmaps. The other views keep the data.
+    fn remove_views(&mut self, begin: u64, end: u64) {
+        let pages: Vec<u64> = self.shared_pages.range(begin..=end).map(|(page, _)| *page).collect();
+        for page in pages {
+            let shared = self.shared_pages[&page].clone();
+            shared.borrow_mut().views.retain(|view| *view != page);
+            let (is_active, other) = (shared.borrow().active == page, shared.borrow().views.first().copied());
+            if let Some(other) = other.filter(|_| is_active) {
+                self.activate_pages(other, other);
+            }
+            self.shared_pages.remove(&page);
+            if let [last] = shared.borrow().views[..] {
+                self.shared_pages.remove(&last);
+            }
+        }
     }
 
     /// Set the ranges, with inclusive ends, of code that must not run before the owner looks at it.
@@ -1030,6 +1140,7 @@ impl Vm {
         if !self.is_mapped(begin, end) {
             return Err(anyhow!("0x{begin:x}-0x{end:x} is not mapped"));
         }
+        self.remove_views(begin, end);
         self.invalidate_code(begin, end);
         self.executable_pages.retain(|page| !(begin..=end).contains(page));
         let regions = self.split_regions(begin, end);
@@ -1061,7 +1172,7 @@ impl Vm {
         if address > LAST_ALIGNED {
             return buf.is_empty();
         }
-        if buf.len() < 0x1000 {
+        if buf.len() < 0x1000 && self.shared_pages.is_empty() {
             return self.cpu.mem.read_bytes_large(address, buf, perm::NONE).is_ok();
         }
         let Some(last) = address.checked_add(buf.len() as u64 - 1) else { return false };
@@ -1081,7 +1192,7 @@ impl Vm {
     /// The first and the last item hold only the part of the page in the range.
     pub fn written_pages(&self, begin: u64, end: u64) -> impl Iterator<Item = (u64, &[u8])> {
         (begin >> 12..=end >> 12).filter_map(move |page| {
-            let index = self.cpu.mem.get_physical_index(page << 12).filter(|index| !index.is_zero_page())?;
+            let index = self.find_physical(self.active_address(page << 12))?;
             let from = if page == begin >> 12 { begin & 0xfff } else { 0 };
             let to = if page == end >> 12 { end & 0xfff } else { 0xfff };
             let data = &self.cpu.mem.get_physical(index).data().data;
@@ -1089,11 +1200,19 @@ impl Vm {
         })
     }
 
+    /// Get the address of the active view of a byte.
+    fn active_address(&self, address: u64) -> u64 {
+        match self.shared_pages.get(&(address & !0xfff)) {
+            Some(shared) => shared.borrow().active | address & 0xfff,
+            None => address,
+        }
+    }
+
     /// Read memory. The bytes that are not mapped do not change.
     pub fn peek(&self, address: u64, buf: &mut [u8]) {
         for (i, byte) in buf.iter_mut().enumerate() {
             let address = address.wrapping_add(i as u64);
-            if let Some(physical) = self.cpu.mem.get_physical_index(address) {
+            if let Some(physical) = self.cpu.mem.get_physical_index(self.active_address(address)) {
                 *byte = self.cpu.mem.get_physical(physical).data().data[address as usize & 0xfff];
             }
         }
@@ -1108,6 +1227,7 @@ impl Vm {
         if !self.is_mapped(address, last) {
             return false;
         }
+        self.activate_pages(address, last);
         if !self.keys_overlapping(address, last).is_empty() {
             self.release_code_bytes(address, last);
         }
@@ -1194,8 +1314,20 @@ impl Vm {
 
             let mut divide = None;
             let mut loads_flags = false;
+            let mut needs_alignment = false;
             let mut addresses = Vec::new();
             for op in std::mem::take(&mut block.pcode.instructions) {
+                if matches!(op.op, Op::Load(RAM_SPACE) | Op::Store(RAM_SPACE))
+                    && std::mem::take(&mut needs_alignment)
+                {
+                    let offset = tmp.truncate(1);
+                    let address = match op.inputs.first() {
+                        Value::Const(address, _) => Value::Const(address & 0xFF, 1),
+                        Value::Var(address) => address.truncate(1).into(),
+                    };
+                    output.push((offset, Op::IntAnd, address, 15_u8).into());
+                    output.push((Op::HookIf(self.alignment_hook), offset).into());
+                }
                 match op.op {
                     Op::InstructionMarker => {
                         if std::mem::take(&mut loads_flags) {
@@ -1210,8 +1342,10 @@ impl Vm {
                         let mut bytes = [0; 16];
                         let _ = self.cpu.mem.read_bytes(address, &mut bytes, perm::NONE);
                         divide = None;
+                        needs_alignment = false;
                         if let Ok(decoded) = decode::decode(&bytes, self.is_64bit) {
                             divide = get_division(&decoded);
+                            needs_alignment = vector::needs_alignment(&decoded);
                             loads_flags = decoded.map == OpcodeMap::OneByte && decoded.opcode == 0x9D;
                         }
                         continue;

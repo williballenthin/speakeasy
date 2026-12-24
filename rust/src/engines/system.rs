@@ -16,6 +16,7 @@ use super::{
 use crate::common::InvalidAccess;
 
 const CARRY_FLAG: u64 = 1;
+const INTERRUPT_FLAG: u64 = 0x200;
 const ARITHMETIC_FLAGS: u64 = 0x8D5;
 const CR0: u64 = 0x11;
 const MXCSR_MASK: u32 = 0xFFFF;
@@ -30,7 +31,7 @@ pub const DEBUG_EXCEPTION: u32 = 1;
 const OVERFLOW: u32 = 4;
 const BOUND_RANGE: u32 = 5;
 const SEGMENT_NOT_PRESENT: u32 = 11;
-const GENERAL_PROTECTION: u32 = 13;
+pub const GENERAL_PROTECTION: u32 = 13;
 
 const ACCUMULATOR: usize = 0;
 const COUNTER: usize = 1;
@@ -78,6 +79,13 @@ pub enum SystemInstruction {
     StoreMachineStatus,
     /// `lmsw`, which changes nothing.
     LoadMachineStatus,
+    /// `cli` and `sti`: the new value of the interrupt flag.
+    SetInterruptFlag(bool),
+    /// `clts`, `invd`, `wbinvd`, `invlpg`, `swapgs`, and the moves to control registers and debug registers. They change
+    /// only state that the engine does not model.
+    ChangeMachineState,
+    /// `rdpmc`. The processor has no performance counters.
+    ReadPerformanceCounter,
     /// `lldt` and `ltr`, which accept only a null selector: the guest has no descriptors for them.
     LoadSystemSegment,
     /// `sysexit`. It fails, as it does without a code segment in the model-specific registers.
@@ -114,29 +122,6 @@ pub enum SystemInstruction {
     MaskedMove,
 }
 
-/// Whether a LOCK prefix is allowed: the instruction must change a memory operand.
-fn can_have_lock(decoded: &Decoded) -> bool {
-    let reg = decoded.reg();
-    decoded.is_memory()
-        && match decoded.map {
-            OpcodeMap::OneByte => match decoded.opcode {
-                0x00..=0x37 => decoded.opcode & 7 < 2,
-                0x80..=0x83 => reg != 7,
-                0x86 | 0x87 => true,
-                0xF6 | 0xF7 => matches!(reg, 2 | 3),
-                0xFE | 0xFF => reg < 2,
-                _ => false,
-            },
-            OpcodeMap::TwoByte => match decoded.opcode {
-                0xAB | 0xB3 | 0xBB | 0xB0 | 0xB1 | 0xC0 | 0xC1 => true,
-                0xBA => reg > 4,
-                0xC7 => reg == 1,
-                _ => false,
-            },
-            _ => false,
-        }
-}
-
 fn is_control_register(number: u8) -> bool {
     matches!(number, 0 | 2 | 3 | 4 | 8)
 }
@@ -147,11 +132,6 @@ pub fn is_ignored(decoded: &Decoded) -> bool {
     decoded.map == OpcodeMap::TwoByte
         && decoded.vex.is_none()
         && match decoded.opcode {
-            // `swapgs` and `invlpg`
-            0x01 => decoded.modrm == Some(0xF8) && decoded.is_64bit || reg == 7 && is_memory,
-            // `clts`, `invd` and `wbinvd`, and moves to control registers and debug registers
-            0x06 | 0x08 | 0x09 | 0x23 => true,
-            0x22 => is_control_register(decoded.reg_index()),
             // hints, and the instructions of the MPX and CET extensions
             0x0D | 0x18..=0x1F => true,
             0xAE if is_memory => reg == 7 && !decoded.has_operand_prefix,
@@ -197,7 +177,7 @@ fn has_vex_form(decoded: &Decoded) -> bool {
 impl SystemInstruction {
     /// Get the kind of an instruction. Return `None` if the engine does not run it.
     pub fn from_decoded(decoded: &Decoded) -> Option<Self> {
-        if decoded.has_lock && !can_have_lock(decoded) {
+        if decoded.has_lock && !decoded.can_have_lock() {
             return Some(Self::Undefined);
         }
         match decoded.map {
@@ -224,6 +204,7 @@ impl SystemInstruction {
             0xF1 => Self::Interrupt(DEBUG_EXCEPTION as u8),
             0xCE if !is_64bit => Self::Into,
             0xF4 => Self::Halt,
+            0xFA | 0xFB => Self::SetInterruptFlag(decoded.opcode == 0xFB),
             0xE4 | 0xE5 => Self::In(Some(decoded.immediate as u8), port_size),
             0xE6 | 0xE7 => Self::Out(Some(decoded.immediate as u8), port_size),
             0xEC | 0xED | 0x6C | 0x6D => Self::In(None, port_size),
@@ -266,25 +247,20 @@ impl SystemInstruction {
             0x34 => Self::Sysenter,
             0x35 => Self::Sysexit,
             0xA2 => Self::Cpuid,
-            0x04
-            | 0x07
-            | 0x0A..=0x0C
-            | 0x0E
-            | 0x0F
-            | 0x24..=0x27
-            | 0x33
-            | 0x36..=0x37
-            | 0x39
-            | 0x3B..=0x3F => Self::Undefined,
+            0x04 | 0x07 | 0x0A..=0x0C | 0x0E | 0x0F | 0x24..=0x27 | 0x36..=0x37 | 0x39 | 0x3B..=0x3F => {
+                Self::Undefined
+            }
             0x78..=0x7B | 0xA6 | 0xA7 | 0xAA | 0xB9 | 0xFF => Self::Undefined,
             0x02 => Self::LoadAccessRights,
             0x03 => Self::LoadLimit,
             0x20 | 0x22 if !is_control_register(decoded.reg_index()) => Self::Undefined,
+            0x06 | 0x08 | 0x09 | 0x22 | 0x23 => Self::ChangeMachineState,
             0x20 => Self::ReadControl(decoded.reg_index()),
             0x21 => Self::ReadDebug(decoded.reg_index()),
             0x30 => Self::WriteMsr,
             0x31 => Self::Rdtsc,
             0x32 => Self::ReadMsr,
+            0x33 => Self::ReadPerformanceCounter,
             0xA1 => Self::PopSegment(FS),
             0xA9 => Self::PopSegment(GS),
             0xB2 | 0xB4 | 0xB5 => match decoded.opcode {
@@ -331,7 +307,8 @@ impl SystemInstruction {
                 _ if matches!(decoded.modrm, Some(0xD0 | 0xD1)) && has_prefix => Self::Undefined,
                 _ if decoded.modrm == Some(0xD0) => Self::GetExtendedControl,
                 _ if decoded.modrm == Some(0xD1) => Self::SetExtendedControl,
-                _ if is_ignored(decoded) => return None,
+                _ if decoded.modrm == Some(0xF8) && decoded.is_64bit => Self::ChangeMachineState,
+                (7, true) => Self::ChangeMachineState,
                 (0, true) => Self::StoreGdt,
                 (1, true) => Self::StoreIdt,
                 (2, true) => Self::LoadGdt,
@@ -342,6 +319,31 @@ impl SystemInstruction {
             },
             _ => return None,
         })
+    }
+
+    /// Whether only the operating system can run the instruction. The emulator decides this for `hlt`, `in` and `out`.
+    fn is_privileged(self) -> bool {
+        matches!(
+            self,
+            Self::ReadMsr
+                | Self::WriteMsr
+                | Self::LoadGdt
+                | Self::LoadIdt
+                | Self::LoadMachineStatus
+                | Self::LoadSystemSegment
+                | Self::SetExtendedControl
+                | Self::ReadControl(_)
+                | Self::ReadDebug(_)
+                | Self::SetInterruptFlag(_)
+                | Self::ChangeMachineState
+                | Self::ReadPerformanceCounter
+        )
+    }
+
+    /// Whether the processor raises no single step exception after the instruction, so that the guest can load the
+    /// stack pointer next.
+    fn delays_trap(self) -> bool {
+        matches!(self, Self::MoveToSegment(SS) | Self::PopSegment(SS))
     }
 }
 
@@ -400,11 +402,16 @@ impl EmuEngine {
     /// Run the instruction at the PC. Return `None` if the guest can continue.
     pub(super) fn run_system_instruction(&mut self) -> Option<EngineExit> {
         self.progress.next_access = 0;
+        let mut delays_trap = false;
         let result = match self.decode_at_pc() {
             Err(DecodeError::TooLong) => Err(FAULT),
             Err(DecodeError::Truncated) => Err(EngineExit::InvalidInstruction),
             Ok(decoded) => match SystemInstruction::from_decoded(&decoded) {
+                Some(instruction) if self.is_user_mode && instruction.is_privileged() => {
+                    Err(EngineExit::PrivilegedInstruction)
+                }
                 Some(instruction) => {
+                    delays_trap = instruction.delays_trap();
                     let next = self.pc().wrapping_add(decoded.length as u64);
                     self.try_system_instruction(instruction, &decoded).map(|target| target.unwrap_or(next))
                 }
@@ -419,10 +426,41 @@ impl EmuEngine {
         match result {
             Ok(target) => {
                 self.vm.set_pc(target);
-                None
+                (self.traps && !delays_trap).then_some(EngineExit::Interrupt(DEBUG_EXCEPTION))
             }
             Err(exit) => Some(exit),
         }
+    }
+
+    /// Undo the last instruction if it is a near branch that went to `target`. Move the PC to it.
+    ///
+    /// The processor checks the target before the branch changes a register.
+    pub(super) fn undo_branch(&mut self, target: u64) -> bool {
+        let Some(address) = self.vm.last_instruction() else { return false };
+        let mut bytes = [0; 16];
+        self.vm.peek(address, &mut bytes);
+        let Ok(decoded) = decode::decode(&bytes, self.is_64bit) else { return false };
+        let stack = self.read_varnode(self.general[STACK_POINTER]) as u64;
+        let next = address.wrapping_add(decoded.length as u64);
+        let (slot, old_stack, value) = match (decoded.map, decoded.opcode, decoded.reg()) {
+            (OpcodeMap::OneByte, 0xC2 | 0xC3, _) => {
+                let slot = stack.wrapping_sub(8 + decoded.immediate as u16 as u64);
+                (slot, slot, target)
+            }
+            (OpcodeMap::OneByte, 0xFF, 2) => (stack, stack.wrapping_add(8), next),
+            (OpcodeMap::OneByte, 0xFF, 4) => {
+                self.set_pc(address);
+                return true;
+            }
+            _ => return false,
+        };
+        let mut found = [0; 8];
+        if !self.vm.read(slot, &mut found) || u64::from_le_bytes(found) != value {
+            return false;
+        }
+        self.write_varnode(self.general[STACK_POINTER], old_stack as u128);
+        self.set_pc(address);
+        true
     }
 
     /// Move the PC after the instruction at the PC.
@@ -611,16 +649,22 @@ impl EmuEngine {
         Ok(descriptor)
     }
 
-    /// Load a segment register, with the checks of the processor for a load at privilege level 0.
+    /// Get the privilege level of the guest.
+    fn privilege_level(&self) -> u16 {
+        self.read_varnode(self.segments[CS as usize]) as u16 & 3
+    }
+
+    /// Load a segment register, with the checks of the processor.
     fn load_segment(&mut self, segment: u8, selector: u16) -> Result<(), EngineExit> {
+        let level = self.privilege_level();
         let mut base = 0;
         if is_null(selector) {
-            if segment == SS && !(self.is_64bit && selector & 3 == 0) {
+            if segment == SS && !(self.is_64bit && level != 3 && selector & 3 == level) {
                 return Err(FAULT);
             }
         } else {
             let descriptor = self.guest_read_descriptor(selector)?.ok_or(FAULT)?;
-            check_segment(segment, selector, descriptor)?;
+            check_segment(segment, selector, descriptor, level)?;
             if !descriptor.has(ACCESSED) {
                 let address = self.gdtr.base + (selector & !7) as u64 + 4;
                 self.guest_write_integer(address, 4, (descriptor.0 | ACCESSED) >> 32)?;
@@ -647,7 +691,8 @@ impl EmuEngine {
         } else if has_descriptor {
             // The owner can load CS with a data segment.
             let checked = if segment == CS { DS } else { segment };
-            let is_valid = |descriptor: &Descriptor| check_segment(checked, selector, *descriptor).is_ok();
+            let is_valid =
+                |descriptor: &Descriptor| check_segment(checked, selector, *descriptor, selector & 3).is_ok();
             let Some(descriptor) = self.read_descriptor(selector).filter(is_valid) else { return false };
             base = descriptor.base();
         }
@@ -658,17 +703,22 @@ impl EmuEngine {
         true
     }
 
-    /// Check the code segment of a far transfer to privilege level 0.
-    fn check_code_segment(&mut self, selector: u16) -> Result<(), EngineExit> {
+    /// Check the code segment of a far jump or a far call. Return the new selector.
+    fn check_code_segment(&mut self, selector: u16) -> Result<u16, EngineExit> {
+        let level = self.privilege_level();
         let descriptor = self.guest_read_descriptor(selector)?.ok_or(FAULT)?;
-        let is_allowed = descriptor.has(CODE) && descriptor.has(NOT_SYSTEM);
-        if !is_allowed || selector & 3 != 0 || descriptor.level() != 0 {
+        let is_allowed = if descriptor.has(CONFORMING) {
+            descriptor.level() <= level
+        } else {
+            selector & 3 <= level && descriptor.level() == level
+        };
+        if !descriptor.has(CODE) || !descriptor.has(NOT_SYSTEM) || !is_allowed {
             return Err(FAULT);
         }
         if !descriptor.has(PRESENT) {
             return Err(EngineExit::Interrupt(SEGMENT_NOT_PRESENT));
         }
-        Ok(())
+        Ok(selector & !3 | level)
     }
 
     /// Get the descriptor that `lar`, `lsl`, `verr` and `verw` look at, if the guest can use it.
@@ -748,7 +798,12 @@ impl EmuEngine {
             }
             Syscall => return Err(EngineExit::Syscall),
             Sysenter => return Err(EngineExit::Sysenter),
-            Undefined => return Err(EngineExit::InvalidInstruction),
+            Undefined | ReadPerformanceCounter => return Err(EngineExit::InvalidInstruction),
+            ChangeMachineState => {}
+            SetInterruptFlag(is_enabled) => {
+                let flags = self.read_flags() & !INTERRUPT_FLAG;
+                self.write_flags(flags | if is_enabled { INTERRUPT_FLAG } else { 0 });
+            }
             Sysexit => return Err(FAULT),
             LoadSystemSegment => {
                 let selector = self.read_operand(decoded, 2)? as u16;
@@ -849,7 +904,7 @@ impl EmuEngine {
             }
             FarJump | FarCall => {
                 let (selector, offset) = self.read_far_pointer(decoded)?;
-                self.check_code_segment(selector)?;
+                let selector = self.check_code_segment(selector)?;
                 let size = decoded.operand_size;
                 if instruction == FarCall {
                     let stack = self.read_general(STACK_POINTER, self.general[STACK_POINTER].size);
@@ -969,7 +1024,7 @@ impl EmuEngine {
         } else {
             descriptor.level() == level
         };
-        if !is_code || !is_allowed {
+        if !is_code || !is_allowed || level < self.privilege_level() {
             return Err(FAULT);
         }
         if !descriptor.has(PRESENT) {
@@ -978,7 +1033,7 @@ impl EmuEngine {
         let released = if is_interrupt { 0 } else { decoded.immediate as u16 as u64 };
         stack = stack.wrapping_add(released);
         let mut new_stack = None;
-        if level != 0 || is_interrupt && self.is_64bit {
+        if level != self.privilege_level() || is_interrupt && self.is_64bit {
             let mut pop = |engine: &mut Self| {
                 let value = engine.guest_read_integer(stack, size)?;
                 stack = stack.wrapping_add(size as u64);
@@ -1274,18 +1329,18 @@ fn environment_size(decoded: &Decoded) -> u64 {
     if decoded.operand_size == 2 { 14 } else { 28 }
 }
 
-/// Check a descriptor for a load of a segment register at privilege level 0.
-fn check_segment(segment: u8, selector: u16, descriptor: Descriptor) -> Result<(), EngineExit> {
+/// Check a descriptor for a load of a segment register at a privilege level.
+fn check_segment(segment: u8, selector: u16, descriptor: Descriptor, level: u16) -> Result<(), EngineExit> {
     let is_code = descriptor.has(CODE);
     let is_allowed = descriptor.has(READABLE_OR_WRITABLE);
     if !descriptor.has(NOT_SYSTEM) || is_code && !is_allowed {
         return Err(FAULT);
     }
-    if segment == SS && (is_code || !is_allowed || selector & 3 != 0 || descriptor.level() != 0) {
+    if segment == SS && (is_code || !is_allowed || selector & 3 != level || descriptor.level() != level) {
         return Err(FAULT);
     }
     let is_conforming = is_code && descriptor.has(CONFORMING);
-    if segment != SS && !is_conforming && descriptor.level() < selector & 3 {
+    if segment != SS && !is_conforming && descriptor.level() < level.max(selector & 3) {
         return Err(FAULT);
     }
     if !descriptor.has(PRESENT) {

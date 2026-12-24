@@ -357,6 +357,15 @@ impl Format {
         Value { sign, class }
     }
 
+    pub fn is_denormal(self, bits: u64) -> bool {
+        let magnitude = bits & ((1 << self.sign_shift()) - 1);
+        magnitude != 0 && magnitude >> self.fraction_bits == 0
+    }
+
+    pub fn is_signaling(self, bits: u64) -> bool {
+        self.unpack(bits).is_nan() && bits >> (self.fraction_bits - 1) & 1 == 0
+    }
+
     /// Round and pack a value. A NaN becomes quiet. `flushes` replaces a result that is too small for a normal number with zero.
     pub fn pack(self, value: Value, rounding: Rounding, flushes: bool) -> u64 {
         let sign = (value.sign as u64) << self.sign_shift();
@@ -410,6 +419,18 @@ impl F80 {
 
     pub fn sign(self) -> bool {
         self.high() & 0x8000 != 0
+    }
+
+    pub fn is_nan(self) -> bool {
+        self.unpack().is_nan()
+    }
+
+    pub fn is_signaling(self) -> bool {
+        self.is_unsupported() || self.is_nan() && self.significand() & QUIET == 0
+    }
+
+    pub fn is_denormal(self) -> bool {
+        self.exponent() == 0 && self.significand() != 0
     }
 
     /// Whether the integer bit does not agree with the exponent. The processor handles the value like a NaN.

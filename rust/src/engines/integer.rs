@@ -132,12 +132,7 @@ fn get_product(decoded: &Decoded) -> Option<(u8, u8)> {
 /// Whether the instruction is a branch with a distance that sets only the lower 16 bits of the instruction pointer, and
 /// clears the others.
 pub fn is_short_pointer_branch(decoded: &Decoded) -> bool {
-    let is_relative = match decoded.map {
-        OpcodeMap::OneByte => matches!(decoded.opcode, 0x70..=0x7F | 0xE0..=0xE3 | 0xE8 | 0xE9 | 0xEB),
-        OpcodeMap::TwoByte => matches!(decoded.opcode, 0x80..=0x8F),
-        _ => false,
-    };
-    is_relative && !decoded.is_64bit && decoded.operand_size == 2
+    decoded.is_relative_branch() && !decoded.is_64bit && decoded.operand_size == 2
 }
 
 impl Emitter<'_> {
@@ -537,14 +532,22 @@ impl Emitter<'_> {
         let old = self.read(operand, size);
         let is_equal = self.compute(1, Op::IntEqual, accumulator, old);
         self.set_condition(is_equal);
-        let stored = self.select(new, old);
         // The instruction writes memory also if the values are different.
         if self.decoded.is_memory() {
+            let stored = self.select(new, old);
             self.write(operand, stored);
-            self.set_register(RAX, old);
-        } else {
-            self.set_register(RAX, old);
-            self.write(operand, stored);
+        }
+        // Only the register that gets another value changes. A change of 4 bytes clears the upper half in 64-bit code.
+        let full_size = if size == 4 { self.pointer_size() } else { size };
+        let register = self.register(RAX, full_size);
+        let value = self.extend(old, full_size);
+        let value = self.select(register, value);
+        self.copy(register, value);
+        if !self.decoded.is_memory() {
+            let register = self.register(self.decoded.rm(), full_size);
+            let value = self.extend(new, full_size);
+            let value = self.select(value, register);
+            self.copy(register, value);
         }
         self.compare(accumulator, old);
     }

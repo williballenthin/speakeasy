@@ -15,6 +15,11 @@ pub const PERM_MEM_RW: u32 = PERM_MEM_READ | PERM_MEM_WRITE;
 pub const PERM_MEM_RX: u32 = PERM_MEM_READ | PERM_MEM_EXEC;
 pub const PERM_MEM_RWX: u32 = PERM_MEM_READ | PERM_MEM_WRITE | PERM_MEM_EXEC;
 
+/// Whether a 64-bit processor can use an address: bits 48 to 63 are copies of bit 47.
+pub fn is_canonical(address: u64) -> bool {
+    (address << 16) as i64 >> 16 == address as i64
+}
+
 /// A memory access that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidAccess {

@@ -96,10 +96,18 @@ impl Instruction {
 
     /// Change the bytes to an instruction of the same length that the SLEIGH specification decodes. The
     /// specification does not know all combinations of prefixes that the processor allows. It has no part in the
-    /// p-code of the other instructions, so that it gets a `nop` for them. It also does not get the bytes of the next
+    /// p-code of the other instructions, so that it gets a `nop` for them. An instruction that is too long also becomes
+    /// a `nop`, and the exit that `Patcher::patch` adds stops at its first byte. It also does not get the bytes of the next
     /// instruction, because it decodes some pairs, for example `wait` and `fnstcw`, as one instruction.
     pub fn normalize(&self, bytes: &mut [u8]) {
-        let Ok(decoded) = &self.decoded else { return };
+        let decoded = match &self.decoded {
+            Ok(decoded) => decoded,
+            Err(DecodeError::TooLong) => {
+                bytes.fill(NOP);
+                return;
+            }
+            Err(DecodeError::Truncated) => return,
+        };
         bytes[decoded.length..].fill(NOP);
         if !matches!(self.source, Source::Specification) {
             bytes[..decoded.length - 1].fill(IGNORED_PREFIX);

@@ -17,7 +17,7 @@ use pcode::VarNode;
 
 use super::{
     softfloat::F80,
-    system::{DEBUG_EXCEPTION, DIVIDE_ERROR, Progress},
+    system::{DEBUG_EXCEPTION, DIVIDE_ERROR, GENERAL_PROTECTION, Progress},
     vm::{Vm, VmExit},
     x87::X87,
 };
@@ -79,6 +79,8 @@ pub enum EngineExit {
     Sysenter,
     /// A `hlt` instruction ran. The PC is after it.
     Halt,
+    /// The PC is at a privileged instruction, see `set_user_mode`.
+    PrivilegedInstruction,
     /// The PC is in a range of `set_code_stops`.
     Code {
         address: u64,
@@ -120,6 +122,8 @@ pub(super) struct DescriptorTable {
 pub struct EmuEngine {
     pub(super) vm: Vm,
     pub(super) is_64bit: bool,
+    /// Whether a privileged instruction stops the guest.
+    pub(super) is_user_mode: bool,
     registers: HashMap<arch::Register, VarNode>,
     /// The general purpose registers by number, in their full size.
     pub(super) general: Vec<VarNode>,
@@ -298,6 +302,7 @@ impl EmuEngine {
             mxcsr,
             xmm,
             is_64bit,
+            is_user_mode: false,
             gdtr: DescriptorTable::default(),
             idtr: DescriptorTable::default(),
             msrs: if is_64bit { HashMap::from([(MSR_EFER, LONG_MODE)]) } else { HashMap::new() },
@@ -338,6 +343,11 @@ impl EmuEngine {
         self.exit_event = event;
     }
 
+    /// Stop the guest at each privileged instruction, or run these instructions.
+    pub fn set_user_mode(&mut self, is_enabled: bool) {
+        self.is_user_mode = is_enabled;
+    }
+
     pub fn is_64bit(&self) -> bool {
         self.is_64bit
     }
@@ -350,6 +360,18 @@ impl EmuEngine {
             return Err(anyhow!("0x{base:x}+0x{size:x} is not a range of pages"));
         }
         self.vm.map(base, base + (size - 1), to_native_perms(perms))
+    }
+
+    /// Make mapped pages show the memory of the pages at `source`, as the views of a section do. Each view keeps its
+    /// protection.
+    pub fn share_pages(&mut self, address: u64, source: u64, size: u64) -> Result<()> {
+        let is_mapped =
+            |start: u64| start.checked_add(size - 1).is_some_and(|end| self.vm.is_mapped(start, end));
+        if size == 0 || (address | source | size) & 0xfff != 0 || !is_mapped(address) || !is_mapped(source) {
+            return Err(anyhow!("cannot share 0x{size:x} bytes of 0x{source:x} with 0x{address:x}"));
+        }
+        self.vm.share_pages(address, source, size);
+        Ok(())
     }
 
     pub fn mem_unmap(&mut self, address: u64, size: u64) -> Result<()> {
@@ -694,7 +716,7 @@ impl EmuEngine {
                 }
             }
             if let Some(exit) = self.run_once() {
-                return exit;
+                return self.correct_fault(exit);
             }
         }
     }
@@ -779,6 +801,27 @@ impl EmuEngine {
         }
     }
 
+    /// Give a memory fault the form that the processor reports.
+    fn correct_fault(&mut self, exit: EngineExit) -> EngineExit {
+        let EngineExit::InvalidMemory { access, address, .. } = exit else { return exit };
+        let is_modified = || self.decode_at_pc().is_ok_and(|decoded| decoded.is_read_modify_write());
+        let written = match access {
+            InvalidAccess::Exec if !self.is_canonical(address) => {
+                let is_branch = self.undo_branch(address);
+                return if is_branch { EngineExit::Interrupt(GENERAL_PROTECTION) } else { exit };
+            }
+            InvalidAccess::Read if is_modified() => InvalidAccess::Write,
+            InvalidAccess::PermRead if is_modified() => InvalidAccess::PermWrite,
+            _ => return exit,
+        };
+        let EngineExit::InvalidMemory { size, value, .. } = exit else { return exit };
+        EngineExit::InvalidMemory { access: written, address, size, value }
+    }
+
+    fn is_canonical(&self, address: u64) -> bool {
+        !self.is_64bit || common::is_canonical(address)
+    }
+
     fn convert_exit(&mut self, exit: VmExit) -> Option<EngineExit> {
         let pc = self.pc();
         Some(match exit {
@@ -802,15 +845,12 @@ impl EmuEngine {
                 EngineExit::InvalidMemory { access, address, size: 1, value: 0 }
             }
             VmExit::DivideError => EngineExit::Interrupt(DIVIDE_ERROR),
+            VmExit::Misaligned => EngineExit::Interrupt(GENERAL_PROTECTION),
             VmExit::Unsupported(code) => {
                 log::error!("0x{pc:x}: the engine cannot run the instruction (code 0x{code:x})");
                 EngineExit::Unsupported(code)
             }
-            VmExit::System => match self.run_system_instruction() {
-                Some(exit) => exit,
-                None if self.traps => EngineExit::Interrupt(DEBUG_EXCEPTION),
-                None => return None,
-            },
+            VmExit::System => return self.run_system_instruction(),
         })
     }
 }

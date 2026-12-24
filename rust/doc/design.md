@@ -48,7 +48,7 @@ The instruction semantics come from the SLEIGH specification of Ghidra in `deps/
 - `system.rs` runs the instructions that touch segments, descriptor tables, time stamps and other machine state.
 - `vector.rs`, `string_compare.rs`, `x87.rs` and `softfloat.rs` implement the vector and floating-point instructions that the specification leaves open.
 
-An instruction counts once when it runs. A write to code takes effect from the next instruction. If an access fails, the registers have the values from before the instruction, and the instruction continues when the emulator repaired the memory.
+An instruction counts once when it runs. A write to code takes effect from the next instruction. If an access fails, the registers have the values from before the instruction, and the instruction continues when the emulator repaired the memory. In user mode, a privileged instruction such as `cli` raises `STATUS_PRIVILEGED_INSTRUCTION`. An SSE instruction whose memory operand must have an alignment, a jump to an address that is not canonical and a `bound` outside its limits also raise the exceptions of the processor. The x87 instructions set the exception flags of the status word, but no x87 or SSE instruction raises an unmasked floating-point exception, and the engine does not implement alignment checks through the AC flag.
 
 `tests/engine` replays instructions and programs that Unicorn recorded, and compares registers, flags, memory, the order of accesses and exits. `replay.rs` has the list of the results of Unicorn that are wrong, with a reason for each. It does not compare the numbers of instructions and accesses with Unicorn.
 
@@ -64,7 +64,7 @@ A run that Ctrl-C or the time limit of the parent process stops has a `per_run_t
 
 Unicorn translates a whole block before it runs the block. When straight-line code runs into unmapped memory, Python therefore faults before the last instructions of the block, and the engine here runs them.
 
-Where Unicorn does not follow the manual of the processor, the engine follows the manual. Examples are the `int1` instruction, the exact remainder of `fprem`, `cvtps2pd` with a memory operand of 8 bytes, and the flags of an x87 comparison. The flags that the manual leaves undefined, such as the zero flag of `imul`, are those of an Intel processor. The state of the x87 unit and of `MXCSR` at the start is the one that Windows gives to a thread.
+Where Unicorn does not follow the manual of the processor, the engine follows the manual. Examples are the `int1` instruction, the exact remainder of `fprem`, `cvtps2pd` with a memory operand of 8 bytes, and the flags of an x87 comparison. The fault of an instruction that reads and writes its memory operand, such as `add [eax], al`, is an `invalid_write`, because the processor asks for write access. SS has the selector of the data segment, and Unicorn needs a ring 0 selector there. The flags that the manual leaves undefined, such as the zero flag of `imul`, are those of an Intel processor. The state of the x87 unit and of `MXCSR` at the start is the one that Windows gives to a thread.
 
 The text of an instruction in the report and in the log is the output of Zydis, for example `call [0x00403030]`. Python uses Capstone, which gives `call dword ptr [0x403030]`.
 
@@ -86,7 +86,7 @@ The object of a driver has the name of its file, for example `\Driver\sample`. T
 
 An API handler gives the results of Windows. Where the Python version gives a different result, or ends the run with an `internal_error`, `tests/handlers/overrides.json` has the result of the Rust version for each such call of the scenarios. The docstring of a handler states where the handler is only an approximation of Windows.
 
-Each view of a section has its own memory. When the guest writes through one shared view, the other views show the write after the next run starts, or after the guest maps or unmaps a view of the section. A write of an API handler reaches all views at once.
+The shared views of a section have the same memory, so a write through one view shows in the other views at once. Each view has its own protection. icicle keeps the permissions of a page with its data, so the engine maps a shared page at one view at a time. The first access through another view faults, and the engine moves the page there. A guest that writes through one view and reads through another in a loop therefore runs slower than with one view.
 
 A thread that has not run starts with the context that `SetThreadContext` gives it. The stack pointer of the context has no effect, because the runs of all threads use one stack. A thread does not run after `TerminateThread`, and the APC of a suspended thread waits for the resume of the thread. `SendMessage` calls the window procedure and returns its result. The Python version ignores the context and the termination of these threads, runs the APC at once and returns 0 from `SendMessage`.
 
