@@ -127,10 +127,12 @@ impl Decoded {
         self.memory.is_some()
     }
 
-    /// The segment of the memory operand: the override, SS for an address from the stack, or DS.
+    /// The segment of the memory operand: the override, or the segment that belongs to the base register.
     pub fn data_segment(&self) -> u8 {
-        let is_stack = |register: Option<u8>| matches!(register, Some(4 | 5));
-        let default = if is_stack(self.memory.and_then(|memory| memory.base)) { SS } else { DS };
+        let default = match self.memory {
+            Some(MemoryOperand { base: Some(4 | 5), .. }) => SS,
+            _ => DS,
+        };
         self.segment.unwrap_or(default)
     }
 

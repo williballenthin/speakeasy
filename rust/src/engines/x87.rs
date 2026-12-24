@@ -134,7 +134,7 @@ pub fn has_register_form(opcode: u8, modrm: u8) -> bool {
 /// Whether an instruction leaves the instruction pointer and the data pointer of the unit as they are.
 pub fn is_control_instruction(opcode: u8, modrm: u8) -> bool {
     match (opcode, modrm) {
-        (0xD9, 0xD0) | (0xDB, 0xE0..=0xE4) => true,
+        (0xD9, 0xD0) | (0xDB, 0xE2 | 0xE3) => true,
         (0xD9 | 0xDD, 0..0xC0) => modrm >> 3 & 7 >= 4 && !(opcode == 0xDD && modrm >> 3 & 7 == 5),
         _ => false,
     }
@@ -401,8 +401,6 @@ impl Unit<'_> {
         match get_memory_use(opcode, reg) {
             Some(MemoryUse::Load(MemoryKind::Word)) => {
                 self.cpu.write_var(self.x87.control, operand as u16);
-                self.control = get_control(operand as u16);
-                self.update_error_summary();
                 false
             }
             Some(MemoryUse::Load(kind)) => {
@@ -601,6 +599,10 @@ impl Unit<'_> {
     }
 
     fn round(&self, value: F80) -> F80 {
+        // Unicorn does not round the number with only the integer bit and the exponent 0.
+        if value.exponent() == 0 && value.significand() == 1 << 63 {
+            return value;
+        }
         F80::from_value(value.unpack().round(self.control.rounding))
     }
 

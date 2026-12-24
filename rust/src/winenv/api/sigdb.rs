@@ -384,7 +384,10 @@ pub fn out_buffer_size(
         None => {}
     }
     match param.kind() {
-        "ps" => param.qualifier().and_then(|name| db.lookup_struct(name)).map(|layout| layout.size(ptr_size) as u128),
+        "ps" => param
+            .qualifier()
+            .and_then(|name| db.lookup_struct(name))
+            .map(|layout| layout.size(ptr_size) as u128),
         "p" | "a" | "s" | "S" => elem_size,
         _ => None,
     }
@@ -473,7 +476,9 @@ impl Tables {
     /// Get the numbers of the declarations of a function.
     fn get_declarations(&self, function: usize) -> std::ops::Range<usize> {
         let functions = self.get_rows::<2>(Table::Functions);
-        let end = functions.get(function + 1).map_or(self.get_rows::<8>(Table::Declarations).len(), |row| row[1] as usize);
+        let end = functions
+            .get(function + 1)
+            .map_or(self.get_rows::<8>(Table::Declarations).len(), |row| row[1] as usize);
         functions[function][1] as usize..end
     }
 
@@ -555,7 +560,11 @@ impl Win32MetadataSource {
     /// `EmuError::Value` if the document has a different format.
     pub fn from_document(name: &'static str, document: &serde_json::Value) -> Result<Self> {
         if document["format"] != SUPPORTED_FORMAT {
-            bail!(Value, "the signature database has format {}; expected {SUPPORTED_FORMAT}", document["format"]);
+            bail!(
+                Value,
+                "the signature database has format {}; expected {SUPPORTED_FORMAT}",
+                document["format"]
+            );
         }
         let source = Self::new(name, &[]);
         let _ = source.tables.set(Some(Tables::from_bytes(&encode_tables(document))));
@@ -658,7 +667,11 @@ impl Win32MetadataSource {
                 name: tables.get_string(tables.get_rows::<2>(Table::Functions)[function][0]),
                 dll: tables.get_string(dll),
                 ret: tables.get_string(ret),
-                params: tables.get_range(Table::Params, first_param, param_count).iter().map(make_param).collect(),
+                params: tables
+                    .get_range(Table::Params, first_param, param_count)
+                    .iter()
+                    .map(make_param)
+                    .collect(),
                 conv: tables.get_string(conv),
                 variadic: flags & FLAG_VARIADIC != 0,
                 arch: tables.get_optional_string(arch).map(|names| names.split(',').collect()),
@@ -702,20 +715,22 @@ impl SignatureSource for Win32MetadataSource {
     fn lookup(&self, dll: &str, func: &str, arch: &str) -> Option<&'static FuncSig> {
         let tables = self.get_tables()?;
         let dll = self.canonical_dll(dll);
-        let prefixes = tables.get_rows::<2>(Table::NamePrefixes).iter().filter(|row| tables.get_string(row[0]) == dll);
+        let prefixes =
+            tables.get_rows::<2>(Table::NamePrefixes).iter().filter(|row| tables.get_string(row[0]) == dll);
         let names = prefixes.map(|row| format!("{}{func}", tables.get_string(row[1])));
         let functions = [func.to_owned()].into_iter().chain(names);
         let candidates: Vec<(usize, usize)> = functions
             .filter_map(|name| tables.find_row::<2>(Table::Functions, &name))
-            .flat_map(|function| tables.get_declarations(function).map(move |declaration| (function, declaration)))
+            .flat_map(|function| {
+                tables.get_declarations(function).map(move |declaration| (function, declaration))
+            })
             .filter(|(_, declaration)| tables.supports_arch(*declaration, arch))
             .collect();
 
         // Use the declaration of the DLL of the import. Else use the first declaration of the name, because most names
         // have only one.
-        let get_dll = |declaration: usize| {
-            tables.get_string(tables.get_rows::<8>(Table::Declarations)[declaration][0])
-        };
+        let get_dll =
+            |declaration: usize| tables.get_string(tables.get_rows::<8>(Table::Declarations)[declaration][0]);
         let matching = candidates.iter().find(|(_, declaration)| get_dll(*declaration) == dll);
         let (function, declaration) = *matching.or(candidates.first())?;
         if matching.is_none() {

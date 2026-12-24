@@ -157,7 +157,9 @@ pub fn get_handler_fault(emu: &WindowsEmulator, error: &EmuError, pc: u64) -> Ca
             };
         }
     };
-    let EmuError::Memory { address, size, .. } = error else { unreachable!("only a memory error has an access") };
+    let EmuError::Memory { address, size, .. } = error else {
+        unreachable!("only a memory error has an access")
+    };
     let address = get_first_unmapped(emu, *address, *size);
     CallbackError { access_type: Some(access_type), ..CallbackError::new(kind, address) }
 }
@@ -200,7 +202,8 @@ pub fn start(
 ) -> Result<()> {
     let exchange = Rc::new(Exchange::default());
     let future = handler(Coroutine(exchange.clone()));
-    frame.borrow_mut().handler = Some(HandlerState { exchange, future: Some(future), scratch: 0, context: 0 });
+    frame.borrow_mut().handler =
+        Some(HandlerState { exchange, future: Some(future), scratch: 0, context: 0 });
     emu.get_running_run()?.borrow_mut().guest_callbacks.push(frame.clone());
     step(emu, frame, None)
 }
@@ -232,13 +235,8 @@ pub fn fail(emu: &mut WindowsEmulator, error: CallbackError) -> Result<()> {
     if let Some(pc) = error.pc {
         emu.set_pc(pc);
     }
-    let mut info = emu.get_error_info(
-        error.kind,
-        error.address,
-        error.access_type,
-        error.message.as_deref(),
-        error.pc,
-    );
+    let mut info =
+        emu.get_error_info(error.kind, error.address, error.access_type, error.message.as_deref(), error.pc);
     if error.interrupt_num.is_some() {
         info.interrupt_num = error.interrupt_num.map(u64::from);
     }
@@ -319,7 +317,9 @@ pub fn transfer(emu: &mut WindowsEmulator, context: &Context) -> Result<()> {
 pub fn drop_abandoned(emu: &mut WindowsEmulator, sp: u64) -> Result<()> {
     let run = emu.get_running_run()?;
     let mut dropped = Vec::new();
-    while let Some(frame) = run.borrow_mut().guest_callbacks.pop_if(|frame| frame.borrow().stack_pointer <= sp) {
+    while let Some(frame) =
+        run.borrow_mut().guest_callbacks.pop_if(|frame| frame.borrow().stack_pointer <= sp)
+    {
         dropped.push(frame);
     }
     Ok(())
@@ -346,7 +346,9 @@ pub fn alloca(emu: &mut WindowsEmulator, data: &[u8]) -> Result<u64> {
     let address = {
         let mut frame = frame.borrow_mut();
         let stack_pointer = frame.stack_pointer;
-        let Some(state) = &mut frame.handler else { crate::bail!(Value, "the frame has no coroutine handler") };
+        let Some(state) = &mut frame.handler else {
+            crate::bail!(Value, "the frame has no coroutine handler")
+        };
         let address = stack_pointer.wrapping_sub(state.scratch).wrapping_sub(data.len() as u64) & !0xF;
         state.scratch = stack_pointer.wrapping_sub(address);
         address

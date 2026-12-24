@@ -75,7 +75,6 @@ impl HandleAllocator {
     }
 }
 
-
 /// A console window object.
 #[derive(Clone, Debug)]
 pub struct Console {
@@ -781,7 +780,9 @@ impl Process {
         process.set_process_parameters(emu)?;
 
         let is_console_image = |pe: &Shared<RuntimeModule>| {
-            pe.borrow().get_pe_metadata().is_some_and(|metadata| metadata.subsystem as u32 == ddk::WINDOWS_CONSOLE)
+            pe.borrow()
+                .get_pe_metadata()
+                .is_some_and(|metadata| metadata.subsystem as u32 == ddk::WINDOWS_CONSOLE)
         };
         if process.pe.as_ref().is_some_and(is_console_image) {
             process.alloc_console(emu);
@@ -803,7 +804,8 @@ impl Process {
 
     pub fn alloc_console(&mut self, emu: &mut WindowsEmulator) {
         let console = self.console.get_or_insert_with(|| Console::new(&emu.handle_allocator));
-        console.window = Some(emu.sessman.open_window(Window { process_id: self.kernel.id, ..Default::default() }));
+        console.window =
+            Some(emu.sessman.open_window(Window { process_id: self.kernel.id, ..Default::default() }));
     }
 
     pub fn get_desktop_name(&self, emu: &WindowsEmulator) -> String {
@@ -854,7 +856,11 @@ impl Process {
         self.peb_modules.clear();
     }
 
-    pub fn add_module_to_peb(&mut self, emu: &mut WindowsEmulator, module: &Shared<RuntimeModule>) -> Result<()> {
+    pub fn add_module_to_peb(
+        &mut self,
+        emu: &mut WindowsEmulator,
+        module: &Shared<RuntimeModule>,
+    ) -> Result<()> {
         self.add_ldr_entry(emu, module)?;
         self.sync_peb_module_links(emu)
     }
@@ -899,7 +905,8 @@ impl Process {
     /// Link the entries of each loader list into a ring through the list head in PEB_LDR_DATA.
     fn sync_peb_module_links(&mut self, emu: &mut WindowsEmulator) -> Result<()> {
         type Links<T> = fn(&mut T) -> &mut ntos::LIST_ENTRY;
-        type List = (&'static str, Links<ntos::PEB_LDR_DATA>, &'static str, Links<ntos::LDR_DATA_TABLE_ENTRY>);
+        type List =
+            (&'static str, Links<ntos::PEB_LDR_DATA>, &'static str, Links<ntos::LDR_DATA_TABLE_ENTRY>);
         const LISTS: [List; 3] = [
             (
                 "InLoadOrderModuleList",
@@ -982,7 +989,8 @@ fn create_process_parameters(emu: &mut WindowsEmulator, process: &Process) -> Re
     ];
     let struct_size = parameters.sizeof();
     let size = struct_size + strings.iter().map(Vec::len).sum::<usize>();
-    parameters.address = emu.mem_alloc(size as u64, &format!("{}.ProcessParameters", process.get_mem_tag()))?;
+    parameters.address =
+        emu.mem_alloc(size as u64, &format!("{}.ProcessParameters", process.get_mem_tag()))?;
 
     let mut addresses = [0; 4];
     let mut offset = parameters.address + struct_size as u64;
@@ -1022,7 +1030,8 @@ fn new_peb(emu: &mut WindowsEmulator, fixed: bool) -> Result<PEB> {
     let is_fixed = fixed && !emu.is_kernel_mode && emu.get_address_map(winemu::PEB_ADDRESS).is_none();
     let base = is_fixed.then_some(winemu::PEB_ADDRESS);
     let tag = peb.get_mem_tag();
-    peb.address = emu.mem_map(peb.sizeof() as u64, MapOptions { base, tag: Some(&tag), ..Default::default() })?;
+    peb.address =
+        emu.mem_map(peb.sizeof() as u64, MapOptions { base, tag: Some(&tag), ..Default::default() })?;
     Ok(peb)
 }
 
@@ -1071,7 +1080,8 @@ impl IDT {
     pub fn init_descriptors(&mut self, emu: &mut WindowsEmulator) -> Result<()> {
         let mut table = ntos::DESCRIPTOR_TABLE::new(emu.ptr_size);
         let kernel_base = emu.get_kernel_base()?;
-        let descriptors = emu.mem_alloc(table.sizeof() as u64, &format!("{}.idt_entries", self.get_mem_tag()))?;
+        let descriptors =
+            emu.mem_alloc(table.sizeof() as u64, &format!("{}.idt_entries", self.get_mem_tag()))?;
         self.object.Limit = 0xFFF;
         self.object.Descriptors = descriptors;
         for (i, entry) in table.Table.iter_mut().enumerate() {

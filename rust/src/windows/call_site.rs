@@ -165,7 +165,12 @@ impl Guest<'_> {
     /// Get the instruction that goes to `entry`, when the call at `site` goes to `target`.
     ///
     /// This is `site`, or the last `jmp` of the thunk at `target`. Return `None` if the call does not come to `entry`.
-    fn get_last_instruction(&mut self, mut site: u64, mut target: Option<u64>, entry: u64) -> Result<Option<u64>> {
+    fn get_last_instruction(
+        &mut self,
+        mut site: u64,
+        mut target: Option<u64>,
+        entry: u64,
+    ) -> Result<Option<u64>> {
         for _ in 0..=MAX_THUNK_JUMPS {
             let Some(address) = target else { return Ok(None) };
             if address == entry {

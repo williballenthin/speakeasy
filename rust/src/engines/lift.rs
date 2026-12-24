@@ -8,7 +8,7 @@ use std::{cell::Cell, rc::Rc};
 
 use anyhow::Result;
 use icicle_cpu::{Cpu, ExceptionCode, ValueSource};
-use pcode::{Block, HookId, Op, PcodeOpId, Value, VarNode};
+use pcode::{Block, HookId, Op, PcodeOpId, RAM_SPACE, Value, VarNode};
 
 use super::{
     decode::{self, CS, DecodeError, Decoded, OpcodeMap},
@@ -199,6 +199,7 @@ impl Patcher {
             Emitter { block, registers: &self.registers, decoded, address: marker.inputs.first().as_u64() };
         match source {
             Source::Specification => {
+                remove_repeated_loads(emitter.block);
                 self.replace_segment_operation(&mut emitter);
                 emitter.complete_integer();
             }
@@ -361,6 +362,48 @@ impl Patcher {
                     Value::Var(value) => emitter.copy(register, value.truncate(register.size)),
                 }
             }
+        }
+    }
+}
+
+/// Remove the loads of a value that the instruction loaded or stored already. The specification loads an operand each
+/// time that it uses it.
+fn remove_repeated_loads(block: &mut Block) {
+    /// The address, the size and the value of each part of the memory that the instruction accessed.
+    type Known = Vec<(Value, u8, Value)>;
+
+    fn overlaps(value: Value, register: VarNode) -> bool {
+        matches!(value, Value::Var(v) if v.id == register.id
+            && v.offset < register.offset + register.size && register.offset < v.offset + v.size)
+    }
+
+    fn forget_overwritten(known: &mut Known, register: VarNode) {
+        known.retain(|(address, _, value)| !overlaps(*address, register) && !overlaps(*value, register));
+    }
+
+    let mut known = Known::new();
+    for op in &mut block.instructions {
+        match op.op {
+            Op::Load(RAM_SPACE) => {
+                let (address, output) = (op.inputs.first(), op.output);
+                let value = known.iter().find(|(a, size, _)| *a == address && *size == output.size);
+                let is_new = value.is_none();
+                if let Some((.., value)) = value {
+                    *op = (output, Op::Copy, *value).into();
+                }
+                forget_overwritten(&mut known, output);
+                if is_new && !overlaps(address, output) {
+                    known.push((address, output.size, output.into()));
+                }
+            }
+            Op::Store(RAM_SPACE) => {
+                let [address, value] = op.inputs.get();
+                known.clear();
+                known.push((address, value.size(), value));
+            }
+            Op::PcodeLabel(_) => known.clear(),
+            _ if op.output != VarNode::NONE => forget_overwritten(&mut known, op.output),
+            _ => {}
         }
     }
 }

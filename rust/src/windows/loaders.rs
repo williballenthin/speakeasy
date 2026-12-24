@@ -8,8 +8,9 @@ use crate::{
     common::{PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
     errors::Result,
     pe::{
-        ExportData, ImportData, ImportDescData, MAX_DLL_LENGTH, MAX_IMPORT_NAME_LENGTH, MAX_IMPORT_SYMBOLS, PeError,
-        PeResult, RelocationData, ResourceDirEntryData, Section, is_valid_dos_filename, is_valid_function_name,
+        ExportData, ImportData, ImportDescData, MAX_DLL_LENGTH, MAX_IMPORT_NAME_LENGTH, MAX_IMPORT_SYMBOLS,
+        PeError, PeResult, RelocationData, ResourceDirEntryData, Section, is_valid_dos_filename,
+        is_valid_function_name,
     },
     pyutil::{ntpath, posixpath, repr_str, rpartition},
     shared::Shared,
@@ -328,7 +329,8 @@ pub fn relocate_image(image: &LoadedImage, base: u64) -> Result<LoadedImage> {
     if delta != 0 {
         let mut order: Vec<usize> = (0..image.regions.len()).collect();
         order.sort_by_key(|index| image.regions[*index].base);
-        let mut buffers: Vec<Vec<u8>> = order.iter().map(|index| image.regions[*index].data.to_vec()).collect();
+        let mut buffers: Vec<Vec<u8>> =
+            order.iter().map(|index| image.regions[*index].data.to_vec()).collect();
         let starts: Vec<u64> = order.iter().map(|index| image.regions[*index].base).collect();
         for relocation in image.relocations.iter().flat_map(|relocations| relocations.iter()) {
             let size = match relocation.r#type {
@@ -448,7 +450,11 @@ impl RuntimeModule {
     pub fn get_exports(&self) -> Rc<Vec<ExportEntry>> {
         let make_exports = || {
             let entries = self.image.exports.entries.iter();
-            Rc::new(entries.map(|e| ExportEntry { address: self.base.wrapping_add(e.address), ..e.clone() }).collect())
+            Rc::new(
+                entries
+                    .map(|e| ExportEntry { address: self.base.wrapping_add(e.address), ..e.clone() })
+                    .collect(),
+            )
         };
         self.exports.get_or_init(make_exports).clone()
     }
@@ -522,7 +528,9 @@ type DelayDirectory = (u64, Vec<u8>, Vec<usize>);
 /// `PeError::Value` if a descriptor or its tables are outside the image or not terminated, or the attributes of a
 /// descriptor are not valid for the architecture.
 fn get_delay_import_directory(pe: &PeParser) -> PeResult<DelayDirectory> {
-    let Some(directory) = pe.OPTIONAL_HEADER.DATA_DIRECTORY.get(13) else { return Ok(DelayDirectory::default()) };
+    let Some(directory) = pe.OPTIONAL_HEADER.DATA_DIRECTORY.get(13) else {
+        return Ok(DelayDirectory::default());
+    };
     let (rva, size) = (u64::from(directory.VirtualAddress), u64::from(directory.Size));
     if rva == 0 && size == 0 {
         return Ok(DelayDirectory::default());
@@ -654,7 +662,9 @@ fn get_image_problems(pe: &PeParser, mapped_image: &[u8]) -> Vec<String> {
     if let Some(directory) = pe.OPTIONAL_HEADER.DATA_DIRECTORY.get(1) {
         let import_rva = u64::from(directory.VirtualAddress);
         if import_rva >= image_size {
-            problems.push(format!("import directory RVA 0x{import_rva:x} is outside the image (size 0x{image_size:x})"));
+            problems.push(format!(
+                "import directory RVA 0x{import_rva:x} is outside the image (size 0x{image_size:x})"
+            ));
         } else {
             problems.extend(get_import_descriptor_problem(pe, mapped_image));
         }
@@ -748,7 +758,8 @@ fn read_static_import_slots(
 ) -> PeResult<()> {
     let width = pe.ptr_size as u64;
     let first_thunk = u64::from(entry.FirstThunk);
-    let mut table_rva = if entry.OriginalFirstThunk != 0 { entry.OriginalFirstThunk.into() } else { first_thunk };
+    let mut table_rva =
+        if entry.OriginalFirstThunk != 0 { entry.OriginalFirstThunk.into() } else { first_thunk };
     // The PE parser reads the IAT if the ILT is empty or cannot be read. If the thunk_rva of a parsed symbol is its IAT
     // slot, read the IAT too. Check the slot offset first.
     let is_iat_slot = |symbol: &ImportData| {
@@ -794,7 +805,10 @@ fn read_static_import_slots(
         *budget -= 1;
         let is_ordinal = value & ordinal_flag != 0;
         if is_ordinal && value & !(ordinal_flag | 0xFFFF) != 0 {
-            log_optional_error("static import entry", &make_value_error("Invalid ordinal import reserved bits"));
+            log_optional_error(
+                "static import entry",
+                &make_value_error("Invalid ordinal import reserved bits"),
+            );
             continue;
         }
         let read_name = || {
@@ -917,7 +931,10 @@ fn read_exports(pe: &PeParser, mapped_image: &[u8]) -> PeResult<Vec<ExportEntry>
     let start = u64::from(directory.VirtualAddress);
     let end = start + u64::from(directory.Size);
     if end != 0 && (start == 0 || directory.Size < 40 || start + 40 > pe.image_size) {
-        log_optional_error("export directory", &make_value_error("Export directory extends beyond the image"));
+        log_optional_error(
+            "export directory",
+            &make_value_error("Export directory extends beyond the image"),
+        );
         return Ok(exports);
     }
     let clamp = |rva: u64| rva.min(mapped_image.len() as u64) as usize;
@@ -944,8 +961,20 @@ fn read_exports(pe: &PeParser, mapped_image: &[u8]) -> PeResult<Vec<ExportEntry>
             section.Characteristics & ImageSectionCharacteristics::IMAGE_SCN_MEM_EXECUTE == 0
         });
         let kind = if is_data && forwarder.is_none() { ExportKind::Data } else { ExportKind::Function };
-        let name = export.name.as_deref().filter(|name| !name.is_empty()).map(decode_utf8).transpose()?.map(Rc::from);
-        Ok(ExportEntry { name, address, ordinal: export.ordinal.try_into().unwrap_or(u32::MAX), kind, forwarder })
+        let name = export
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(decode_utf8)
+            .transpose()?
+            .map(Rc::from);
+        Ok(ExportEntry {
+            name,
+            address,
+            ordinal: export.ordinal.try_into().unwrap_or(u32::MAX),
+            kind,
+            forwarder,
+        })
     };
     for export in pe.DIRECTORY_ENTRY_EXPORT.iter().flat_map(|directory| &directory.symbols) {
         let Some(rva) = export.address.filter(|rva| *rva != 0) else { continue };
@@ -980,7 +1009,10 @@ fn read_tls(pe: &PeParser, mapped_image: &[u8]) -> (Option<u64>, Vec<u64>) {
     for index in 0..100 {
         let slot = callbacks.checked_sub(pe.base).and_then(|rva| rva.checked_add(ptr_size * index));
         let Some(slot) = slot.filter(|slot| is_in_image(pe, *slot, ptr_size)) else {
-            log_optional_error("TLS callbacks", &make_value_error("TLS callback array lies outside the image"));
+            log_optional_error(
+                "TLS callbacks",
+                &make_value_error("TLS callback array lies outside the image"),
+            );
             break;
         };
         match read_pointer(slot) {
@@ -1067,10 +1099,11 @@ impl PeLoader {
             return value_error("PE section extends beyond the image");
         }
 
-        let relocations = pe.DIRECTORY_ENTRY_BASERELOC.as_ref().filter(|blocks| !blocks.is_empty()).map(|blocks| {
-            let entries = blocks.iter().flatten().copied();
-            Rc::new(entries.filter(|entry| entry.r#type != IMAGE_REL_BASED_ABSOLUTE).collect())
-        });
+        let relocations =
+            pe.DIRECTORY_ENTRY_BASERELOC.as_ref().filter(|blocks| !blocks.is_empty()).map(|blocks| {
+                let entries = blocks.iter().flatten().copied();
+                Rc::new(entries.filter(|entry| entry.r#type != IMAGE_REL_BASED_ABSOLUTE).collect())
+            });
 
         let module_type = if pe.is_driver()? {
             ModuleType::Driver

@@ -37,7 +37,11 @@ impl ExceptionApis {
     }
 
     #[apihook("__C_specific_handler", argc = 4)]
-    async fn __C_specific_handler(co: &mut Coroutine, argv: Vec<u64>, _ctx: ApiContext) -> Result<HandlerResult> {
+    async fn __C_specific_handler(
+        co: &mut Coroutine,
+        argv: Vec<u64>,
+        _ctx: ApiContext,
+    ) -> Result<HandlerResult> {
         seh64::c_specific_handler(co, argv[0], argv[1], argv[2], argv[3]).await
     }
 
@@ -50,7 +54,11 @@ impl ExceptionApis {
     }
 
     #[apihook("RtlRestoreContext", argc = 2)]
-    fn RtlRestoreContext(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    fn RtlRestoreContext(
+        emu: &mut WindowsEmulator,
+        argv: &[u64],
+        _ctx: &ApiContext,
+    ) -> Result<HandlerResult> {
         if emu.is_x64() { seh::restore_context(emu, argv[0]) } else { Ok(HandlerResult::Return(None)) }
     }
 
@@ -60,7 +68,11 @@ impl ExceptionApis {
     }
 
     #[apihook("RtlInstallFunctionTableCallback", argc = 6)]
-    fn RtlInstallFunctionTableCallback(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<bool> {
+    fn RtlInstallFunctionTableCallback(
+        emu: &mut WindowsEmulator,
+        argv: &[u64],
+        _ctx: &ApiContext,
+    ) -> Result<bool> {
         Ok(emu.is_x64() && seh64::install_function_table_callback(emu, argv[0], argv[1], argv[2], argv[3]))
     }
 

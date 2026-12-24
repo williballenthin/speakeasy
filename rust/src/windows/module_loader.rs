@@ -182,9 +182,9 @@ impl WindowsEmulator {
         self.rollback_peb_modules(&snapshot)?;
         for routine in initializers.values() {
             let mut module = routine.module.borrow_mut();
-            let was_loaded = snapshot
-                .iter()
-                .any(|(process, modules)| process.borrow().id == routine.pid && modules.contains_key(&module.base));
+            let was_loaded = snapshot.iter().any(|(process, modules)| {
+                process.borrow().id == routine.pid && modules.contains_key(&module.base)
+            });
             if module.load_states.get(&routine.pid) == Some(&LoadState::Initializing) || !was_loaded {
                 module.load_states.remove(&routine.pid);
             }
@@ -223,12 +223,14 @@ impl WindowsEmulator {
             let state = if functions.is_empty() { LoadState::ReadyToRun } else { LoadState::Initializing };
             module.load_states.insert(pid, state);
             let last = functions.len().wrapping_sub(1);
-            routines.extend(functions.iter().enumerate().map(|(index, (address, is_entry_point))| InitRoutine {
-                module: shared.clone(),
-                address: *address,
-                is_entry_point: *is_entry_point,
-                is_last: index == last,
-                pid,
+            routines.extend(functions.iter().enumerate().map(|(index, (address, is_entry_point))| {
+                InitRoutine {
+                    module: shared.clone(),
+                    address: *address,
+                    is_entry_point: *is_entry_point,
+                    is_last: index == last,
+                    pid,
+                }
             }));
         }
         routines

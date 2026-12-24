@@ -88,7 +88,16 @@ macro_rules! into_handler_result {
     )*};
 }
 
-into_handler_result!(bool as u64, u8 as u64, u16 as u64, u32 as u64, u64 as u64, usize as u64, i32 as i64, i64 as i64);
+into_handler_result!(
+    bool as u64,
+    u8 as u64,
+    u16 as u64,
+    u32 as u64,
+    u64 as u64,
+    usize as u64,
+    i32 as i64,
+    i64 as i64
+);
 
 /// The code of a handler.
 #[derive(Clone, Copy)]
@@ -332,7 +341,8 @@ pub fn heap_size(emu: &WindowsEmulator, address: u64) -> Option<u64> {
     if map.free || map.base != address || !map.get_tag().starts_with("api.heap") {
         return None;
     }
-    let size = emu.get_heap_allocs().iter().rev().find(|(base, _, _)| *base == address).map(|(_, size, _)| *size);
+    let size =
+        emu.get_heap_allocs().iter().rev().find(|(base, _, _)| *base == address).map(|(_, size, _)| *size);
     Some(size.unwrap_or(map.size))
 }
 
@@ -505,7 +515,11 @@ pub enum ResourceIdentifier {
     Name(String),
 }
 
-pub fn normalize_res_identifier(emu: &mut WindowsEmulator, char_width: usize, value: u64) -> Result<ResourceIdentifier> {
+pub fn normalize_res_identifier(
+    emu: &mut WindowsEmulator,
+    char_width: usize,
+    value: u64,
+) -> Result<ResourceIdentifier> {
     if value >> 16 == 0 {
         return Ok(ResourceIdentifier::Id(value.into()));
     }
@@ -606,8 +620,11 @@ pub fn reg_open_key(
     disposition: u64,
     access: u64,
 ) -> Result<Option<u64>> {
-    let disposition =
-        if disposition != 0 { decode_flags(&REG_CREATE_KEY_DISPOSITION::TABLE, disposition) } else { Vec::new() };
+    let disposition = if disposition != 0 {
+        decode_flags(&REG_CREATE_KEY_DISPOSITION::TABLE, disposition)
+    } else {
+        Vec::new()
+    };
     let access = if access != 0 { decode_flags(&REG_SAM_FLAGS::TABLE, access) } else { Vec::new() };
     RegistryManager::open_key(emu, path, create, disposition, access)
 }
@@ -655,13 +672,18 @@ pub fn mem_write(emu: &mut WindowsEmulator, address: u64, data: &[u8]) -> Result
         let start = source.offset + (address - source.base);
         let end = start + data.len() as u64;
         for view in views {
-            if view.base == source.base || !emu.get_address_map(view.base).is_some_and(|map| map.borrow().shared) {
+            if view.base == source.base
+                || !emu.get_address_map(view.base).is_some_and(|map| map.borrow().shared)
+            {
                 continue;
             }
             let low = start.max(view.offset);
             let high = end.min(view.offset + view.size);
             if low < high {
-                emu.mem_write(view.base + (low - view.offset), &data[(low - start) as usize..(high - start) as usize])?;
+                emu.mem_write(
+                    view.base + (low - view.offset),
+                    &data[(low - start) as usize..(high - start) as usize],
+                )?;
             }
         }
     }
@@ -790,7 +812,9 @@ fn to_signed(value: u64, bits: usize) -> i64 {
 /// Parse the digits of a width or a precision.
 fn parse_field(digits: &str) -> usize {
     let value = digits.chars().filter_map(crate::pyutil::number::to_decimal);
-    value.fold(0, |value: usize, digit| value.saturating_mul(10).saturating_add(digit as usize)).min(MAX_FORMAT_FIELD)
+    value
+        .fold(0, |value: usize, digit| value.saturating_mul(10).saturating_add(digit as usize))
+        .min(MAX_FORMAT_FIELD)
 }
 
 /// Format a string as msvcrt printf does.
@@ -849,7 +873,9 @@ pub fn do_str_format(emu: &mut WindowsEmulator, string: &str, argv: &[u64], wide
                     matches!(length, "l" | "w") || (length != "h" && matches!(conv, 'C' | 'S') != wide);
                 if matches!(conv, 'c' | 'C') {
                     let text = if is_wide {
-                        char::from_u32(value as u32 & 0xFFFF).unwrap_or(char::REPLACEMENT_CHARACTER).to_string()
+                        char::from_u32(value as u32 & 0xFFFF)
+                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                            .to_string()
                     } else {
                         decode_ansi(&[value as u8])
                     };
@@ -872,4 +898,3 @@ pub fn do_str_format(emu: &mut WindowsEmulator, string: &str, argv: &[u64], wide
     out += &string[position..];
     Ok(out)
 }
-

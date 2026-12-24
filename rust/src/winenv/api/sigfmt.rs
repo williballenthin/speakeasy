@@ -15,8 +15,8 @@ use crate::{
     report_types::WideInt,
     winenv::{
         api::sigdb::{
-            FLOAT_KINDS, FieldDef, FuncSig, INT_KINDS, ParamSig, SignatureDatabase, StructDef,
-            get_code_size, split_code,
+            FLOAT_KINDS, FieldDef, FuncSig, INT_KINDS, ParamSig, SignatureDatabase, StructDef, get_code_size,
+            split_code,
         },
         codepage::decode_ansi,
     },
@@ -66,7 +66,9 @@ fn get_bytes(value: &WideInt, size: usize) -> Result<Vec<u8>> {
     let digits = digits.trim_start_matches('0').as_bytes();
     let mut data: Vec<u8> = digits
         .rchunks(2)
-        .map(|pair| pair.iter().fold(0, |byte, digit| byte * 16 + (*digit as char).to_digit(16).unwrap_or(0) as u8))
+        .map(|pair| {
+            pair.iter().fold(0, |byte, digit| byte * 16 + (*digit as char).to_digit(16).unwrap_or(0) as u8)
+        })
         .collect();
     if data.len() > size {
         bail!(Value, "int too big to convert");
@@ -109,7 +111,12 @@ impl ArgFormatter<'_> {
     ///
     /// # Errors
     /// `EmuError::Value` if the argument slots of a struct have a value that is larger than the struct.
-    pub fn render_param(&mut self, param: &ParamSig, wide_value: &WideInt, index: usize) -> Result<RenderedArg> {
+    pub fn render_param(
+        &mut self,
+        param: &ParamSig,
+        wide_value: &WideInt,
+        index: usize,
+    ) -> Result<RenderedArg> {
         let kind = param.kind();
         let mut value = wide_value.low_u64();
         if FLOAT_KINDS.contains(&kind) {
@@ -170,7 +177,9 @@ impl ArgFormatter<'_> {
             "s" | "S" if value != 0 => self.format_string_ptr(value, get_char_width(kind)),
             "b" | "B" => format_bool(value),
             "f32" | "f64" => format_float(kind, value),
-            "ps" if value != 0 && depth < MAX_POINTER_DEPTH => self.format_struct_ptr(qualifier, value, depth + 1),
+            "ps" if value != 0 && depth < MAX_POINTER_DEPTH => {
+                self.format_struct_ptr(qualifier, value, depth + 1)
+            }
             _ => {
                 let name = qualifier.filter(|name| INT_KINDS.contains(&kind) && !name.is_empty());
                 match name.and_then(|name| self.db.lookup_enum(name)) {
@@ -182,7 +191,8 @@ impl ArgFormatter<'_> {
     }
 
     fn format_string_ptr(&mut self, address: u64, width: usize) -> String {
-        self.read_string(address, width, MAX_STRING_CHARS).map_or_else(|_| hex(address), |text| quote_string(&text))
+        self.read_string(address, width, MAX_STRING_CHARS)
+            .map_or_else(|_| hex(address), |text| quote_string(&text))
     }
 
     /// Read a NUL-terminated string, shrinking the read size near unmapped memory.
@@ -297,7 +307,8 @@ impl ArgFormatter<'_> {
                 }
             }
             ("arr", qualifier) => {
-                let (count, element) = qualifier.and_then(|qualifier| qualifier.split_once(':')).unwrap_or_default();
+                let (count, element) =
+                    qualifier.and_then(|qualifier| qualifier.split_once(':')).unwrap_or_default();
                 self.format_array(count.parse().unwrap_or(0), element, raw, depth)
             }
             _ => self.format_scalar(code, get_uint(raw), depth),
@@ -379,7 +390,12 @@ fn truncate(mut text: String) -> String {
 ///
 /// # Errors
 /// `EmuError::Value` if the slots or the rendered parameters do not match the signature.
-pub fn get_call_args(sig: &FuncSig, ptr_size: usize, rendered: &[RenderedArg], slots: &[u64]) -> Result<Vec<ApiArg>> {
+pub fn get_call_args(
+    sig: &FuncSig,
+    ptr_size: usize,
+    rendered: &[RenderedArg],
+    slots: &[u64],
+) -> Result<Vec<ApiArg>> {
     if slots.len() != sig.slot_count(ptr_size) || rendered.len() != sig.params.len() {
         bail!(Value, "{}: argument slots do not match the signature", sig.name);
     }
@@ -395,8 +411,12 @@ pub fn get_call_args(sig: &FuncSig, ptr_size: usize, rendered: &[RenderedArg], s
 
 /// Get the arguments of a call without a usable signature, one for each argument slot.
 pub fn get_slot_args(slots: &[u64]) -> Vec<ApiArg> {
-    let make_arg =
-        |slot: &u64| ApiArg { name: None, r#type: ApiArgType::Int, value: Some((*slot).into()), display: hex(*slot) };
+    let make_arg = |slot: &u64| ApiArg {
+        name: None,
+        r#type: ApiArgType::Int,
+        value: Some((*slot).into()),
+        display: hex(*slot),
+    };
     slots.iter().map(make_arg).collect()
 }
 

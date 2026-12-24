@@ -1,6 +1,8 @@
 //! The events that stop the CPU engine: memory faults, interrupts, privileged and invalid instructions, and hooks.
 use crate::{
-    common::{HookId, HookKind, InstructionCallback, InvalidAccess, MemAccessKind, PERM_MEM_EXEC, PERM_MEM_RW},
+    common::{
+        HookId, HookKind, InstructionCallback, InvalidAccess, MemAccessKind, PERM_MEM_EXEC, PERM_MEM_RW,
+    },
     engines::icicle_eng::EngineExit,
     errors::{EmuError, Result},
     memmgr::PAGE_SIZE,
@@ -8,7 +10,7 @@ use crate::{
     report::ErrorType,
     shared::Shared,
     windows::{
-        common::{EMU_RESERVED, EMU_RESERVED_END, EMU_RESERVE_SIZE, EMU_RETURN_ADDR},
+        common::{EMU_RESERVE_SIZE, EMU_RESERVED, EMU_RESERVED_END, EMU_RETURN_ADDR},
         cpu_exceptions::{self, CpuException},
         guest_callbacks::{self, CallbackError},
         seh,
@@ -146,8 +148,8 @@ impl WindowsEmulator {
             self.log_instruction(address);
         }
 
-        let is_block_start = self.has_hook(address, |kind| matches!(kind, HookKind::Block(_)))
-            && self.is_block_start(address);
+        let is_block_start =
+            self.has_hook(address, |kind| matches!(kind, HookKind::Block(_))) && self.is_block_start(address);
         if is_block_start {
             let size = self.get_block_size(address);
             for id in self.get_hook_ids(|kind| matches!(kind, HookKind::Block(_))) {
@@ -187,7 +189,9 @@ impl WindowsEmulator {
 
     /// Get whether a basic block starts at `address`: control comes from a branch or from another place.
     fn is_block_start(&mut self, address: u64) -> bool {
-        let Some(previous) = self.emu_eng.last_instruction().filter(|_| self.has_run_since_start()) else { return true };
+        let Some(previous) = self.emu_eng.last_instruction().filter(|_| self.has_run_since_start()) else {
+            return true;
+        };
         self.decode_instruction(previous).is_none_or(|instruction| {
             is_control_transfer(&instruction) || previous.wrapping_add(instruction.size as u64) != address
         })
@@ -287,7 +291,8 @@ impl WindowsEmulator {
     /// Raise the access violation of an access to unmapped memory.
     fn raise_memory_fault(&mut self, address: u64, access_type: &'static str) {
         let pc = if access_type == "fetch" { address } else { self.get_pc() };
-        let exception = cpu_exceptions::memory_fault(pc, address, Some(access_type), ddk::STATUS_ACCESS_VIOLATION);
+        let exception =
+            cpu_exceptions::memory_fault(pc, address, Some(access_type), ddk::STATUS_ACCESS_VIOLATION);
         self.record_cpu_exception(RaisedCpuException {
             access_type: Some(access_type),
             ..RaisedCpuException::new(exception, get_invalid_error_type(access_type))
@@ -339,7 +344,9 @@ impl WindowsEmulator {
     ) -> Result<bool> {
         let params = [cpu_exceptions::get_access_code(Some(access_type)), address];
         let result = guest_callbacks::start(self, frame, |mut co| {
-            Box::pin(async move { seh::raise_in_caller(&mut co, ddk::STATUS_ACCESS_VIOLATION, 0, &params).await })
+            Box::pin(
+                async move { seh::raise_in_caller(&mut co, ddk::STATUS_ACCESS_VIOLATION, 0, &params).await },
+            )
         });
         match result {
             Err(EmuError::Callback(_)) => {
@@ -355,9 +362,11 @@ impl WindowsEmulator {
         let page = address & !(PAGE_SIZE - 1);
         let pc = if access_type == "fetch" { address } else { self.get_pc() };
         let (code, error_type, guard_page) = match self.guard_pages.remove(&page) {
-            Some(perms) => {
-                (cpu_exceptions::STATUS_GUARD_PAGE_VIOLATION, ErrorType::GuardPageViolation, Some((page, perms)))
-            }
+            Some(perms) => (
+                cpu_exceptions::STATUS_GUARD_PAGE_VIOLATION,
+                ErrorType::GuardPageViolation,
+                Some((page, perms)),
+            ),
             None => (ddk::STATUS_ACCESS_VIOLATION, get_protect_error_type(access_type), None),
         };
         let exception = cpu_exceptions::memory_fault(pc, address, Some(access_type), code);
@@ -415,7 +424,9 @@ impl WindowsEmulator {
 
     fn map_reserved_range(&mut self) -> Result<()> {
         if self.is_reserved_range_unmapped {
-            self.emu_eng.mem_map(EMU_RETURN_ADDR, EMU_RESERVE_SIZE, crate::common::PERM_MEM_RWX).map_err(|error| EmuError::Cpu(error.to_string()))?;
+            self.emu_eng
+                .mem_map(EMU_RETURN_ADDR, EMU_RESERVE_SIZE, crate::common::PERM_MEM_RWX)
+                .map_err(|error| EmuError::Cpu(error.to_string()))?;
         }
         self.is_reserved_range_unmapped = false;
         Ok(())
@@ -494,7 +505,10 @@ impl WindowsEmulator {
             return;
         }
         let pc = self.get_pc().wrapping_sub(1);
-        self.raise_cpu_exception(cpu_exceptions::privileged_instruction(pc), ErrorType::PrivilegedInstruction);
+        self.raise_cpu_exception(
+            cpu_exceptions::privileged_instruction(pc),
+            ErrorType::PrivilegedInstruction,
+        );
     }
 
     fn dispatch_invalid_instruction(&mut self) -> Result<EngineResult> {
@@ -533,7 +547,8 @@ impl WindowsEmulator {
     /// Run an `in`. The first hook gives the value. In user mode, `in` and `out` raise an exception without a hook.
     fn dispatch_in(&mut self, port: u32, size: u32) -> Result<()> {
         let pc = self.get_pc();
-        for id in self.get_hook_ids(|kind| matches!(kind, HookKind::Instruction(InstructionCallback::In(_)))) {
+        for id in self.get_hook_ids(|kind| matches!(kind, HookKind::Instruction(InstructionCallback::In(_))))
+        {
             if let Some(hook) = self.get_enabled_hook(id).filter(|hook| hook.covers(pc, 1))
                 && let HookKind::Instruction(InstructionCallback::In(callback)) = &hook.kind
             {
@@ -550,7 +565,8 @@ impl WindowsEmulator {
 
     fn dispatch_out(&mut self, port: u32, size: u32, value: u32) -> Result<()> {
         let pc = self.get_pc();
-        for id in self.get_hook_ids(|kind| matches!(kind, HookKind::Instruction(InstructionCallback::Out(_)))) {
+        for id in self.get_hook_ids(|kind| matches!(kind, HookKind::Instruction(InstructionCallback::Out(_))))
+        {
             if let Some(hook) = self.get_enabled_hook(id).filter(|hook| hook.covers(pc, 1))
                 && let HookKind::Instruction(InstructionCallback::Out(callback)) = &hook.kind
             {
@@ -566,7 +582,10 @@ impl WindowsEmulator {
     fn raise_privileged_io(&mut self, pc: u64) -> bool {
         let is_privileged = !self.is_kernel_mode && self.config.exceptions.dispatch;
         if is_privileged {
-            self.raise_cpu_exception(cpu_exceptions::privileged_instruction(pc), ErrorType::PrivilegedInstruction);
+            self.raise_cpu_exception(
+                cpu_exceptions::privileged_instruction(pc),
+                ErrorType::PrivilegedInstruction,
+            );
         }
         is_privileged
     }
@@ -606,8 +625,10 @@ impl WindowsEmulator {
     fn hook_interrupt(&mut self, number: u32) -> Result<()> {
         let pc = self.get_pc();
         // An `int3` or `into` at the start of a region has nothing mapped before it.
-        let code_bytes =
-            self.mem_read(pc.wrapping_sub(2), 2).or_else(|_| self.mem_read(pc.wrapping_sub(1), 1)).unwrap_or_default();
+        let code_bytes = self
+            .mem_read(pc.wrapping_sub(2), 2)
+            .or_else(|_| self.mem_read(pc.wrapping_sub(1), 1))
+            .unwrap_or_default();
         if !self.is_kernel_mode
             && self.config.exceptions.dispatch
             && !cpu_exceptions::get_system_gates(self.arch).contains(&number)
@@ -727,7 +748,8 @@ pub(super) enum EngineResult {
 /// Get whether an instruction ends a basic block.
 fn is_control_transfer(instruction: &crate::disasm::Instruction) -> bool {
     const NAMES: [&str; 13] = [
-        "call", "lcall", "ljmp", "ret", "retf", "retfq", "iretd", "iretq", "syscall", "sysenter", "hlt", "int", "int3",
+        "call", "lcall", "ljmp", "ret", "retf", "retfq", "iretd", "iretq", "syscall", "sysenter", "hlt",
+        "int", "int3",
     ];
     let name = instruction.mnemonic.rsplit(' ').next().unwrap_or("");
     name.starts_with('j') || name.starts_with("loop") || NAMES.contains(&name)

@@ -100,8 +100,8 @@ pub const CALL_CONV_CDECL: u32 = 0;
 pub const CALL_CONV_STDCALL: u32 = 1;
 pub const CALL_CONV_FASTCALL: u32 = 2;
 pub const CALL_CONV_FLOAT: u32 = 3;
-pub const VAR_ARGS: i32 = -1;
-
+/// The argument count of a variadic function.
+pub const VAR_ARGS: usize = usize::MAX;
 
 /// Register names to register identifiers.
 pub fn lookup_register(name: &str) -> Option<Register> {

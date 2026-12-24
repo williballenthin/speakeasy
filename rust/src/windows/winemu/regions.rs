@@ -157,7 +157,9 @@ impl WindowsEmulator {
     /// A module image with sections gives one region for the headers and one region for each section. Another memory map
     /// gives one region.
     pub fn get_region_parts(&self, map: &Shared<MemMap>) -> Vec<RegionPart> {
-        let Some(module) = self.get_image_module(&map.borrow()) else { return vec![self.get_full_region_part(map)] };
+        let Some(module) = self.get_image_module(&map.borrow()) else {
+            return vec![self.get_full_region_part(map)];
+        };
         let module = module.borrow();
         let Some(headers_size) = module.sections.iter().map(|section| section.virtual_address).min() else {
             return vec![self.get_full_region_part(map)];
@@ -174,10 +176,9 @@ impl WindowsEmulator {
             section: Some(section.to_owned()),
         };
         let headers = (headers_size > 0).then(|| get_part(0, headers_size, PERM_MEM_READ, "headers"));
-        let sections = module
-            .sections
-            .iter()
-            .map(|section| get_part(section.virtual_address, section.virtual_size, section.perms, &section.name));
+        let sections = module.sections.iter().map(|section| {
+            get_part(section.virtual_address, section.virtual_size, section.perms, &section.name)
+        });
         headers.into_iter().chain(sections).collect()
     }
 
@@ -325,7 +326,8 @@ impl WindowsEmulator {
     pub(super) fn end_run_on_hook_error(&mut self, error: &EmuError) {
         log::error!("Exception in a hook: {error:?}");
         let pc = self.get_pc();
-        let mut info = self.get_error_info(ErrorType::InternalError, pc, None, Some(&error.to_string()), None);
+        let mut info =
+            self.get_error_info(ErrorType::InternalError, pc, None, Some(&error.to_string()), None);
         info.traceback = Some(format!("{error:?}"));
         self.set_run_error(info);
         self.stop();
@@ -367,7 +369,9 @@ impl WindowsEmulator {
         let mut symbols: IndexMap<u64, (String, String)> = self
             .symbols
             .iter()
-            .filter(|(address, _)| !self.api_registry.overlaps_traps(**address, 1) && !forwarders.contains(*address))
+            .filter(|(address, _)| {
+                !self.api_registry.overlaps_traps(**address, 1) && !forwarders.contains(*address)
+            })
             .map(|(address, symbol)| (*address, symbol.clone()))
             .collect();
         for entry in &entries {

@@ -5,9 +5,7 @@ use indexmap::{IndexMap, IndexSet};
 use regex::bytes::Regex;
 
 use crate::{
-    common::{
-        ApiHook, Hook, HookId, HookKind, InstructionCallback, MemAccessKind, OriginalApi, PERM_MEM_RW,
-    },
+    common::{ApiHook, Hook, HookId, HookKind, InstructionCallback, MemAccessKind, OriginalApi, PERM_MEM_RW},
     config::SpeakeasyConfig,
     engines::icicle_eng::EmuEngine,
     errors::Result,
@@ -103,7 +101,8 @@ pub fn get_spans_between_zero_pages(data: &[u8]) -> Vec<(usize, usize)> {
 
 /// Get the offset and the text of each ANSI string of at least 4 characters in a buffer.
 pub fn get_ansi_strings(data: &[u8]) -> Vec<(usize, String)> {
-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u)[\x20-\x7f]{4,}").expect("a valid pattern"));
+    static PATTERN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?-u)[\x20-\x7f]{4,}").expect("a valid pattern"));
     PATTERN.find_iter(data).map(|found| (found.start(), decode_ansi(found.as_bytes()))).collect()
 }
 
@@ -290,6 +289,24 @@ impl WindowsEmulator {
     /// Read the arguments of a function at its entry, for a calling convention.
     pub fn get_func_argv(&mut self, callconv: u32, argc: usize) -> Result<Vec<u64>> {
         let ptr_size = self.ptr_size as u64;
+        // The stack arguments of a variadic function are not known here, so the result has only the registers.
+        let argc = match argc {
+            e_arch::VAR_ARGS if callconv == e_arch::CALL_CONV_FLOAT => {
+                if self.is_x64() {
+                    3
+                } else {
+                    0
+                }
+            }
+            e_arch::VAR_ARGS => {
+                if self.is_x64() {
+                    4
+                } else {
+                    0
+                }
+            }
+            argc => argc,
+        };
         // x86 passes doubles on the stack; x64 passes them in xmm0-xmm3
         if callconv == e_arch::CALL_CONV_FLOAT {
             if self.is_x64() {
@@ -324,7 +341,13 @@ impl WindowsEmulator {
     /// Return from a call: set the pc to `ret_addr` and the return register to `ret_value`.
     ///
     /// If `conv` makes the callee remove its stack arguments, also remove them.
-    pub fn do_call_return(&mut self, argc: usize, ret_addr: Option<u64>, ret_value: Option<u64>, conv: Option<u32>) {
+    pub fn do_call_return(
+        &mut self,
+        argc: usize,
+        ret_addr: Option<u64>,
+        ret_value: Option<u64>,
+        conv: Option<u32>,
+    ) {
         if let Some(address) = ret_addr.filter(|address| *address != 0) {
             let sp = self.get_stack_ptr();
             self.set_stack_ptr(sp.wrapping_add(self.ptr_size as u64));
@@ -350,7 +373,9 @@ impl WindowsEmulator {
     pub fn push_fpu_double(&mut self, bits: u64) {
         let status = self.reg_read(e_arch::X86_REG_FPSW);
         let top = ((status >> 11) & 7).wrapping_sub(1) & 7;
-        if let Err(error) = self.emu_eng.reg_write_wide(e_arch::X86_REG_FP0 + top as u32, double_bits_to_fp80(bits)) {
+        if let Err(error) =
+            self.emu_eng.reg_write_wide(e_arch::X86_REG_FP0 + top as u32, double_bits_to_fp80(bits))
+        {
             log::error!("{error}");
         }
         self.reg_write(e_arch::X86_REG_FPSW, (status & !0x3800) | (top << 11));
@@ -470,8 +495,12 @@ impl WindowsEmulator {
     /// Allocate memory to use for the program stack.
     pub fn alloc_stack(&mut self, size: u64) -> Result<(u64, u64)> {
         let (address, block_size) = self.get_valid_ranges(size, Some(0x1200000), None)?;
-        let options =
-            MapOptions { base: Some(address), tag: Some("emu.stack"), perms: PERM_MEM_RW, ..Default::default() };
+        let options = MapOptions {
+            base: Some(address),
+            tag: Some("emu.stack"),
+            perms: PERM_MEM_RW,
+            ..Default::default()
+        };
         self.mem_map(block_size, options)?;
 
         // The stack grows down, so its base is the end of the map.
@@ -484,7 +513,7 @@ impl WindowsEmulator {
     pub fn clean_stack_args(&mut self, argc: usize) {
         if argc != 0 && !self.is_x64() {
             let sp = self.get_stack_ptr();
-            self.set_stack_ptr(sp.wrapping_add((self.ptr_size * argc) as u64));
+            self.set_stack_ptr(sp.wrapping_add(self.ptr_size.wrapping_mul(argc) as u64));
         }
     }
 
@@ -618,7 +647,8 @@ impl WindowsEmulator {
             for (start, end) in get_spans_between_zero_pages(&data) {
                 // The last character of a UTF-16 string can end with the first byte of the next page.
                 let part = &data[start..(end + 1).min(data.len())];
-                ansi_strings.extend(get_ansi_strings(part).into_iter().map(|(offset, text)| (start + offset, text)));
+                ansi_strings
+                    .extend(get_ansi_strings(part).into_iter().map(|(offset, text)| (start + offset, text)));
                 let strings = get_unicode_strings(part);
                 unicode_strings.extend(strings.into_iter().map(|(offset, text)| (start + offset, text)));
             }
@@ -667,11 +697,13 @@ impl WindowsEmulator {
             name != pattern && pattern.contains(HAS_WILDCARD) && fnmatch::fnmatch(name, pattern)
         }
         let exact = modules.get(mod_name.as_str()).into_iter();
-        let matching = modules.iter().filter(|(pattern, _)| is_match(&mod_name, pattern)).map(|(_, names)| names);
+        let matching =
+            modules.iter().filter(|(pattern, _)| is_match(&mod_name, pattern)).map(|(_, names)| names);
         let mut hooks = Vec::new();
         for names in exact.chain(matching) {
             let exact = names.get(func_name.as_str()).into_iter();
-            let matching = names.iter().filter(|(pattern, _)| is_match(&func_name, pattern)).map(|(_, hooks)| hooks);
+            let matching =
+                names.iter().filter(|(pattern, _)| is_match(&func_name, pattern)).map(|(_, hooks)| hooks);
             for (api, is_enabled) in exact.chain(matching).flatten() {
                 if *is_enabled {
                     hooks.push((*api).clone());
@@ -718,14 +750,19 @@ impl WindowsEmulator {
     /// Add an API level hook (for example, `kernel32.CreateFile`).
     pub fn add_api_hook(
         &mut self,
-        callback: impl FnMut(&mut Self, &str, Option<OriginalApi<'_>>, &mut Vec<u64>) -> Result<ReturnValue> + 'static,
+        callback: impl FnMut(&mut Self, &str, Option<OriginalApi<'_>>, &mut Vec<u64>) -> Result<ReturnValue>
+        + 'static,
         module: &str,
         api_name: &str,
         argc: usize,
         call_conv: Option<u32>,
     ) -> HookId {
         let (module, api_name) = (module.to_lowercase(), api_name.to_lowercase());
-        self.add_hook(HookKind::Api(ApiHook { module, api_name, argc, call_conv, callback: share(callback) }), 1, 0)
+        self.add_hook(
+            HookKind::Api(ApiHook { module, api_name, argc, call_conv, callback: share(callback) }),
+            1,
+            0,
+        )
     }
 
     /// Add a hook that fires for each instruction from `begin` to `end`.
@@ -795,7 +832,10 @@ impl WindowsEmulator {
     }
 
     /// Add a hook that fires for interrupts and CPU exceptions.
-    pub fn add_interrupt_hook(&mut self, callback: impl FnMut(&mut Self, u32) -> Result<bool> + 'static) -> HookId {
+    pub fn add_interrupt_hook(
+        &mut self,
+        callback: impl FnMut(&mut Self, u32) -> Result<bool> + 'static,
+    ) -> HookId {
         self.add_hook(HookKind::Interrupt(share(callback)), 1, 0)
     }
 
@@ -830,7 +870,14 @@ impl WindowsEmulator {
             let pos = TracePosition { pc: Some(address), ..self.get_trace_position() };
             let is_enabled = self.config.memory.dynamic_code_contents.enabled;
             let data = if is_enabled { Some(self.mem_read(base, size as usize)?) } else { None };
-            self.profiler.record_dynamic_code(&mut run.borrow_mut(), &pos, tag, base, size, data.as_deref())?;
+            self.profiler.record_dynamic_code(
+                &mut run.borrow_mut(),
+                &pos,
+                tag,
+                base,
+                size,
+                data.as_deref(),
+            )?;
             if data.is_some() {
                 self.watch_dyn_code(DynCodeWatch { base, size, snapshots: 1 });
             }
@@ -857,7 +904,8 @@ impl WindowsEmulator {
     pub(crate) fn mark_dyn_code_written(&mut self, address: u64, size: u64) {
         let end = address.saturating_add(size);
         let is_written = |watch: &&DynCodeWatch| address < watch.base + watch.size && watch.base < end;
-        let written: Vec<DynCodeWatch> = self.dyn_code_watches.hooked.values().filter(is_written).cloned().collect();
+        let written: Vec<DynCodeWatch> =
+            self.dyn_code_watches.hooked.values().filter(is_written).cloned().collect();
         for watch in written {
             // One write is enough, so the next writes run without a stop.
             self.emu_eng.unwatch_writes(watch.base, watch.base + (watch.size - 1));
@@ -883,7 +931,9 @@ impl WindowsEmulator {
     /// region.
     pub(crate) fn enter_changed_dyn_code(&mut self, address: u64) -> Result<()> {
         let contains = |watch: &&DynCodeWatch| address >= watch.base && address - watch.base < watch.size;
-        let Some(watch) = self.dyn_code_watches.changed.values().find(contains).cloned() else { return Ok(()) };
+        let Some(watch) = self.dyn_code_watches.changed.values().find(contains).cloned() else {
+            return Ok(());
+        };
         self.dyn_code_watches.changed.shift_remove(&watch.base);
         self.are_stops_stale = true;
         self.snapshot_changed_dyn_code(watch, address)

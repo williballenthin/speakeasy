@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use indexmap::IndexMap;
 
 use crate::{
-    emu_struct::EmuStruct,
     bail,
     common::{PERM_MEM_READ, PERM_MEM_RWX, PERM_MEM_WRITE},
+    emu_struct::EmuStruct,
     errors::{EmuError, Result},
     memmgr::{MapOptions, PAGE_SIZE, RegionProtection, get_protection_regions},
     profiler::{InputMetadata, Run},
@@ -17,14 +17,14 @@ use crate::{
         api_image::ApiModuleLoader,
         api_registry::{ApiEntry, SymbolRef, module_name},
         common::{
-            EMU_RESERVED, EMU_RESERVED_END, GDT_ACCESS_BITS, GDT_FLAGS, PeParser, START_TICK_COUNT, TEB_ADDRESS_AMD64,
-            TEB_ADDRESS_X86, get_dll_hosts, normalize_dll_name,
+            EMU_RESERVED, EMU_RESERVED_END, GDT_ACCESS_BITS, GDT_FLAGS, PeParser, START_TICK_COUNT,
+            TEB_ADDRESS_AMD64, TEB_ADDRESS_X86, get_dll_hosts, normalize_dll_name,
         },
         export_manifest::get_ordinal_name,
         fileman::FileManager,
         loaders::{
-            ExportEntry, ExportKind, ImageSource, LoadedImage, ModuleType, PeLoader, RuntimeModule, is_dep_enabled,
-            relocate_image,
+            ExportEntry, ExportKind, ImageSource, LoadedImage, ModuleType, PeLoader, RuntimeModule,
+            is_dep_enabled, relocate_image,
         },
         mapped_imports::get_import_slots,
         objman::{Process, Thread},
@@ -54,7 +54,10 @@ const DEFAULT_MODULE_BASE: u64 = 0x6F00_0000;
 pub fn get_export_aliases(exports: &[ExportEntry]) -> Vec<Vec<ExportEntry>> {
     let mut aliases: IndexMap<u64, Vec<ExportEntry>> = IndexMap::new();
     for export in exports {
-        if export.name.as_deref() != Some("DllMain") && export.kind != ExportKind::Data && export.forwarder.is_none() {
+        if export.name.as_deref() != Some("DllMain")
+            && export.kind != ExportKind::Data
+            && export.forwarder.is_none()
+        {
             aliases.entry(export.address).or_default().push(export.clone());
         }
     }
@@ -90,7 +93,9 @@ fn get_page_protection_runs(page_perms: &BTreeMap<u64, u32>) -> Vec<RegionProtec
 /// The headers and the first section can share a page. A later part overrides an earlier part on that page.
 fn get_section_protections(image: &LoadedImage) -> Vec<RegionProtection> {
     let first_rva = image.sections.iter().map(|section| section.virtual_address).min();
-    let Some(first_rva) = first_rva.filter(|_| image.module_type != ModuleType::Shellcode) else { return Vec::new() };
+    let Some(first_rva) = first_rva.filter(|_| image.module_type != ModuleType::Shellcode) else {
+        return Vec::new();
+    };
     let mut protections = Vec::new();
     if first_rva != 0 {
         let size = first_rva.next_multiple_of(PAGE_SIZE);
@@ -114,7 +119,12 @@ impl WindowsEmulator {
     /// Get a free range for an allocation outside the reserved range.
     ///
     /// The emulator keeps the reserved range unmapped, so that a return to the return hook faults.
-    pub fn get_valid_ranges(&self, size: u64, address: Option<u64>, alignment: Option<u64>) -> Result<(u64, u64)> {
+    pub fn get_valid_ranges(
+        &self,
+        size: u64,
+        address: Option<u64>,
+        alignment: Option<u64>,
+    ) -> Result<(u64, u64)> {
         let (base, total) = self.find_valid_range(size, address, alignment)?;
         if base < EMU_RESERVED_END && base.saturating_add(total) > EMU_RESERVED {
             return self.find_valid_range(size, Some(EMU_RESERVED_END), alignment);
@@ -143,7 +153,10 @@ impl WindowsEmulator {
                 Some(map) if !map.borrow().get_tag().starts_with(TAG) => continue,
                 Some(_) => {}
                 None => {
-                    self.mem_map(PAGE_SIZE, MapOptions { base: Some(base), tag: Some(TAG), ..Default::default() })?;
+                    self.mem_map(
+                        PAGE_SIZE,
+                        MapOptions { base: Some(base), tag: Some(TAG), ..Default::default() },
+                    )?;
                 }
             }
             self.mem_write(base, &data)?;
@@ -287,7 +300,11 @@ impl WindowsEmulator {
     // The PEB, the TEB and TLS
 
     /// Initialize the PEB of `process`. For the current process, write the PEB pointer.
-    pub(crate) fn init_peb(&mut self, modules: &[Shared<RuntimeModule>], process: &Shared<Process>) -> Result<()> {
+    pub(crate) fn init_peb(
+        &mut self,
+        modules: &[Shared<RuntimeModule>],
+        process: &Shared<Process>,
+    ) -> Result<()> {
         process.borrow_mut().init_peb(self, modules)?;
         if self.get_current_process().as_ref() == Some(process) {
             let peb = process.borrow().peb.address;
@@ -341,7 +358,8 @@ impl WindowsEmulator {
         if size.saturating_add(zero_fill) > TLS_TEMPLATE_MAX {
             (size, zero_fill) = (0, 0);
         }
-        let mut data = if size > 0 { self.mem_read(start, size as usize).unwrap_or_default() } else { Vec::new() };
+        let mut data =
+            if size > 0 { self.mem_read(start, size as usize).unwrap_or_default() } else { Vec::new() };
         if index_address != 0 && self.mem_write(index_address, &[0; 4]).is_err() {
             log::debug!("the TLS index at 0x{index_address:x} is not writable");
         }
@@ -393,9 +411,10 @@ impl WindowsEmulator {
             if slot.is_bound_externally() {
                 continue;
             }
-            let address = slot
-                .get_reference(&mut |address, size| self.mem_read(address, size))
-                .and_then(|reference| self.get_import_address(&slot.dll, &SymbolRef::from(reference.as_str())));
+            let address =
+                slot.get_reference(&mut |address, size| self.mem_read(address, size)).and_then(|reference| {
+                    self.get_import_address(&slot.dll, &SymbolRef::from(reference.as_str()))
+                });
             match address {
                 Ok(address) => pending.push((slot.iat, address)),
                 Err(error) => log::warn!("skipping injected PE import slot at 0x{:x}: {error}", slot.iat),
@@ -476,7 +495,8 @@ impl WindowsEmulator {
             let ansi = crate::binemu::get_ansi_strings(&data).into_iter();
             ansi_strings.extend(ansi.filter(|(offset, string)| is_changed(*offset, string.chars().count())));
             let unicode = crate::binemu::get_unicode_strings(&data).into_iter();
-            unicode_strings.extend(unicode.filter(|(offset, string)| is_changed(*offset, 2 * string.chars().count())));
+            unicode_strings
+                .extend(unicode.filter(|(offset, string)| is_changed(*offset, 2 * string.chars().count())));
         }
         let remove_duplicates = |strings: Vec<(usize, String)>| {
             let unique: indexmap::IndexSet<_> = strings.into_iter().collect();
@@ -535,8 +555,10 @@ impl WindowsEmulator {
         let dep = !is_synthetic;
         // The parts are writable until the loader has written the sections, the stubs and the import addresses.
         let protections = get_section_protections(&image);
-        let writable: Vec<_> =
-            protections.iter().map(|part| RegionProtection { perms: part.perms | PERM_MEM_WRITE, ..*part }).collect();
+        let writable: Vec<_> = protections
+            .iter()
+            .map(|part| RegionProtection { perms: part.perms | PERM_MEM_WRITE, ..*part })
+            .collect();
         let tag = format!("emu.module.{}", image.name);
         let options = MapOptions {
             base,
@@ -588,13 +610,15 @@ impl WindowsEmulator {
             let (base, size) = (module.borrow().base, module.borrow().image_size);
             module.borrow_mut().loaded_data = Some(self.mem_read(base, size as usize)?);
             if let Some(region) = image.regions.first() {
-                let get_texts = |strings: Vec<(usize, String)>| strings.into_iter().map(|(_, string)| string).collect();
+                let get_texts =
+                    |strings: Vec<(usize, String)>| strings.into_iter().map(|(_, string)| string).collect();
                 self.profiler.strings.ansi = get_texts(crate::binemu::get_ansi_strings(&region.data));
                 self.profiler.strings.unicode = get_texts(crate::binemu::get_unicode_strings(&region.data));
             }
         }
         let is_before_peb = self.get_current_process().is_none_or(|process| !process.borrow().is_peb_active);
-        if !self.is_kernel_mode && is_before_peb && module.borrow().visible_in_peb && module.borrow().is_dll() {
+        if !self.is_kernel_mode && is_before_peb && module.borrow().visible_in_peb && module.borrow().is_dll()
+        {
             let base = module.borrow().base;
             self.module_loader.shared_peb_modules.insert(base);
         }
@@ -619,10 +643,20 @@ impl WindowsEmulator {
                     self.module_loader.import_bindings.insert(import.iat_address, address);
                 }
                 Err(error @ (EmuError::Value(_) | EmuError::Engine(_) | EmuError::Memory { .. })) => {
-                    log::warn!("skipping import {}!{} in {}: {error}", import.dll_name, import.func_name, image.name);
+                    log::warn!(
+                        "skipping import {}!{} in {}: {error}",
+                        import.dll_name,
+                        import.func_name,
+                        image.name
+                    );
                 }
                 Err(error) if error.is_windows_error() => {
-                    log::warn!("skipping import {}!{} in {}: {error}", import.dll_name, import.func_name, image.name);
+                    log::warn!(
+                        "skipping import {}!{} in {}: {error}",
+                        import.dll_name,
+                        import.func_name,
+                        image.name
+                    );
                 }
                 Err(error) => return Err(error),
             }
@@ -658,8 +692,9 @@ impl WindowsEmulator {
         let modules = &self.config.modules;
         let directory = if self.is_x64() { &modules.directory_x64 } else { &modules.directory_x86 };
         let directory = directory.as_deref().filter(|directory| !directory.is_empty())?;
-                let name = name.to_lowercase();
-        let mut entries: Vec<_> = std::fs::read_dir(directory).ok()?.filter_map(|entry| Some(entry.ok()?.path())).collect();
+        let name = name.to_lowercase();
+        let mut entries: Vec<_> =
+            std::fs::read_dir(directory).ok()?.filter_map(|entry| Some(entry.ok()?.path())).collect();
         entries.sort();
         entries.into_iter().find(|path| {
             path.file_name().is_some_and(|file| {
@@ -714,7 +749,14 @@ impl WindowsEmulator {
             let base_name = module.get_base_name();
             let name = if base_name.is_empty() { module.name.as_str() } else { base_name };
             self.record_event(|profiler, run, pos| {
-                profiler.record_module_load_event(run, pos, name, &module.emu_path, module.base, module.image_size);
+                profiler.record_module_load_event(
+                    run,
+                    pos,
+                    name,
+                    &module.emu_path,
+                    module.base,
+                    module.image_size,
+                );
             });
         }
         if let Some(frame) = self.active_api_frame.clone().filter(|_| !self.is_kernel_mode) {
@@ -723,7 +765,9 @@ impl WindowsEmulator {
                 let mut frame = frame.borrow_mut();
                 let tracked: HashSet<u32> =
                     frame.peb_module_snapshot.iter().map(|(process, _)| process.borrow().id).collect();
-                let new = original_peb_modules.into_iter().filter(|(process, _)| !tracked.contains(&process.borrow().id));
+                let new = original_peb_modules
+                    .into_iter()
+                    .filter(|(process, _)| !tracked.contains(&process.borrow().id));
                 frame.peb_module_snapshot.extend(new);
                 frame.created_modules.extend(new_modules);
             }
@@ -772,7 +816,8 @@ impl WindowsEmulator {
             PeLoader::new(Some(path.to_string_lossy().into_owned()), None, &emu_path).make_image(None)?
         } else {
             let handler = winapi::get_api_module(&name).map(|module| module.names());
-            let nt_handler = if name == "ntdll" && handler.is_some() { winapi::get_api_module("ntoskrnl") } else { None };
+            let nt_handler =
+                if name == "ntdll" && handler.is_some() { winapi::get_api_module("ntoskrnl") } else { None };
             ApiModuleLoader {
                 name: &name,
                 arch: self.arch,
@@ -838,7 +883,11 @@ impl WindowsEmulator {
         if let Some(handler) = winapi::get_data_export_handler(&dll, &name) {
             let result = (handler.function)(self, address)?;
             if result != 0 && result != address {
-                bail!(Windows, "data initializer for {} ignored its provided storage", entry.borrow().symbol());
+                bail!(
+                    Windows,
+                    "data initializer for {} ignored its provided storage",
+                    entry.borrow().symbol()
+                );
             }
             if result == 0 {
                 return Ok(());
@@ -872,7 +921,9 @@ impl WindowsEmulator {
         const MAX_FORWARDERS: usize = 32;
         let is_valid = match reference {
             SymbolRef::Ordinal(ordinal) => (1..=0xFFFF).contains(ordinal),
-            SymbolRef::Name(name) => !name.is_empty() && !name.contains('\0') && name.chars().count() <= MAX_NAME_SIZE,
+            SymbolRef::Name(name) => {
+                !name.is_empty() && !name.contains('\0') && name.chars().count() <= MAX_NAME_SIZE
+            }
         };
         if !is_valid {
             return Ok(0);
@@ -906,9 +957,7 @@ impl WindowsEmulator {
             let entry = entry.borrow();
             (entry.export.forwarder.clone(), entry.export.kind, entry.address)
         };
-        if !is_synthetic
-            && let Some((rva, size)) = self.get_export_directory(module)
-        {
+        if !is_synthetic && let Some((rva, size)) = self.get_export_directory(module) {
             // Windows decides a forwarder by the export directory range in the mapped header.
             let offset = address.wrapping_sub(module.borrow().base);
             let is_forwarder = offset >= rva && offset - rva < size;
@@ -966,7 +1015,8 @@ impl WindowsEmulator {
         if hosts.len() > 1
             && let SymbolRef::Name(name) = reference
             && let Some(host) = hosts.iter().find(|host| {
-                self.get_api_handler(host, name).is_some() || winapi::get_data_export_handler(host, name).is_some()
+                self.get_api_handler(host, name).is_some()
+                    || winapi::get_data_export_handler(host, name).is_some()
             })
         {
             return (*host).to_owned();
@@ -985,10 +1035,11 @@ impl WindowsEmulator {
         if let SymbolRef::Ordinal(ordinal) = reference
             && normalize_dll_name(&dll) != dll
         {
-            reference = SymbolRef::Name(match get_ordinal_name(&dll, self.get_signature_arch(), ordinal.into()) {
-                Some(name) => name.into(),
-                None => format!("{dll}.ordinal_{ordinal}").into(),
-            });
+            reference =
+                SymbolRef::Name(match get_ordinal_name(&dll, self.get_signature_arch(), ordinal.into()) {
+                    Some(name) => name.into(),
+                    None => format!("{dll}.ordinal_{ordinal}").into(),
+                });
         }
         let host = self.get_import_host(mod_name, &reference);
         let module = match self.get_mod_by_name(&host) {

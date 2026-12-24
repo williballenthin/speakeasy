@@ -135,7 +135,8 @@ pub fn encode_tables(document: &Value) -> Vec<u8> {
                     strings.get_value(declaration.get("ret"), "p"),
                     param_count,
                     params.len() as u32,
-                    is_set(&declaration["variadic"]) * FLAG_VARIADIC | is_set(&declaration["sle"]) * FLAG_SET_LAST_ERROR,
+                    is_set(&declaration["variadic"]) * FLAG_VARIADIC
+                        | is_set(&declaration["sle"]) * FLAG_SET_LAST_ERROR,
                     strings.get_value(declaration.get("conv"), "stdcall"),
                     architectures.map_or(NO_STRING, |arch| strings.get(&join_architectures(arch))),
                     strings.get_optional(declaration.get("skip")),
@@ -164,8 +165,12 @@ pub fn encode_tables(document: &Value) -> Vec<u8> {
         let values = get_items(&definition["v"]);
         add(Table::Enums, &[strings.get(name), value_count, values.len() as u32, is_set(&definition["f"])]);
         for value in values {
-            let number = value[1].as_u64().or_else(|| value[1].as_i64().map(|number| number as u64)).unwrap_or(0);
-            add(Table::EnumValues, &[strings.get_value(value.get(0), ""), number as u32, (number >> 32) as u32]);
+            let number =
+                value[1].as_u64().or_else(|| value[1].as_i64().map(|number| number as u64)).unwrap_or(0);
+            add(
+                Table::EnumValues,
+                &[strings.get_value(value.get(0), ""), number as u32, (number >> 32) as u32],
+            );
         }
         value_count += values.len() as u32;
     }

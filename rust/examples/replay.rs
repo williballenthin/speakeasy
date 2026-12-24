@@ -1,18 +1,34 @@
 //! Run the cases of `tests/engine/generate.py` in the engine, and compare the results with those of Unicorn.
+//!
+//! The arguments are the file with the cases, and optionally the start of the text of the instructions to compare.
 use std::{
-    collections::BTreeMap,
-    io::{BufRead, BufReader},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 use speakeasy::{
     common::{InvalidAccess, PERM_MEM_RWX},
-    engines::icicle_eng::{EmuEngine, EngineExit},
+    engines::{
+        decode::{Decoded, OpcodeMap, decode},
+        icicle_eng::{EmuEngine, EngineExit},
+    },
+    winenv::arch,
 };
 
 const CODE: u64 = 0x10000;
 const DATA: u64 = 0x30000;
 const DATA_SIZE: u64 = 0x4000;
+const TEB: u64 = 0x40000;
+const GDT: u64 = 0x50000;
+const INPUT: u32 = 0x1234_5678;
+
+#[derive(Deserialize)]
+struct Header {
+    memory: String,
+    selectors: HashMap<u32, HashMap<String, u64>>,
+}
 
 #[derive(Deserialize)]
 struct Case {
@@ -32,7 +48,7 @@ struct Outcome {
     xmm: Vec<String>,
     x87: Vec<String>,
     changes: Vec<(u64, u8)>,
-    events: Vec<Vec<serde_json::Value>>,
+    events: Vec<Value>,
     count: u64,
     accesses: Vec<(u64, u8)>,
 }
@@ -41,19 +57,147 @@ fn unhex(text: &str) -> Vec<u8> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
 }
 
-fn read(engine: &EmuEngine, name: &str) -> u128 {
-    match name {
-        "EIP" | "RIP" => engine.pc() as u128,
-        "EFLAGS" => engine.reg_read(speakeasy::winenv::arch::X86_REG_EFLAGS).unwrap() as u128,
-        _ => engine.read_named(name).unwrap(),
+impl Case {
+    fn pc(&self) -> u64 {
+        self.result.registers[if self.bits == 64 { "RIP" } else { "EIP" }]
+    }
+
+    /// Whether the case is a program that did not get to its end.
+    fn is_interrupted(&self) -> bool {
+        self.count > 1 && self.pc() != CODE + self.code.len() as u64 / 2
     }
 }
 
-fn describe(exit: EngineExit) -> Vec<Vec<serde_json::Value>> {
-    let event = match exit {
-        EngineExit::Count => return vec![],
-        EngineExit::Interrupt(n) => serde_json::json!(["interrupt", n]),
-        EngineExit::InvalidInstruction => serde_json::json!(["invalid"]),
+/// A difference of one part of the result.
+struct Problem {
+    part: String,
+    expected: String,
+    actual: String,
+}
+
+/// Get the reason why the engine gives another result than Unicorn.
+fn explain(case: &Case, code: &Decoded, problem: &Problem) -> Option<&'static str> {
+    const FAR: &str = "Unicorn uses 16 bits of the stack pointer for a far return in 64-bit code without \
+                       a REX.W prefix";
+    const DATA_SEGMENT: &str = "Unicorn does not know the descriptor of a data segment that the host sets in 64-bit \
+                                code, and clears the segment on a return to another privilege level";
+    const RET: &str =
+        "Unicorn extends the sign of the number of bytes that `ret` releases, and Intel does not";
+    const TIME: &str = "the time stamp counter runs";
+    const HYPERVISOR: &str = "the engine does not tell the guest that there is a hypervisor";
+    const TRANSACTION: &str = "Unicorn runs the TSX instructions as `mov`, and Intel gives #UD without TSX";
+    const INVALID: &str = "Unicorn loads the operand of an invalid instruction before it gives #UD";
+    const LOCKED_NEG: &str =
+        "Unicorn reads the operand of `lock neg` twice, and computes the sign from the old value";
+    const FISTTP: &str =
+        "Unicorn gives the largest integer for a value that is too large, and Intel gives 0x80000000";
+    const FPREM: &str =
+        "Unicorn gives a positive NaN for an invalid remainder, and Intel gives the default NaN";
+    const HALF: &str = "Unicorn reads 16 bytes for an operand of 8 bytes";
+    const LOW_HALF: &str = "Unicorn reads 8 bytes for the MMX forms of `punpckl`, and Intel reads 4";
+    const SCALE: &str =
+        "Unicorn scales a number whose format is not supported, and Intel gives the default NaN";
+    const BCD: &str =
+        "Unicorn stores digits of a value that `fbstp` cannot convert, and Intel gives a fixed value";
+    const MMX: &str =
+        "Unicorn resets the top of the stack before an MMX instruction fails, and Intel changes nothing";
+
+    const FLAGS: &str = "Unicorn does not always have all flags of the last instruction when it stops";
+    const FLOAT_STATE: &str = "Unicorn does not stop the instructions that store an 80-bit value or the x87 state at a failed \
+                               access, and changes the registers";
+
+    let name =
+        case.text.split(' ').find(|word| !matches!(*word, "bnd" | "lock" | "repz" | "rep" | "notrack"))?;
+    let part = problem.part.as_str();
+    let number = |text: &str| u64::from_str_radix(text, 16).unwrap_or(0);
+    let difference = number(&problem.expected) ^ number(&problem.actual);
+    let last_event = |kind: &str| case.result.events.last().is_some_and(|event| event[0] == kind);
+    match name {
+        "retf" | "iretd" if case.bits == 64 && code.operand_size < 8 => Some(FAR),
+        "retfq" | "iretq" if matches!(part, "DS" | "ES") && problem.expected == "0" => Some(DATA_SEGMENT),
+        "retf" if code.immediate < 0 && matches!(part, "ESP" | "accesses" | "events") => Some(RET),
+        "ret" if matches!(part, "ESP" | "RSP") && code.immediate < 0 => {
+            (number(&problem.actual).wrapping_sub(number(&problem.expected)) == 0x1_0000).then_some(RET)
+        }
+        "rdtsc" | "rdtscp" if matches!(part, "EAX" | "EDX" | "RAX" | "RDX") => Some(TIME),
+        "cpuid" if matches!(part, "ECX" | "RCX") && difference == 1 << 31 => Some(HYPERVISOR),
+        "xbegin" | "xabort" => Some(TRANSACTION),
+        _ if part == "accesses" && last_event("invalid") && case.count == 1 && problem.actual == "[]" => {
+            Some(INVALID)
+        }
+        _ if part == "events" && code.is_memory() && problem.actual == r#"[["invalid"]]"# => {
+            (last_event("memory") && case.result.events[0][1] == "read").then_some(INVALID)
+        }
+        "neg" if code.has_lock && matches!(part, "accesses" | "EFLAGS") => Some(LOCKED_NEG),
+        "fscale" if problem.actual == "ffffc000000000000000" || part == "FPTAG" => Some(SCALE),
+        "fbstp" if part == "memory" => Some(BCD),
+        "fisttp" if matches!(part, "memory" | "events") => Some(FISTTP),
+        "fprem" | "fprem1"
+            if problem.expected == "7fffc000000000000000" && problem.actual == "ffffc000000000000000" =>
+        {
+            Some(FPREM)
+        }
+        "cvtps2pd" | "cvtps2pi" | "cvttps2pi" if part == "accesses" && code.is_memory() => Some(HALF),
+        _ if code.map == OpcodeMap::TwoByte && matches!(code.opcode, 0x60..=0x62) && part == "events" => {
+            Some(LOW_HALF)
+        }
+        _ if matches!(part, "FPSW" | "FPTAG") && last_event("memory") && code.map != OpcodeMap::OneByte => {
+            Some(MMX)
+        }
+        _ if part == "EFLAGS" && case.is_interrupted() && difference & !0x811 == 0 => Some(FLAGS),
+        _ if last_event("memory") && is_float_store(code) => Some(FLOAT_STATE),
+        _ => None,
+    }
+}
+
+/// Whether Unicorn runs the instruction in a function that does not stop at a failed store.
+fn is_float_store(code: &Decoded) -> bool {
+    code.is_memory()
+        && match (code.map, code.opcode) {
+            (OpcodeMap::OneByte, 0xDB) => code.reg() == 7,
+            (OpcodeMap::OneByte, 0xDF) => code.reg() == 6,
+            (OpcodeMap::OneByte, 0xD9 | 0xDD) => matches!(code.reg(), 4 | 6),
+            (OpcodeMap::TwoByte, 0xAE) => code.reg() < 2,
+            _ => false,
+        }
+}
+
+fn get_register(name: &str) -> Option<arch::Register> {
+    Some(match name {
+        "EFLAGS" => arch::X86_REG_EFLAGS,
+        "FPSW" => arch::X86_REG_FPSW,
+        "FPTAG" => arch::X86_REG_FPTAG,
+        "FPCW" => arch::X86_REG_FPCW,
+        "EIP" => arch::X86_REG_EIP,
+        "RIP" => arch::AMD64_REG_RIP,
+        "ES" => arch::X86_REG_ES,
+        "CS" => arch::X86_REG_CS,
+        "SS" => arch::X86_REG_SS,
+        "DS" => arch::X86_REG_DS,
+        "FS" => arch::X86_REG_FS,
+        "GS" => arch::X86_REG_GS,
+        _ => arch::X86_REG_FP0 + name.strip_prefix("FP")?.parse::<arch::Register>().ok()?,
+    })
+}
+
+fn read(engine: &EmuEngine, name: &str) -> u128 {
+    match get_register(name) {
+        Some(register) => engine.reg_read_wide(register).unwrap(),
+        None => engine.read_named(name).unwrap(),
+    }
+}
+
+fn write(engine: &mut EmuEngine, name: &str, value: u128) {
+    match get_register(name) {
+        Some(register) => engine.reg_write_wide(register, value).unwrap(),
+        None => engine.write_named(name, value).unwrap(),
+    }
+}
+
+fn describe(exit: EngineExit) -> Value {
+    match exit {
+        EngineExit::Interrupt(number) => json!(["interrupt", number]),
+        EngineExit::InvalidInstruction => json!(["invalid"]),
         EngineExit::InvalidMemory { access, address, size, value } => {
             let name = match access {
                 InvalidAccess::Read => "read",
@@ -63,112 +207,231 @@ fn describe(exit: EngineExit) -> Vec<Vec<serde_json::Value>> {
                 InvalidAccess::PermWrite => "write_prot",
                 InvalidAccess::PermExec => "exec_prot",
             };
-            serde_json::json!(["memory", name, address, size, value])
+            json!(["memory", name, address, size, value])
         }
-        other => serde_json::json!([format!("{other:?}")]),
-    };
-    vec![event.as_array().unwrap().clone()]
+        EngineExit::Syscall => json!(["syscall"]),
+        EngineExit::Sysenter => json!(["sysenter"]),
+        other => json!([format!("{other:?}")]),
+    }
+}
+
+/// Run a case to its end, and get the events.
+fn run(engine: &mut EmuEngine, count: u64) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut exit = engine.start(CODE, None, count);
+    loop {
+        match exit {
+            EngineExit::Count | EngineExit::Halt => return events,
+            EngineExit::In { port, size } => {
+                events.push(json!(["in", port, size]));
+                engine.finish_in(INPUT, size);
+            }
+            EngineExit::Out { port, size, value } => {
+                events.push(json!(["out", port, size, value]));
+                engine.finish_out(size);
+            }
+            exit => {
+                events.push(describe(exit));
+                if let EngineExit::Syscall | EngineExit::Sysenter = exit {
+                    engine.skip_instruction();
+                }
+                return events;
+            }
+        }
+        exit = engine.resume();
+    }
+}
+
+struct Machine<'a> {
+    engine: EmuEngine,
+    memory: &'a [u8],
+    descriptors: Vec<u8>,
+    selectors: &'a HashMap<String, u64>,
+}
+
+impl<'a> Machine<'a> {
+    fn new(bits: u32, header: &'a Header, memory: &'a [u8]) -> Self {
+        let mut engine = EmuEngine::new(bits == 64).unwrap();
+        for (base, size) in [(CODE, 0x1000), (DATA, DATA_SIZE), (TEB, 0x1000), (GDT, 0x1000)] {
+            engine.mem_map(base, size, PERM_MEM_RWX).unwrap();
+        }
+        let is_32bit = bits == 32;
+        let (data, code, teb) = if is_32bit { (4, 3, 7) } else { (16, 17, 15) };
+        let mut descriptors = [0_u64; 31];
+        for (index, base, access) in [(data, 0, 0xF6), (code, 0, 0xFE), (18, 0, 0x96), (teb, TEB, 0xF6)] {
+            let descriptor: u64 =
+                0xF000 | (base & 0xFF_FFFF) << 16 | access << 40 | 0xFF << 48 | 4 << 52 | base >> 24 << 56;
+            descriptors[index] = descriptor;
+        }
+        descriptors[19] = 0x00CF_9300_0000_FFFF;
+        engine.set_gdtr(GDT, 31 * 8 - 1);
+        let descriptors = descriptors.iter().flat_map(|descriptor| descriptor.to_le_bytes()).collect();
+        Self { engine, memory, descriptors, selectors: &header.selectors[&bits] }
+    }
+
+    /// Run a case. Return the differences.
+    fn check(&mut self, case: &Case) -> Vec<Problem> {
+        let engine = &mut self.engine;
+        let mut code = unhex(&case.code);
+        code.extend([0x90; 16]);
+        engine.mem_write(CODE, &code).unwrap();
+        let mut before = self.memory.to_vec();
+        for (address, data) in &case.memory {
+            let data = unhex(data);
+            let start = (address - DATA) as usize;
+            before[start..start + data.len()].copy_from_slice(&data);
+        }
+        engine.mem_write(DATA, &before).unwrap();
+        engine.mem_write(GDT, &self.descriptors).unwrap();
+        engine.reset_registers();
+        for (name, value) in self.selectors {
+            write(engine, name, *value as u128);
+        }
+        for (name, value) in &case.state {
+            write(engine, name, u128::from_str_radix(value, 16).unwrap());
+        }
+        engine.drain_accesses(|_, _, _| {});
+        engine.drain_executions(|_, _| {});
+        let started = engine.instruction_count();
+        let events = run(engine, case.count);
+        let count = engine.instruction_count() - started;
+
+        let mut problems = Vec::new();
+        let mut compare = |name: &str, expected: String, actual: String| {
+            if expected != actual {
+                problems.push(Problem { part: name.to_string(), expected, actual });
+            }
+        };
+        compare("events", json!(case.result.events).to_string(), json!(events).to_string());
+        for (name, expected) in &case.result.registers {
+            let mask = if name == "EFLAGS" { !(case.undefined as u128) } else { !0 };
+            compare(
+                name,
+                format!("{:x}", *expected as u128 & mask),
+                format!("{:x}", read(engine, name) & mask),
+            );
+        }
+        for (i, expected) in case.result.xmm.iter().enumerate() {
+            compare(&format!("XMM{i}"), expected.clone(), format!("{:x}", read(engine, &format!("XMM{i}"))));
+        }
+        for (i, expected) in case.result.x87.iter().enumerate() {
+            compare(&format!("FP{i}"), expected.clone(), format!("{:x}", read(engine, &format!("FP{i}"))));
+        }
+        compare("count", case.result.count.to_string(), count.to_string());
+        let mut executed = 0;
+        engine.drain_executions(|addresses, count| executed += addresses.len() as u64 * count);
+        compare("executions", case.result.count.to_string(), executed.to_string());
+        let mut accesses = Vec::new();
+        engine.drain_accesses(|address, is_write, count| {
+            accesses.extend((0..count).map(|_| (address, is_write as u8)));
+        });
+        compare("accesses", format!("{:x?}", case.result.accesses), format!("{accesses:x?}"));
+        let mut after = vec![0; before.len()];
+        engine.mem_read_into(DATA, &mut after).unwrap();
+        for (address, value) in &case.result.changes {
+            before[(address - DATA) as usize] = *value;
+        }
+        let different: Vec<usize> = (0..before.len()).filter(|i| after[*i] != before[*i]).collect();
+        let values = |memory: &[u8]| -> Vec<(u64, u8)> {
+            different.iter().map(|i| (DATA + *i as u64, memory[*i])).collect()
+        };
+        compare("memory", format!("{:x?}", values(&before)), format!("{:x?}", values(&after)));
+        problems
+    }
+}
+
+/// Get the name for the group of an instruction in the report.
+fn get_group(case: &Case) -> String {
+    let words: Vec<&str> = case.text.split(' ').collect();
+    match words[0] {
+        "rep" | "repne" | "repe" | "lock" => format!("{} {} {}", case.bits, words[0], words[1]),
+        name => format!("{} {name}", case.bits),
+    }
 }
 
 fn main() {
     let path = std::env::args().nth(1).expect("the path of the cases");
     let filter = std::env::args().nth(2);
-    let mut engines: BTreeMap<u32, EmuEngine> = BTreeMap::new();
-    for bits in [32, 64] {
-        let mut engine = EmuEngine::new(bits == 64).unwrap();
-        engine.mem_map(CODE, 0x1000, PERM_MEM_RWX).unwrap();
-        engine.mem_map(DATA, DATA_SIZE, PERM_MEM_RWX).unwrap();
-        engines.insert(bits, engine);
-    }
-    let mut pristine: Option<Vec<u8>> = None;
-    let (mut total, mut failed) = (0, 0);
-    let mut by_text: BTreeMap<String, (u32, String)> = BTreeMap::new();
-    for line in BufReader::new(std::fs::File::open(&path).unwrap()).lines() {
-        let line = line.unwrap();
-        if pristine.is_none() {
-            pristine = Some(unhex(serde_json::from_str::<String>(&line).unwrap().as_str()));
-            continue;
-        }
-        let case: Case = serde_json::from_str(&line).unwrap();
-        if filter.as_ref().is_some_and(|f| !case.text.starts_with(f.as_str())) {
-            continue;
-        }
-        total += 1;
-        let engine = engines.get_mut(&case.bits).unwrap();
-        let mut code = unhex(&case.code);
-        code.extend([0x90; 16]);
-        engine.mem_write(CODE, &code).unwrap();
-        engine.mem_write(DATA, pristine.as_ref().unwrap()).unwrap();
-        for (address, data) in &case.memory {
-            engine.mem_write(*address, &unhex(data)).unwrap();
-        }
-        let mut before = vec![0; DATA_SIZE as usize];
-        engine.mem_read_into(DATA, &mut before).unwrap();
-        engine.reset_registers();
-        for (name, value) in &case.state {
-            engine.write_named(name, u128::from_str_radix(value, 16).unwrap()).unwrap();
-        }
-        engine.drain_accesses(|_, _, _| {});
-        engine.drain_executions(|_, _| {});
-        let started = engine.instruction_count();
-        let exit = engine.start(CODE, None, case.count);
-        let count = engine.instruction_count() - started;
-        let mut problems = Vec::new();
-        let mut check = |name: &str, expected: String, actual: String| {
-            if expected != actual {
-                problems.push(format!("{name}: expected {expected}, got {actual}"));
-            }
-        };
-        check("events", format!("{:?}", case.result.events), format!("{:?}", describe(exit)));
-        for (name, expected) in &case.result.registers {
-            if name == "MXCSR" || name == "FPSW" || name == "FPCW" {
-                continue;
-            }
-            let mask = if name == "EFLAGS" { !(case.undefined as u128) } else { !0 };
-            let actual = read(engine, name);
-            check(name, format!("{:x}", *expected as u128 & mask), format!("{:x}", actual & mask));
-        }
-        for (i, expected) in case.result.xmm.iter().enumerate() {
-            check(&format!("xmm{i}"), expected.clone(), format!("{:x}", read(engine, &format!("XMM{i}"))));
-        }
-        for (i, expected) in case.result.x87.iter().enumerate().take(2) {
-            check(&format!("st{i}"), expected.clone(), format!("{:x}", read(engine, &format!("ST{i}"))));
-        }
-        check("count", case.result.count.to_string(), count.to_string());
-        let mut executed = 0;
-        engine.drain_executions(|addresses, count| executed += addresses.len() as u64 * count);
-        check("executions", case.result.count.to_string(), executed.to_string());
-        let mut accesses = Vec::new();
-        engine.drain_accesses(|address, is_write, count| {
-            for i in 0..count as u64 {
-                accesses.push((address + 8 * i, is_write as u8));
-            }
-        });
-        check("accesses", format!("{:x?}", case.result.accesses), format!("{accesses:x?}"));
-        let mut after = vec![0; DATA_SIZE as usize];
-        engine.mem_read_into(DATA, &mut after).unwrap();
-        let changes: Vec<(u64, u8)> = (0..DATA_SIZE as usize)
-            .filter(|i| after[*i] != before[*i])
-            .map(|i| (DATA + i as u64, after[i]))
-            .collect();
-        check("memory", format!("{:x?}", case.result.changes), format!("{changes:x?}"));
-        if !problems.is_empty() {
-            failed += 1;
-            let mnemonic: Vec<&str> = case.text.split(' ').collect();
-            let key = if ["rep", "repne", "lock", "repe"].contains(&mnemonic[0]) {
-                format!("{} {} {}", case.bits, mnemonic[0], mnemonic[1])
-            } else {
-                format!("{} {}", case.bits, mnemonic[0])
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines = text.lines();
+    let header: Header = serde_json::from_str(lines.next().expect("a header")).unwrap();
+    let memory = unhex(&header.memory);
+    let lines: Vec<&str> = lines.collect();
+
+    const CHUNK: usize = 64;
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut machines: HashMap<u32, Machine> = HashMap::new();
+        let mut total = 0;
+        let mut failures = Vec::new();
+        let mut explained: BTreeMap<&str, usize> = BTreeMap::new();
+        loop {
+            let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+            let Some(chunk) = lines.get(start..lines.len().min(start + CHUNK)).filter(|c| !c.is_empty())
+            else {
+                return (total, failures, explained);
             };
-            let entry = by_text.entry(key).or_default();
-            entry.0 += 1;
-            if entry.0 == 1 || filter.is_some() {
-                entry.1 += &format!("{} [{}] {}\n", case.text, case.code, problems.join("; "));
+            for (i, line) in chunk.iter().enumerate() {
+                let case: Case = serde_json::from_str(line).unwrap();
+                if filter.as_ref().is_some_and(|f| !case.text.starts_with(f.as_str())) {
+                    continue;
+                }
+                total += 1;
+                let machine =
+                    machines.entry(case.bits).or_insert_with(|| Machine::new(case.bits, &header, &memory));
+                let problems = machine.check(&case);
+                // The instruction that failed.
+                let offset = if case.count == 1 { 0 } else { machine.engine.pc().wrapping_sub(CODE) };
+                let bytes = unhex(&case.code);
+                let bytes = bytes.get(offset as usize..).unwrap_or_default();
+                let decoded = decode(bytes, case.bits == 64).unwrap_or_default();
+                let mut unexplained = Vec::new();
+                let mut reasons = BTreeSet::new();
+                for problem in &problems {
+                    match explain(&case, &decoded, problem) {
+                        Some(reason) => {
+                            reasons.insert(reason);
+                        }
+                        None => {
+                            let Problem { part, expected, actual } = problem;
+                            unexplained.push(format!("{part}: expected {expected}, got {actual}"));
+                        }
+                    }
+                }
+                if !unexplained.is_empty() {
+                    let line = format!("{} [{}] {}", case.text, case.code, unexplained.join("; "));
+                    failures.push((start + i, get_group(&case), line));
+                } else {
+                    for reason in reasons {
+                        *explained.entry(reason).or_insert(0) += 1;
+                    }
+                }
             }
         }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+
+    let total: usize = results.iter().map(|(total, ..)| total).sum();
+    let mut explained: BTreeMap<&str, usize> = BTreeMap::new();
+    for (reason, count) in results.iter().flat_map(|(.., explained)| explained) {
+        *explained.entry(reason).or_insert(0) += count;
     }
-    for (key, (count, example)) in &by_text {
-        println!("{key} x{count}: {}", example.trim_end());
+    let mut failures: Vec<_> = results.into_iter().flat_map(|(_, failures, _)| failures).collect();
+    failures.sort();
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, group, line) in &failures {
+        groups.entry(group.clone()).or_default().push(line.clone());
     }
-    println!("{failed} of {total} cases differ");
+    for (group, lines) in &groups {
+        let shown = if filter.is_some() { lines.len() } else { 1 };
+        println!("{group} x{}: {}", lines.len(), lines[..shown].join("\n"));
+    }
+    for (reason, count) in &explained {
+        println!("explained x{count}: {reason}");
+    }
+    println!("{} of {total} cases differ without an explanation", failures.len());
 }

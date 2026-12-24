@@ -138,7 +138,16 @@ pub static THISCALL_MEMBER: LazyLock<Regex> =
 /// main module is first.
 pub const DLL_HOSTS: &[(&[&str], &[&str])] = &[
     (
-        &["api-ms-win-crt", "api-ms-win-core-crt", "vcruntime", "ucrtbased", "ucrtbase", "msvcr", "msvcp", "crtdll"],
+        &[
+            "api-ms-win-crt",
+            "api-ms-win-core-crt",
+            "vcruntime",
+            "ucrtbased",
+            "ucrtbase",
+            "msvcr",
+            "msvcp",
+            "crtdll",
+        ],
         &["msvcrt"],
     ),
     (&["wsock32"], &["wsock32", "ws2_32"]),
@@ -258,7 +267,12 @@ impl PeParser {
         Self::parse_file(path, data, "", false)
     }
 
-    fn parse_file(path: Option<&str>, data: Option<Vec<u8>>, emu_path: &str, has_imports: bool) -> PeResult<Self> {
+    fn parse_file(
+        path: Option<&str>,
+        data: Option<Vec<u8>>,
+        emu_path: &str,
+        has_imports: bool,
+    ) -> PeResult<Self> {
         let data = match (path, data) {
             (Some(path), _) => {
                 let data = fs::read(path).map_err(|error| PeError::Other(format!("{error}: '{path}'")))?;

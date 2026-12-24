@@ -12,7 +12,9 @@ use crate::{
     errors::Result,
     report::ErrorType,
     shared::Shared,
-    windows::{cpu_exceptions::CpuException, objman::Thread, thread_context::DebugRegisters, winemu::WindowsEmulator},
+    windows::{
+        cpu_exceptions::CpuException, objman::Thread, thread_context::DebugRegisters, winemu::WindowsEmulator,
+    },
     winenv::defs::nt::ddk,
 };
 

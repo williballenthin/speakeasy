@@ -326,6 +326,7 @@ impl EmuEngine {
 
     /// Give the value of an `in` instruction to the guest, and move the PC after the instruction.
     pub fn finish_in(&mut self, value: u32, size: u32) {
+        self.is_trap_pending = self.traps;
         let Ok(decoded) = self.decode_at_pc() else { return };
         if decoded.is_port_string() {
             let address = self.read_general(DESTINATION_INDEX, decoded.address_size);
@@ -343,6 +344,7 @@ impl EmuEngine {
 
     /// Move the PC after an `out` instruction.
     pub fn finish_out(&mut self, size: u32) {
+        self.is_trap_pending = self.traps;
         match self.decode_at_pc() {
             Ok(decoded) if decoded.is_port_string() => {
                 self.advance_string_instruction(SOURCE_INDEX, size, &decoded);

@@ -17,8 +17,8 @@ use crate::{
     windows::{
         export_manifest::{get_export_manifest, get_ordinal_names},
         loaders::{
-            ExportEntry, ExportKind, ExportMap, ImageSource, LoadedImage, MemoryRegion, ModuleType, PeMetadata,
-            SectionEntry,
+            ExportEntry, ExportKind, ExportMap, ImageSource, LoadedImage, MemoryRegion, ModuleType,
+            PeMetadata, SectionEntry,
         },
     },
     winenv::{
@@ -158,14 +158,16 @@ pub fn build_api_image(
     let span = if used.is_empty() { 0 } else { (last_ordinal - ordinal_base + 1) as usize };
     let mut targets: BTreeMap<u32, &ApiExportSpec> = BTreeMap::new();
     for (spec, ordinal) in &assigned {
-        if targets.insert(*ordinal, spec).is_some_and(|previous| {
-            (previous.kind, &previous.forwarder) != (spec.kind, &spec.forwarder)
-        }) {
+        if targets
+            .insert(*ordinal, spec)
+            .is_some_and(|previous| (previous.kind, &previous.forwarder) != (spec.kind, &spec.forwarder))
+        {
             bail!(Value, "Conflicting exports for one ordinal");
         }
     }
 
-    let count_targets = |kind| targets.values().filter(|spec| spec.kind == kind && spec.forwarder.is_none()).count();
+    let count_targets =
+        |kind| targets.values().filter(|spec| spec.kind == kind && spec.forwarder.is_none()).count();
     let mut text = vec![0xCC; align((count_targets(ExportKind::Function) * API_SLOT_SIZE as usize).max(1))];
     let data_size = align((count_targets(ExportKind::Data) * API_DATA_SIZE as usize).max(1));
     let text_rva = 0x1000;
@@ -281,7 +283,8 @@ pub fn build_api_image(
         regions.push(MemoryRegion { base: rva.into(), data, name: section_name.to_owned(), perms });
     }
     let headers = Rc::new(headers);
-    regions.insert(0, MemoryRegion { base: 0, data: headers, name: "headers".to_owned(), perms: PERM_MEM_READ });
+    regions
+        .insert(0, MemoryRegion { base: 0, data: headers, name: "headers".to_owned(), perms: PERM_MEM_READ });
     let exports = assigned.iter().map(|(spec, ordinal)| ExportEntry {
         name: spec.name.as_deref().map(Rc::from),
         address: rvas[ordinal].into(),
@@ -396,7 +399,8 @@ impl ApiModuleLoader<'_> {
             let is_forwarding = FORWARDING_MODULES.contains(&module.as_str());
             let make_spec = |export: &crate::windows::export_manifest::ManifestExport| {
                 let name = export.name.as_deref();
-                let mut spec = ApiExportSpec::new(name, Some(export.ordinal.into()), get_kind(name, export.kind));
+                let mut spec =
+                    ApiExportSpec::new(name, Some(export.ordinal.into()), get_kind(name, export.kind));
                 spec.forwarder = export.forwarder.clone().filter(|_| is_forwarding);
                 spec
             };
@@ -417,28 +421,39 @@ impl ApiModuleLoader<'_> {
             // the handler.
             let physical: HashSet<String> = exports.iter().filter_map(|export| export.name.clone()).collect();
             let next_ordinal = exports.iter().filter_map(|export| export.ordinal).max().unwrap_or(0) + 1;
-            let is_extra =
-                |name: &&str| !["", "A", "W"].iter().any(|suffix| physical.contains(&format!("{name}{suffix}")));
+            let is_extra = |name: &&str| {
+                !["", "A", "W"].iter().any(|suffix| physical.contains(&format!("{name}{suffix}")))
+            };
             let extras: BTreeSet<&str> =
                 handler_ordinals.keys().chain(&data_names).copied().filter(is_extra).collect();
             for (ordinal, name) in (next_ordinal..).zip(extras) {
-                exports.push(ApiExportSpec::new(Some(name), Some(ordinal), get_kind(Some(name), ExportKind::Function)));
+                exports.push(ApiExportSpec::new(
+                    Some(name),
+                    Some(ordinal),
+                    get_kind(Some(name), ExportKind::Function),
+                ));
             }
             exports
         } else {
             // The declarations of this DLL and the handlers give the export names. A declaration of the name in a
             // different DLL can give the arguments of a call, but not an export.
             let mut specs: BTreeMap<String, ApiExportSpec> = BTreeMap::new();
-            let make_spec = |name: &str, ordinal, kind| (name.to_owned(), ApiExportSpec::new(Some(name), ordinal, kind));
+            let make_spec =
+                |name: &str, ordinal, kind| (name.to_owned(), ApiExportSpec::new(Some(name), ordinal, kind));
             let functions = self.signature_db.get_functions(self.name, arch_name);
             specs.extend(functions.keys().map(|name| make_spec(name, None, ExportKind::Function)));
-            specs.extend(handler_ordinals.iter().map(|(name, ordinal)| make_spec(name, *ordinal, ExportKind::Function)));
+            specs.extend(
+                handler_ordinals
+                    .iter()
+                    .map(|(name, ordinal)| make_spec(name, *ordinal, ExportKind::Function)),
+            );
             if self.name == "ntoskrnl" {
                 // ntoskrnl exports the system services with the Nt and the Zw prefix, and one handler serves both
                 // names.
                 for name in handler_ordinals.keys().filter(|name| is_system_service(name)) {
                     let prefix = if name.starts_with("Nt") { "Zw" } else { "Nt" };
-                    let (alias, spec) = make_spec(&format!("{prefix}{}", &name[2..]), None, ExportKind::Function);
+                    let (alias, spec) =
+                        make_spec(&format!("{prefix}{}", &name[2..]), None, ExportKind::Function);
                     specs.entry(alias).or_insert(spec);
                 }
             }

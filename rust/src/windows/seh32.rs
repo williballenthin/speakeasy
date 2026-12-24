@@ -132,7 +132,8 @@ fn call_handler(
     let protector_handler = emu.add_callback("ntdll", protector)?;
     let ebp = emu.reg_read(X86_REG_EBP);
     let next = exception_list(emu)?;
-    let frame = [next, protector_handler, registration, ebp, 0, record, registration, context, dispatcher_context];
+    let frame =
+        [next, protector_handler, registration, ebp, 0, record, registration, context, dispatcher_context];
     let node = guest_callbacks::alloca(emu, &pack_dwords(&frame))?;
     set_exception_list(emu, node)?;
     Ok(GuestCall { function: handler, args: args.to_vec(), registers: vec![(X86_REG_EBP, node + 12)] })
@@ -200,7 +201,12 @@ async fn unwind_registrations(co: &mut Coroutine, target_frame: u64, record: u64
 /// Unwind the registrations above `target_frame`, then return to the caller.
 ///
 /// The caller is a handler that takes the exception and continues in its frame.
-pub async fn rtl_unwind(co: &mut Coroutine, target_frame: u64, record: u64, return_value: u64) -> Result<HandlerResult> {
+pub async fn rtl_unwind(
+    co: &mut Coroutine,
+    target_frame: u64,
+    record: u64,
+    return_value: u64,
+) -> Result<HandlerResult> {
     // Read the caller before the first guest call
     let mut caller = guest_callbacks::caller_context(co.emu())?;
     unwind_registrations(co, target_frame, record).await?;
@@ -289,7 +295,12 @@ pub fn is_abnormal_termination(emu: &mut WindowsEmulator) -> Result<bool> {
 }
 
 /// The language handler of MSVC frames: run filters, or __finally blocks when unwinding.
-async fn msvc_handler(co: &mut Coroutine, frame: MsvcFrame, record: u64, context: u64) -> Result<HandlerResult> {
+async fn msvc_handler(
+    co: &mut Coroutine,
+    frame: MsvcFrame,
+    record: u64,
+    context: u64,
+) -> Result<HandlerResult> {
     let disposition = |disposition: u32| Ok(HandlerResult::Return(Some(disposition as u64)));
     let emu = co.emu();
     let flags = emu.read_u32(record.wrapping_add(4))?;
@@ -333,7 +344,12 @@ async fn msvc_handler(co: &mut Coroutine, frame: MsvcFrame, record: u64, context
 }
 
 /// _except_handler3.
-pub async fn except_handler3(co: &mut Coroutine, record: u64, registration: u64, context: u64) -> Result<HandlerResult> {
+pub async fn except_handler3(
+    co: &mut Coroutine,
+    record: u64,
+    registration: u64,
+    context: u64,
+) -> Result<HandlerResult> {
     let scope_table = co.emu().read_u32(registration.wrapping_add(SCOPE_TABLE))? as u64;
     msvc_handler(co, MsvcFrame::new(registration, scope_table, TRYLEVEL_NONE_SEH3), record, context).await
 }

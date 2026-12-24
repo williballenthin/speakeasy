@@ -106,7 +106,9 @@ pub struct EmuEngine {
     block_stops: Vec<(u64, u64)>,
     pub(super) stops_at_accesses: bool,
     /// Whether the trap flag was set at the start of the current instruction.
-    traps: bool,
+    pub(super) traps: bool,
+    /// Whether the caller ended an instruction that ran with the trap flag.
+    pub(super) is_trap_pending: bool,
     remaining: u64,
     deadline: Option<Instant>,
     /// The address of the last `Code` exit, until the instruction there runs.
@@ -275,6 +277,7 @@ impl EmuEngine {
             block_stops: Vec::new(),
             stops_at_accesses: false,
             traps: false,
+            is_trap_pending: false,
             remaining: 0,
             deadline: None,
             reported_code: None,
@@ -491,7 +494,22 @@ impl EmuEngine {
             MSR_TSC => self.read_tsc(),
             MSR_FS_BASE => self.read_varnode(self.segment_bases[0]) as u64,
             MSR_GS_BASE => self.read_varnode(self.segment_bases[1]) as u64,
-            _ => self.msrs.get(&index).copied().unwrap_or(0),
+            _ => self.msrs.get(&index).copied().unwrap_or_else(|| self.get_initial_msr(index)),
+        }
+    }
+
+    /// Get the value of a model-specific register from after the start of Unicorn's processor.
+    fn get_initial_msr(&self, index: u32) -> u64 {
+        match index {
+            0x8B => 0x1_0000_0000,
+            0xFE => 0x508,
+            0x179 => 0x100_010A,
+            0x17B => u64::MAX,
+            0x198 => 0x400_0000_03E8,
+            0x277 => 0x0007_0406_0007_0406,
+            0x400..=0x424 if index & 3 == 0 => u64::MAX,
+            0xC000_0080 if self.is_64bit => 0x500,
+            _ => 0,
         }
     }
 
@@ -613,6 +631,7 @@ impl EmuEngine {
         }
         self.reported_code = None;
         self.reported_block = None;
+        self.is_trap_pending = false;
         self.remaining = if count == 0 { u64::MAX } else { count };
         self.deadline = timeout.map(|timeout| Instant::now() + timeout);
         self.resume()
@@ -638,6 +657,9 @@ impl EmuEngine {
 
     /// Run guest code until the next event. Return `None` if the guest can continue.
     fn run_once(&mut self) -> Option<EngineExit> {
+        if std::mem::take(&mut self.is_trap_pending) {
+            return Some(EngineExit::Interrupt(DEBUG_EXCEPTION));
+        }
         if self.progress.is_pending {
             return self.convert_exit(VmExit::System);
         }

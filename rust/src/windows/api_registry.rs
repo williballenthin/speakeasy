@@ -44,7 +44,8 @@ pub enum SymbolRef {
 impl From<&str> for SymbolRef {
     /// `ordinal_<number>` is an ordinal.
     fn from(value: &str) -> Self {
-        let ordinal = value.strip_prefix("ordinal_").filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()));
+        let ordinal =
+            value.strip_prefix("ordinal_").filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()));
         match ordinal.and_then(|digits| digits.parse().ok()) {
             Some(ordinal) => Self::Ordinal(ordinal),
             None => Self::Name(value.into()),
@@ -166,7 +167,11 @@ impl ApiRegistry {
     }
 
     fn get_record_at(&self, address: u64) -> Option<&Record> {
-        self.records.range(..=address).next_back().map(|(_, record)| record).filter(|record| address < record.end)
+        self.records
+            .range(..=address)
+            .next_back()
+            .map(|(_, record)| record)
+            .filter(|record| address < record.end)
     }
 
     /// Get the entry of the export at an RVA of a module. The RVA must be in the export map of the module.
@@ -180,8 +185,13 @@ impl ApiRegistry {
         let number = exports.stub_numbers.get(&rva);
         let trap = record.first_trap.zip(number).map(|(first, number)| first + *number as u64 * TRAP_STRIDE);
         let export = exports.entries[exports.first[&rva]].clone();
-        let entry =
-            ApiEntry::new(record.module.clone(), export, address, exports.first_names.get(&rva).cloned(), trap);
+        let entry = ApiEntry::new(
+            record.module.clone(),
+            export,
+            address,
+            exports.first_names.get(&rva).cloned(),
+            trap,
+        );
         self.entries.insert(address, entry.clone());
         entry
     }
@@ -221,7 +231,11 @@ impl ApiRegistry {
         entries
     }
 
-    pub fn lookup(&mut self, module: &Shared<RuntimeModule>, reference: &SymbolRef) -> Option<Shared<ApiEntry>> {
+    pub fn lookup(
+        &mut self,
+        module: &Shared<RuntimeModule>,
+        reference: &SymbolRef,
+    ) -> Option<Shared<ApiEntry>> {
         let record = self.get_record(module)?;
         let rva = match reference {
             SymbolRef::Name(name) => record.exports.names.get(name),
@@ -243,7 +257,10 @@ impl ApiRegistry {
         let record = self.get_record_at(address)?;
         // A name for an address inside a slot is only for display. Dispatch uses only the trap.
         let get_last = |addresses: &[u64], address: u64| {
-            addresses.partition_point(|start| *start <= address).checked_sub(1).map(|position| addresses[position])
+            addresses
+                .partition_point(|start| *start <= address)
+                .checked_sub(1)
+                .map(|position| addresses[position])
         };
         let export = get_last(&record.exports.rvas, address - record.base).map(|rva| record.base + rva);
         let start = export.max(get_last(&record.dynamic_addresses, address))?;
@@ -350,13 +367,19 @@ impl WindowsEmulator {
     }
 
     /// Write the stubs that jump to the traps of a module, with one write.
-    fn write_api_stubs(&mut self, module: &Shared<RuntimeModule>, exports: &ExportMap, first_trap: u64) -> Result<()> {
+    fn write_api_stubs(
+        &mut self,
+        module: &Shared<RuntimeModule>,
+        exports: &ExportMap,
+        first_trap: u64,
+    ) -> Result<()> {
         let (arch, base) = {
             let module = module.borrow();
             (module.arch, module.base)
         };
         let start = *exports.stubs.iter().min().expect("the module has stubs");
-        let end = exports.stubs.iter().max().expect("the module has stubs") + (API_SLOT_SIZE - API_ENTRY_OFFSET);
+        let end =
+            exports.stubs.iter().max().expect("the module has stubs") + (API_SLOT_SIZE - API_ENTRY_OFFSET);
         // Each write of the engine drops the translated code of its range.
         let mut data = self.mem_read(base + start, (end - start) as usize)?;
         for (number, rva) in exports.stubs.iter().enumerate() {
@@ -435,7 +458,8 @@ impl WindowsEmulator {
         let mut data = encode_jump(arch, slot, target);
         data.resize(API_SLOT_SIZE as usize, 0xCC);
         self.mem_write(slot, &data)?;
-        self.api_registry.records.get_mut(&base).expect("the module has a record").dynamic_offset += API_SLOT_SIZE;
+        self.api_registry.records.get_mut(&base).expect("the module has a record").dynamic_offset +=
+            API_SLOT_SIZE;
         Ok(slot)
     }
 
@@ -457,9 +481,9 @@ impl WindowsEmulator {
             (name, module.base + arena.virtual_address + offset)
         };
         // Do not write over a guest patch, and do not restore a protection that the guest changed.
-        let is_executable = self
-            .get_mem_region(slot)
-            .is_some_and(|region| slot + API_SLOT_SIZE <= region.end + 1 && region.perms & PERM_MEM_EXEC != 0);
+        let is_executable = self.get_mem_region(slot).is_some_and(|region| {
+            slot + API_SLOT_SIZE <= region.end + 1 && region.perms & PERM_MEM_EXEC != 0
+        });
         if !is_executable || self.mem_read(slot, API_SLOT_SIZE as usize)?.iter().any(|byte| *byte != 0xCC) {
             bail!(Windows, "dynamic API arena modified by guest for {name}");
         }

@@ -74,7 +74,8 @@ fn get_u32(data: &[u8], index: usize) -> u32 {
 
 /// Get the (begin, end, unwind info) RVAs of each entry in `data`.
 fn iter_entries(data: &[u8]) -> impl Iterator<Item = (u32, u32, u32)> {
-    data.chunks_exact(RUNTIME_FUNCTION_SIZE).map(|entry| (get_u32(entry, 0), get_u32(entry, 1), get_u32(entry, 2)))
+    data.chunks_exact(RUNTIME_FUNCTION_SIZE)
+        .map(|entry| (get_u32(entry, 0), get_u32(entry, 1), get_u32(entry, 2)))
 }
 
 pub fn read_runtime_function(read: &mut Reader, image_base: u64, address: u64) -> Result<RuntimeFunction> {
@@ -134,7 +135,11 @@ pub fn read_function_table(read: &mut Reader, address: u64, count: u64) -> Resul
 }
 
 /// Find `pc` in a table that the sample added. The entries can be in any order, so the search is linear.
-pub fn search_function_table(read: &mut Reader, table: &FunctionTable, pc: u64) -> Result<Option<RuntimeFunction>> {
+pub fn search_function_table(
+    read: &mut Reader,
+    table: &FunctionTable,
+    pc: u64,
+) -> Result<Option<RuntimeFunction>> {
     let mut found = None;
     let offset = pc.checked_sub(table.base);
     visit_function_table(read, table.identifier, table.count, |index, (begin, end, _)| {
@@ -154,7 +159,8 @@ pub fn lookup_function_entry(read: &mut Reader, image_base: u64, pc: u64) -> Res
     }
     let nt = image_base.wrapping_add(read_u32(read, image_base.wrapping_add(0x3C))?.into());
     // PE32+ data directories start 0x70 bytes into the optional header (nt + 0x18)
-    let directory: [u8; 8] = read_bytes(read, nt.wrapping_add(0x18 + 0x70 + 8 * IMAGE_DIRECTORY_ENTRY_EXCEPTION))?;
+    let directory: [u8; 8] =
+        read_bytes(read, nt.wrapping_add(0x18 + 0x70 + 8 * IMAGE_DIRECTORY_ENTRY_EXCEPTION))?;
     let (rva, size) = (get_u32(&directory, 0), get_u32(&directory, 1) as usize);
     if rva == 0 {
         return Ok(None);

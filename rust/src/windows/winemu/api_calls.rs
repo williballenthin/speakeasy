@@ -62,7 +62,8 @@ enum Deferred {
 /// Get the text of a panic.
 fn get_panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     let text = panic.downcast_ref::<String>().cloned();
-    text.or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned())).unwrap_or_else(|| "panic".to_owned())
+    text.or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_else(|| "panic".to_owned())
 }
 
 /// Render one API argument as the API trace shows it.
@@ -136,10 +137,18 @@ impl WindowsEmulator {
             pid: process.map_or(0, |process| process.borrow().id),
             pc,
         };
-        let frame = self.active_api_frame.clone().filter(|frame| run.borrow().guest_callbacks.contains(frame));
+        let frame =
+            self.active_api_frame.clone().filter(|frame| run.borrow().guest_callbacks.contains(frame));
         let mut run = run.borrow_mut();
-        let event =
-            self.profiler.record_api_event(&mut run, &pos, api_name, value, args, frame.is_none(), return_address);
+        let event = self.profiler.record_api_event(
+            &mut run,
+            &pos,
+            api_name,
+            value,
+            args,
+            frame.is_none(),
+            return_address,
+        );
         if let Some(frame) = frame {
             frame.borrow_mut().event = Some(event);
         }
@@ -202,13 +211,19 @@ impl WindowsEmulator {
     ///
     /// The result is `None` if the function is unknown or variadic, or if its declaration does not use exactly the `argc`
     /// slots that the handler reads.
-    fn get_handler_signature(&self, dll: &str, name: &str, argc: usize) -> Option<&'static FuncSig> {
+    pub fn get_handler_signature(&self, dll: &str, name: &str, argc: usize) -> Option<&'static FuncSig> {
         let signature = sigdb::get_default_database().lookup(dll, name, self.get_signature_arch())?;
-        let is_usable = signature.skip.is_none() && !signature.variadic && signature.slot_count(self.ptr_size) == argc;
+        let is_usable =
+            signature.skip.is_none() && !signature.variadic && signature.slot_count(self.ptr_size) == argc;
         is_usable.then_some(signature)
     }
 
-    fn render_signature_arg(&mut self, param: &ParamSig, value: &crate::report_types::WideInt, index: usize) -> Result<RenderedArg> {
+    fn render_signature_arg(
+        &mut self,
+        param: &ParamSig,
+        value: &crate::report_types::WideInt,
+        index: usize,
+    ) -> Result<RenderedArg> {
         const XMM: [arch::Register; 4] =
             [arch::X86_REG_XMM0, arch::X86_REG_XMM1, arch::X86_REG_XMM2, arch::X86_REG_XMM3];
         let ptr_size = self.ptr_size;
@@ -227,7 +242,11 @@ impl WindowsEmulator {
     }
 
     /// Render the arguments of a call as the report shows them.
-    pub fn render_signature_args(&mut self, signature: &'static FuncSig, argv: &[u64]) -> Result<Vec<RenderedArg>> {
+    pub fn render_signature_args(
+        &mut self,
+        signature: &'static FuncSig,
+        argv: &[u64],
+    ) -> Result<Vec<RenderedArg>> {
         let values = signature.values_from_slots(argv, self.ptr_size);
         let params = signature.params.iter().zip(&values).enumerate();
         params.map(|(index, (param, value))| self.render_signature_arg(param, value, index)).collect()
@@ -252,7 +271,11 @@ impl WindowsEmulator {
     /// handles and zero counts, and not old stack data. A string buffer gets only a terminator. The fill is at most
     /// `MAX_OUT_ZERO_FILL` bytes, and it stops at the first page that the guest cannot write, because the size can come
     /// from a count that the guest gives.
-    fn zero_fill_out_params(&mut self, signature: &'static FuncSig, values: &[crate::report_types::WideInt]) -> Result<()> {
+    fn zero_fill_out_params(
+        &mut self,
+        signature: &'static FuncSig,
+        values: &[crate::report_types::WideInt],
+    ) -> Result<()> {
         let ptr_size = self.ptr_size;
         for (index, (param, value)) in signature.params.iter().zip(values).enumerate() {
             let Some(address) = value.to_u64().filter(|address| *address != 0) else { continue };
@@ -391,7 +414,8 @@ impl WindowsEmulator {
             && self.native_exit.is_none()
             && run.borrow().guest_callbacks.is_empty()
         {
-            let mut error = self.get_error_info(ErrorType::ApiHandlerDidNotReturn, entry_pc, None, None, None);
+            let mut error =
+                self.get_error_info(ErrorType::ApiHandlerDidNotReturn, entry_pc, None, None, None);
             error.api_name = Some(format!("{dll}.{name}"));
             run.borrow_mut().error = Some(error);
             log::error!("API handler {dll}.{name} changed SP without returning");
@@ -401,7 +425,12 @@ impl WindowsEmulator {
     }
 
     /// Find the code for the API and run it. Then check the API count limit.
-    fn call_api_implementation(&mut self, dll: &str, name: &str, frame: &Shared<GuestCallbackFrame>) -> Result<()> {
+    fn call_api_implementation(
+        &mut self,
+        dll: &str,
+        name: &str,
+        frame: &Shared<GuestCallbackFrame>,
+    ) -> Result<()> {
         let call = ApiCallState {
             dll: dll.to_owned(),
             name: name.to_owned(),
@@ -430,16 +459,25 @@ impl WindowsEmulator {
     }
 
     /// Run a handler. A panic of the handler becomes an error, so that it ends only the run.
-    fn call_api_func(&mut self, hook: &'static FunctionHook, argv: &[u64], ctx: &ApiContext) -> Result<ApiOutcome> {
+    fn call_api_func(
+        &mut self,
+        hook: &'static FunctionHook,
+        argv: &[u64],
+        ctx: &ApiContext,
+    ) -> Result<ApiOutcome> {
         let result = catch_unwind(AssertUnwindSafe(|| match hook.function {
             HandlerFunction::Direct(function) => function(self, argv, ctx),
             HandlerFunction::Coroutine(_) => Ok(HandlerResult::Return(None)),
         }));
         let result = result.unwrap_or_else(|panic| Err(EmuError::Api(get_panic_text(&*panic))))?;
         Ok(match (&hook.function, result) {
-            (HandlerFunction::Coroutine(function), _) => ApiOutcome::Deferred(Deferred::Coroutine(
-                guest_callbacks::HandlerFunctionCall { function: *function, argv: argv.to_vec(), ctx: ctx.clone() },
-            )),
+            (HandlerFunction::Coroutine(function), _) => {
+                ApiOutcome::Deferred(Deferred::Coroutine(guest_callbacks::HandlerFunctionCall {
+                    function: *function,
+                    argv: argv.to_vec(),
+                    ctx: ctx.clone(),
+                }))
+            }
             (_, HandlerResult::Return(value)) => ApiOutcome::Return(value),
             (_, HandlerResult::Resume(context)) => ApiOutcome::Deferred(Deferred::Resume(context)),
         })
@@ -448,7 +486,12 @@ impl WindowsEmulator {
     /// Run the handler of the API, or the user hooks for the API.
     ///
     /// Return `false` if the handler failed, and the run ended or a guest exception started.
-    fn handle_api_with_handler(&mut self, call: &ApiCallState, hook: &'static FunctionHook, name: &str) -> Result<bool> {
+    fn handle_api_with_handler(
+        &mut self,
+        call: &ApiCallState,
+        hook: &'static FunctionHook,
+        name: &str,
+    ) -> Result<bool> {
         let api_name = format!("{}.{name}", call.dll);
         let (argc, conv) = (hook.argc, hook.conv);
         {
@@ -510,7 +553,8 @@ impl WindowsEmulator {
             && pc == call.pc
             && self.get_stack_ptr() == call.sp
         {
-            let value = if conv == CALL_CONV_FLOAT { value } else { value.map(|value| self.get_machine_word(value)) };
+            let value =
+                if conv == CALL_CONV_FLOAT { value } else { value.map(|value| self.get_machine_word(value)) };
             self.do_call_return(argc, Some(return_address), value, Some(conv));
         }
         Ok(true)
@@ -629,7 +673,8 @@ impl WindowsEmulator {
             return CALL_CONV_STDCALL;
         }
         let is_c_runtime = normalize_dll_name(dll) == "msvcrt"
-            || (dll.eq_ignore_ascii_case("ntdll") && get_export_names("msvcrt", sigdb::ARCH_X86).contains(name));
+            || (dll.eq_ignore_ascii_case("ntdll")
+                && get_export_names("msvcrt", sigdb::ARCH_X86).contains(name));
         if is_c_runtime { CALL_CONV_CDECL } else { CALL_CONV_STDCALL }
     }
 

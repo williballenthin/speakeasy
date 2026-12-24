@@ -138,7 +138,9 @@ pub enum NativeExit {
     ///
     /// The run loop completes the run after the engine stops. If `stop_emulation` is set, the loop then ends the
     /// emulation and does not start the next run.
-    RunEnd { stop_emulation: bool },
+    RunEnd {
+        stop_emulation: bool,
+    },
     RaisedCpuException(RaisedCpuException),
 }
 
@@ -426,8 +428,11 @@ impl WindowsEmulator {
         let thread = self.run_queue[0].borrow().thread.clone().or_else(|| self.curr_thread.clone());
         let mut queued = Vec::new();
         for routine in self.collect_initializers() {
-            let kind =
-                if routine.is_entry_point { RunType::DependencyDllEntry } else { RunType::DependencyTlsCallback };
+            let kind = if routine.is_entry_point {
+                RunType::DependencyDllEntry
+            } else {
+                RunType::DependencyTlsCallback
+            };
             let run = Run {
                 r#type: Some(kind),
                 name: Some(routine.module.borrow().name.clone()),
@@ -484,12 +489,8 @@ impl WindowsEmulator {
     /// Add a run that starts at `address`. If the queue is empty, start the emulation.
     pub fn call(&mut self, address: u64, args: &[u64]) -> Result<()> {
         self.clear_stack()?;
-        let run = Run {
-            r#type: Some(RunType::Call),
-            start_addr: Some(address),
-            args: args.to_vec(),
-            ..Run::new()
-        };
+        let run =
+            Run { r#type: Some(RunType::Call), start_addr: Some(address), args: args.to_vec(), ..Run::new() };
         let is_first = self.run_queue.is_empty();
         self.add_run(Shared::new(run));
         if is_first { self.start() } else { Ok(()) }
@@ -530,7 +531,8 @@ impl WindowsEmulator {
         let sp = self.get_stack_ptr();
         if let Some(map) = self.get_address_map(sp) {
             let map = map.borrow();
-            run.borrow_mut().stack = Some(MemAccess { base: Some(map.base), size: map.size, ..Default::default() });
+            run.borrow_mut().stack =
+                Some(MemAccess { base: Some(map.base), size: map.size, ..Default::default() });
         }
 
         let (process, thread) = {
@@ -646,7 +648,8 @@ impl WindowsEmulator {
                 return Ok(());
             }
             address = self.get_pc();
-            if self.pending_fault_stop.is_some() || has_pending_stop() || (debugger.is_some() && is_stepping) {
+            if self.pending_fault_stop.is_some() || has_pending_stop() || (debugger.is_some() && is_stepping)
+            {
                 return Ok(());
             }
         }
@@ -759,7 +762,12 @@ impl WindowsEmulator {
     /// Add the time of the call to `run` and to the total execution time.
     ///
     /// End the run if the exit event stopped it, and cancel all runs if the total time ran out.
-    fn finish_current_run_execution(&mut self, run: &Shared<Run>, limits: &RunLimits, debugger: Option<&GdbServer>) {
+    fn finish_current_run_execution(
+        &mut self,
+        run: &Shared<Run>,
+        limits: &RunLimits,
+        debugger: Option<&GdbServer>,
+    ) {
         let elapsed = limits.started.elapsed().as_secs_f64();
         run.borrow_mut().execution_elapsed = limits.spent + elapsed;
         if self.exit_event.is_set() && debugger.is_none() && !self.is_run_complete() {
@@ -1052,7 +1060,13 @@ impl WindowsEmulator {
 
         loop {
             let Some(run) = self.curr_run.clone() else { break };
-            let step = self.execute_run_step(&run, &mut debugger, &mut action, &mut detached_resume_addr, &mut terminal_signal);
+            let step = self.execute_run_step(
+                &run,
+                &mut debugger,
+                &mut action,
+                &mut detached_resume_addr,
+                &mut terminal_signal,
+            );
             let error = match step {
                 Ok(StepResult::Continue) => continue,
                 Ok(StepResult::Break) => break,
@@ -1078,7 +1092,8 @@ impl WindowsEmulator {
             if let Some(server) = debugger {
                 // finish_run keeps a pending Ctrl-C. Then report the fault while the registers of the fault are available.
                 server.finish_run(action);
-                let reason = StopReason { signal: terminal_signal, kind: "exception", address: Some(self.get_pc()) };
+                let reason =
+                    StopReason { signal: terminal_signal, kind: "exception", address: Some(self.get_pc()) };
                 action = server.command_loop(self, Some(reason));
                 if action.kill {
                     return Ok(true);
@@ -1130,7 +1145,8 @@ impl WindowsEmulator {
         let resume_addr = if debugger.is_some() {
             self.get_pc()
         } else {
-            let start = detached_resume_addr.take().filter(|address| *address != 0).or(run.borrow().start_addr);
+            let start =
+                detached_resume_addr.take().filter(|address| *address != 0).or(run.borrow().start_addr);
             start.ok_or_else(|| EmuError::Windows("the run has no start address".to_owned()))?
         };
         let count = if debugger.is_some() && action.step { 1 } else { self.config.limits.instructions };

@@ -77,7 +77,13 @@ pub fn as_long(value: u64) -> i32 {
     value as u32 as i32
 }
 
-pub fn exception_record(emu: &WindowsEmulator, code: u32, flags: u32, address: u64, params: &[u64]) -> EXCEPTION_RECORD {
+pub fn exception_record(
+    emu: &WindowsEmulator,
+    code: u32,
+    flags: u32,
+    address: u64,
+    params: &[u64],
+) -> EXCEPTION_RECORD {
     let mask = if emu.is_x64() { u64::MAX } else { 0xFFFF_FFFF };
     let count = params.len().min(EXCEPTION_MAXIMUM_PARAMETERS);
     let mut record = EXCEPTION_RECORD::new(emu.ptr_size);
@@ -255,7 +261,12 @@ pub fn dispatch_fault(
 ///
 /// Windows ends the process when no handler takes the exception. The emulator returns 0 from RaiseException instead, so
 /// emulation continues. A non-continuable exception still ends the run.
-pub async fn raise_exception(co: &mut Coroutine, code: u32, flags: u32, params: &[u64]) -> Result<HandlerResult> {
+pub async fn raise_exception(
+    co: &mut Coroutine,
+    code: u32,
+    flags: u32,
+    params: &[u64],
+) -> Result<HandlerResult> {
     match raise_in_caller(co, code, flags, params).await {
         Err(error) if is_unhandled_exception(&error) && flags & EXCEPTION_NONCONTINUABLE == 0 => {
             Ok(HandlerResult::Return(Some(0)))
@@ -265,7 +276,12 @@ pub async fn raise_exception(co: &mut Coroutine, code: u32, flags: u32, params: 
 }
 
 /// Dispatch an exception at the caller of the API.
-pub async fn raise_in_caller(co: &mut Coroutine, code: u32, flags: u32, params: &[u64]) -> Result<HandlerResult> {
+pub async fn raise_in_caller(
+    co: &mut Coroutine,
+    code: u32,
+    flags: u32,
+    params: &[u64],
+) -> Result<HandlerResult> {
     let emu = co.emu();
     let context = guest_callbacks::caller_context(emu)?;
     let record = exception_record(emu, code, flags, context.instruction_pointer(), params);

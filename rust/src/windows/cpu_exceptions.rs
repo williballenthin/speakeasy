@@ -60,7 +60,13 @@ impl CpuException {
 /// two bytes before `pc`. `trap_flag` tells a single step from `int 1`.
 ///
 /// The result is `None` when Windows raises no exception. Then execution continues at `skip_debug_service(pc)`.
-pub fn from_interrupt(intno: u32, pc: u64, code_bytes: &[u8], rax: u64, trap_flag: bool) -> Option<CpuException> {
+pub fn from_interrupt(
+    intno: u32,
+    pc: u64,
+    code_bytes: &[u8],
+    rax: u64,
+    trap_flag: bool,
+) -> Option<CpuException> {
     let before = pc.wrapping_sub(2);
     Some(match intno {
         INT_DIVIDE_ERROR => CpuException::new(ddk::STATUS_INTEGER_DIVIDE_BY_ZERO, pc, pc),

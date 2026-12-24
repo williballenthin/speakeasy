@@ -18,8 +18,8 @@ use crate::{
         common as winemu,
         guest_callbacks::{self, Coroutine, HandlerResult},
         seh::{
-            self, EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWINDING, STATUS_UNWIND, UNWINDING, as_long, read_context,
-            resume_at,
+            self, EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWINDING, STATUS_UNWIND, UNWINDING, as_long,
+            read_context, resume_at,
         },
         thread_context::Context,
         unwind::{self, FrameInfo, FunctionTable, RuntimeFunction},
@@ -57,14 +57,19 @@ const SCOPE_INDEX_OFFSET: u64 = 9 * 8;
 pub fn find_function(emu: &mut WindowsEmulator, pc: u64) -> Result<Option<RuntimeFunction>> {
     if let Some(module) = emu.get_module_from_addr(pc) {
         let base = module.borrow().base;
-        let function = unwind::lookup_function_entry(&mut |address, size| emu.mem_read(address, size), base, pc)?;
+        let function =
+            unwind::lookup_function_entry(&mut |address, size| emu.mem_read(address, size), base, pc)?;
         if function.is_some() {
             return Ok(function);
         }
     }
     for table in emu.get_function_tables() {
         if table.begin <= pc && pc < table.end && table.callback == 0 {
-            return unwind::search_function_table(&mut |address, size| emu.mem_read(address, size), &table, pc);
+            return unwind::search_function_table(
+                &mut |address, size| emu.mem_read(address, size),
+                &table,
+                pc,
+            );
         }
     }
     Ok(None)
@@ -267,7 +272,9 @@ pub async fn c_specific_handler(
     let scopes: Vec<Scope> = data
         .chunks_exact(16)
         .map(|record| {
-            let field = |i: usize| u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]) as u64;
+            let field = |i: usize| {
+                u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]) as u64
+            };
             Scope { begin: field(0), end: field(4), handler: field(8), target: field(12) }
         })
         .collect();
@@ -287,7 +294,10 @@ pub async fn c_specific_handler(
             let verdict = if scope.handler == EXCEPTION_EXECUTE_HANDLER as u64 {
                 EXCEPTION_EXECUTE_HANDLER
             } else {
-                as_long(co.guest_call(image_base.wrapping_add(scope.handler), &[pointers, establisher_frame]).await)
+                as_long(
+                    co.guest_call(image_base.wrapping_add(scope.handler), &[pointers, establisher_frame])
+                        .await,
+                )
             };
             if verdict < 0 {
                 return disposition(ExceptionContinueExecution);
@@ -348,7 +358,8 @@ pub fn virtual_unwind(
     handler_data_out: u64,
     frame_out: u64,
 ) -> Result<u64> {
-    let function = unwind::read_runtime_function(&mut |address, size| emu.mem_read(address, size), image_base, entry)?;
+    let function =
+        unwind::read_runtime_function(&mut |address, size| emu.mem_read(address, size), image_base, entry)?;
     let mut fields = into_amd64(read_context(emu, context)?)?;
     let mut read = |address, size| emu.mem_read(address, size);
     let info = unwind::virtual_unwind(&mut read, &function, pc, &mut fields, handler_type)?;
@@ -360,7 +371,8 @@ pub fn virtual_unwind(
 
 /// RtlAddFunctionTable.
 pub fn add_function_table(emu: &mut WindowsEmulator, table: u64, count: u64, base: u64) -> Result<bool> {
-    let entries = unwind::read_function_table(&mut |address, size| emu.mem_read(address, size), table, count)?;
+    let entries =
+        unwind::read_function_table(&mut |address, size| emu.mem_read(address, size), table, count)?;
     let begin = entries.iter().map(|entry| entry.0 as u64).min();
     let end = entries.iter().map(|entry| entry.1 as u64).max();
     let (Some(begin), Some(end)) = (begin, end) else { return Ok(false) };

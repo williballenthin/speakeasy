@@ -13,7 +13,10 @@ use crate::{
     shared::Shared,
     windows::{
         common::{MACHINE_BASE, PeParser, THISCALL_MEMBER},
-        loaders::{DLL_PROCESS_ATTACH, ExportEntry, ImageSource, PeLoader, RuntimeModule, ShellcodeLoader, get_prot_string},
+        loaders::{
+            DLL_PROCESS_ATTACH, ExportEntry, ImageSource, PeLoader, RuntimeModule, ShellcodeLoader,
+            get_prot_string,
+        },
         objman::{Device, Process, ProcessOptions, Thread},
         winemu::{WindowsEmulator, get_export_aliases, get_report_arch},
     },
@@ -215,8 +218,9 @@ impl WindowsEmulator {
 
         let start = entry_point.map_or(ep, |offset| base.wrapping_add(offset));
         let run = if is_exe {
-            let args: Vec<u64> =
-                (0..4).map(|index| self.mem_alloc(8, &format!("emu.module_arg_{index}"))).collect::<Result<_>>()?;
+            let args: Vec<u64> = (0..4)
+                .map(|index| self.mem_alloc(8, &format!("emu.module_arg_{index}")))
+                .collect::<Result<_>>()?;
             Self::new_run(RunType::ModuleEntry, start, args)
         } else {
             let run = Self::new_run(RunType::DllEntry, start, vec![base, DLL_PROCESS_ATTACH, 0]);
@@ -248,21 +252,21 @@ impl WindowsEmulator {
         let mut this = None;
         for exports in aliases {
             // Run the alias that gets its own arguments, if one does.
-            let export = exports.iter().find(|export| has_export_args(&module.borrow(), export)).unwrap_or(&exports[0]);
+            let export = exports
+                .iter()
+                .find(|export| has_export_args(&module.borrow(), export))
+                .unwrap_or(&exports[0]);
             let name = export.name.as_deref().unwrap_or("");
             let args = if name.starts_with("ServiceMain") {
-                let (argc, argv) = self.build_service_main_args("IPRIP", get_service_main_char_width(name))?;
+                let (argc, argv) =
+                    self.build_service_main_args("IPRIP", get_service_main_char_width(name))?;
                 vec![argc, argv]
             } else {
                 // Each export gets the same placeholder arguments.
                 args.clone()
             };
             let mut run = Self::new_run(RunType::Export, export.address, args);
-            run.name = Some(if name.is_empty() {
-                format!("#{}", export.ordinal)
-            } else {
-                name.to_owned()
-            });
+            run.name = Some(if name.is_empty() { format!("#{}", export.ordinal) } else { name.to_owned() });
             if module.borrow().arch == ARCH_X86 && THISCALL_MEMBER.is_match(name) {
                 let this = match this {
                     Some(this) => this,
@@ -287,6 +291,21 @@ impl WindowsEmulator {
     }
 
     fn run_win32_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
+        let process = self.prepare_main_process(module, entry_point)?;
+        self.start()?;
+
+        if !self.config.runs.children || self.child_processes.is_empty() {
+            return Ok(());
+        }
+        self.run_child_processes(process)
+    }
+
+    /// Add the runs of a loaded module to the run queue, and set up the process and the thread in which they run.
+    pub fn prepare_main_process(
+        &mut self,
+        module: &Shared<RuntimeModule>,
+        entry_point: Option<u64>,
+    ) -> Result<Shared<Process>> {
         let startup = self.prepare_module_for_emulation(module, entry_point)?;
         let (base, emu_path, stack_commit) = {
             let module = module.borrow();
@@ -298,8 +317,13 @@ impl WindowsEmulator {
             Some(process) => process,
             None => {
                 let cmdline = self.get_main_command_line(&emu_path, None);
-                let options =
-                    ProcessOptions { path: &emu_path, base, pe: Some(module.clone()), cmdline: &cmdline, ..Default::default() };
+                let options = ProcessOptions {
+                    path: &emu_path,
+                    base,
+                    pe: Some(module.clone()),
+                    cmdline: &cmdline,
+                    ..Default::default()
+                };
                 let process = Process::new(self, options)?;
                 self.processes.push(process.clone());
                 self.set_current_process(&process);
@@ -320,12 +344,7 @@ impl WindowsEmulator {
         self.alloc_win32_peb(&process)?;
         let peb = process.borrow().peb.address;
         self.init_teb(&thread, peb)?;
-        self.start()?;
-
-        if !self.config.runs.children || self.child_processes.is_empty() {
-            return Ok(());
-        }
-        self.run_child_processes(process)
+        Ok(process)
     }
 
     /// Create the main thread of `process` and make it the current thread.
@@ -377,7 +396,11 @@ impl WindowsEmulator {
     }
 
     /// Load the image of a child process and queue its runs. Return `false` if the child does not run.
-    fn load_child_process(&mut self, child: &Shared<Process>, finished: &mut Option<Shared<Process>>) -> Result<bool> {
+    fn load_child_process(
+        &mut self,
+        child: &Shared<Process>,
+        finished: &mut Option<Shared<Process>>,
+    ) -> Result<bool> {
         let data = child.borrow_mut().pe_data.take().filter(|data| !data.is_empty());
         let Some(data) = data else {
             self.skip_child_process(child, "no PE image in the emulated file system");
@@ -406,7 +429,9 @@ impl WindowsEmulator {
         });
         let module = match module {
             Ok(module) => module,
-            Err(error) if error.is_windows_error() || matches!(error, EmuError::Value(_) | EmuError::Input(_)) => {
+            Err(error)
+                if error.is_windows_error() || matches!(error, EmuError::Value(_) | EmuError::Input(_)) =>
+            {
                 self.skip_child_process(child, &error.to_string());
                 return Ok(false);
             }
@@ -422,7 +447,8 @@ impl WindowsEmulator {
             thread.stack_commit = module.borrow().stack_commit;
         }
         self.alloc_win32_peb(child)?;
-        let dlls: Vec<_> = self.get_peb_modules().into_iter().filter(|module| module.borrow().is_dll()).collect();
+        let dlls: Vec<_> =
+            self.get_peb_modules().into_iter().filter(|module| module.borrow().is_dll()).collect();
         self.init_peb(&dlls, child)?;
         for run in self.prepare_module_for_emulation(&module, None)? {
             run.borrow_mut().thread = Some(thread.clone());
@@ -462,7 +488,8 @@ impl WindowsEmulator {
         };
         addresses.extend(self.get_mem_maps().iter().filter_map(|map| {
             let map = map.borrow();
-            (map.process.as_ref() == Some(process) && map.get_tag().starts_with("api.heap")).then_some(map.base)
+            (map.process.as_ref() == Some(process) && map.get_tag().starts_with("api.heap"))
+                .then_some(map.base)
         }));
         addresses.into_iter().try_for_each(|address| self.mem_free(address))
     }
@@ -532,7 +559,10 @@ impl WindowsEmulator {
 
         let map_arg = |index: u64| {
             let tag = format!("emu.shellcode_arg_{index}");
-            self.mem_map(1024, MapOptions { base: Some(ARGS_BASE + index), tag: Some(&tag), ..Default::default() })
+            self.mem_map(
+                1024,
+                MapOptions { base: Some(ARGS_BASE + index), tag: Some(&tag), ..Default::default() },
+            )
         };
         let args: Vec<u64> = (0..4).map(map_arg).collect::<Result<_>>()?;
         self.reg_write(arch::X86_REG_ECX, 1024);
@@ -618,7 +648,11 @@ impl WindowsEmulator {
     }
 
     /// Get the modules of the loader lists of a process: the main image, then the core DLLs, then the other DLLs.
-    fn get_ordered_peb_modules(&self, process: &Shared<Process>, include_defaults: bool) -> Vec<Shared<RuntimeModule>> {
+    fn get_ordered_peb_modules(
+        &self,
+        process: &Shared<Process>,
+        include_defaults: bool,
+    ) -> Vec<Shared<RuntimeModule>> {
         const CORE_ORDER: [&str; 3] = ["ntdll", "kernel32", "kernelbase"];
         let process = process.borrow();
         let mut exe_modules = Vec::new();
@@ -660,7 +694,8 @@ impl WindowsEmulator {
     /// runs return to a jump in kernel32 that goes to the return hook. A search down from the return address finds the headers
     /// of kernel32. The other runs return to the return hook.
     pub(crate) fn get_run_return_address(&mut self, run: &Shared<Run>) -> Result<u64> {
-        if self.is_kernel_mode || !matches!(run.borrow().r#type, Some(RunType::ModuleEntry | RunType::Thread)) {
+        if self.is_kernel_mode || !matches!(run.borrow().r#type, Some(RunType::ModuleEntry | RunType::Thread))
+        {
             return Ok(self.return_hook);
         }
         if let Some(address) = self.thread_return_addr {
@@ -714,8 +749,10 @@ impl WindowsEmulator {
     fn init_win32_sys_modules(&mut self) -> Result<()> {
         let config = self.config.clone();
         let modules = &config.modules.system;
-        let group: Vec<_> =
-            modules.iter().map(|module| (module.name.clone(), module.base_addr, module.path.clone())).collect();
+        let group: Vec<_> = modules
+            .iter()
+            .map(|module| (module.name.clone(), module.base_addr, module.path.clone()))
+            .collect();
         self.sys_modules = self.init_module_group(&group, None)?;
         for module in &self.sys_modules {
             module.borrow_mut().visible_in_peb = false;
@@ -745,14 +782,19 @@ impl WindowsEmulator {
             bail!(Windows, "the container is already loaded");
         }
         let config = self.config.clone();
-        let Some(entry) = config.processes.iter().find(|entry| entry.is_main_exe == Some(true)) else { return Ok(None) };
+        let Some(entry) = config.processes.iter().find(|entry| entry.is_main_exe == Some(true)) else {
+            return Ok(None);
+        };
         if !self.win32.argv.is_empty() && entry.command_line.is_some() {
             bail!(Config, "argv conflicts with the command_line of the is_main_exe process: set only one");
         }
 
         // Load the container image in the machine range, so that the input image can use its preferred base.
         let image = self.allocations_from(MACHINE_BASE, |emu| {
-            emu.init_module_group(&[(entry.name.clone(), MACHINE_BASE, entry.path.clone())], Some(0x6F00_0000))
+            emu.init_module_group(
+                &[(entry.name.clone(), MACHINE_BASE, entry.path.clone())],
+                Some(0x6F00_0000),
+            )
         })?;
         let image = image[0].clone();
         self.win32.container_image = Some(image.clone());
@@ -814,7 +856,8 @@ impl WindowsEmulator {
             let get_new = |strings: Vec<(usize, String)>, known: &[String]| {
                 let known: std::collections::HashSet<&String> = known.iter().collect();
                 let strings = strings.into_iter().map(|(_, string)| string);
-                let new: indexmap::IndexSet<String> = strings.filter(|string| !known.contains(string)).collect();
+                let new: indexmap::IndexSet<String> =
+                    strings.filter(|string| !known.contains(string)).collect();
                 new.into_iter().collect::<Vec<_>>()
             };
             self.profiler.decoded_strings.ansi = get_new(ansi, &self.profiler.strings.ansi);

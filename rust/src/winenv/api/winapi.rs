@@ -4,9 +4,8 @@ use std::{collections::HashMap, sync::LazyLock};
 use crate::{
     windows::api_image::HandlerNames,
     winenv::api::{
-    api::{ApiHandler, DataHook, FunctionHook},
-    exception_apis::ExceptionApis,
-    kernelmode, usermode,
+        api::{ApiHandler, DataHook, FunctionHook},
+        usermode,
     },
 };
 
@@ -20,8 +19,11 @@ pub struct ApiModule {
 
 impl ApiModule {
     fn new(module: &str) -> Self {
-        let names =
-            HandlerNames { module: module.to_owned(), functions: Default::default(), data: Default::default() };
+        let names = HandlerNames {
+            module: module.to_owned(),
+            functions: Default::default(),
+            data: Default::default(),
+        };
         Self { names, functions: HashMap::new(), ordinals: HashMap::new(), data: HashMap::new() }
     }
 
@@ -73,6 +75,7 @@ macro_rules! api_modules {
 }
 
 api_modules! {
+    usermode::wkscli::Wkscli,
 }
 
 /// Get the hooks of a DLL name without its extension. The case of the name does not matter.

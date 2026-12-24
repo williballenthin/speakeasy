@@ -1067,7 +1067,6 @@ impl Vm {
 
             let mut divide = None;
             let mut loads_flags = false;
-            let mut memory: Vec<(Value, u8, Value)> = Vec::new();
             let mut addresses = Vec::new();
             for op in std::mem::take(&mut block.pcode.instructions) {
                 match op.op {
@@ -1078,7 +1077,6 @@ impl Vm {
                         address = op.inputs.first().as_u64();
                         addresses.push(address);
                         output.push(op);
-                        memory.clear();
                         for (shadow, register) in shadows.get(&address).into_iter().flatten() {
                             output.push((*shadow, Op::Copy, *register).into());
                         }
@@ -1092,23 +1090,10 @@ impl Vm {
                         continue;
                     }
                     Op::Load(RAM_SPACE) => {
-                        let source = op.inputs.first();
-                        let size = op.output.size;
-                        if let Some((.., value)) = memory.iter().find(|(a, s, _)| *a == source && *s == size) {
-                            output.push((op.output, Op::Copy, *value).into());
-                            forget_overwritten(&mut memory, op.output);
-                            continue;
-                        }
                         if self.enable_trace {
-                            push_access(&mut output, tmp0, source, size, false);
+                            push_access(&mut output, tmp0, op.inputs.first(), op.output.size, false);
                             push_access_store(&mut output, self.trace_store, r.position, tmp0);
                         }
-                        output.push(op);
-                        forget_overwritten(&mut memory, op.output);
-                        if !overlaps(source, op.output) {
-                            memory.push((source, size, op.output.into()));
-                        }
-                        continue;
                     }
                     Op::Store(RAM_SPACE) => {
                         let [target, value] = op.inputs.get();
@@ -1116,10 +1101,6 @@ impl Vm {
                             push_access(&mut output, tmp0, target, value.size(), true);
                             push_access_store(&mut output, self.trace_store, r.position, tmp0);
                         }
-                        output.push(op);
-                        memory.clear();
-                        memory.push((target, value.size(), value));
-                        continue;
                     }
                     Op::Load(_) | Op::Store(_) => {
                         output.push((Op::Exception, (ExceptionCode::UnimplementedOp as u32, address)).into());
@@ -1128,9 +1109,6 @@ impl Vm {
                     _ => {}
                 }
                 output.push(op);
-                if op.output != VarNode::NONE {
-                    forget_overwritten(&mut memory, op.output);
-                }
                 let is_division = matches!(op.op, Op::IntDiv | Op::IntSignedDiv);
                 if let Some((signed, size)) = divide
                     && is_division
@@ -1163,16 +1141,6 @@ const MAX_INSTRUCTIONS_PER_BLOCK: usize = 64;
 
 fn raw_exception(code: u32) -> Exception {
     Exception { code, value: 0 }
-}
-
-fn overlaps(value: Value, register: VarNode) -> bool {
-    matches!(value, Value::Var(v) if v.id == register.id
-        && v.offset < register.offset + register.size && register.offset < v.offset + v.size)
-}
-
-/// Forget the memory values that are at an address or in a register that `register` replaces.
-fn forget_overwritten(memory: &mut Vec<(Value, u8, Value)>, register: VarNode) {
-    memory.retain(|(address, _, value)| !overlaps(*address, register) && !overlaps(*value, register));
 }
 
 /// Compute the trace entry of a memory access in `entry`.

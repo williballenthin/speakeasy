@@ -138,7 +138,9 @@ impl ExportManifest {
         if !is_arch(&manifest.arch) || manifest.size_of_image == 0 {
             bail!(Value, "the architecture or the image size is not valid");
         }
-        if manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        if manifest.sha256.len() != 64
+            || !manifest.sha256.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
             bail!(Value, "sha256 must have 64 lower-case hexadecimal digits");
         }
         for export in &manifest.exports {

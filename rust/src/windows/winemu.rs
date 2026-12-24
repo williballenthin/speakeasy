@@ -46,8 +46,8 @@ use crate::{
         driveman::DriveManager,
         fileman::{File, FileManager},
         handles::{CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, HANDLE_MASK, HandleTable},
-        ioman::IoManager,
         hardware_breakpoints::HardwareBreakpoints,
+        ioman::IoManager,
         kernel::KernelState,
         loaders::{ImageSource, RuntimeModule},
         module_loader::ModuleLoader,
@@ -75,8 +75,8 @@ mod runs;
 pub use machine::get_export_aliases;
 pub(crate) use machine::get_report_arch;
 pub use regions::RegionPart;
-pub use runs::{ExecutionBudget, NativeExit, ResumeAction, StopReason};
 use runs::SehRepeat;
+pub use runs::{ExecutionBudget, NativeExit, ResumeAction, StopReason};
 
 /// An event that stops the emulation from another thread.
 #[derive(Clone, Debug, Default)]
@@ -253,7 +253,9 @@ impl WindowsEmulator {
         let exit_event = options.exit_event.unwrap_or_default();
         let mut emu_eng = crate::binemu::create_engine(&config, is_x64)?;
         emu_eng.set_exit_event(Some(exit_event.engine_stop.clone()));
-        let handle_allocator = HandleAllocator::new(config.processes.iter().filter_map(|process| process.pid.map(|pid| pid as u32)));
+        let handle_allocator = HandleAllocator::new(
+            config.processes.iter().filter_map(|process| process.pid.map(|pid| pid as u32)),
+        );
         let start_time = get_filetime(&parse_start_time(&config.system.start_time)?);
         let profiler = Profiler::new(config.memory.clone(), config.code.clone());
         let input = profiler.meta.clone();
@@ -319,7 +321,12 @@ impl WindowsEmulator {
             guard_pages: HashMap::new(),
             hardware_breakpoints: HardwareBreakpoints::default(),
             cd: config.process.current_dir.clone(),
-            env: config.process.env.iter().map(|(name, value)| (name.to_lowercase(), value.clone())).collect(),
+            env: config
+                .process
+                .env
+                .iter()
+                .map(|(name, value)| (name.to_lowercase(), value.clone()))
+                .collect(),
             heap_allocs: Vec::new(),
             veh_handlers: Vec::new(),
             unhandled_exception_filter: 0,
@@ -397,7 +404,12 @@ impl WindowsEmulator {
     }
 
     /// Send an IOCTL to the emulated device `device`. Return the NTSTATUS and the output data.
-    pub fn dev_ioctl(&self, device: &Shared<crate::windows::objman::Device>, ioctl: u32, input: &[u8]) -> (u32, Vec<u8>) {
+    pub fn dev_ioctl(
+        &self,
+        device: &Shared<crate::windows::objman::Device>,
+        ioctl: u32,
+        input: &[u8],
+    ) -> (u32, Vec<u8>) {
         let Some(driver) = device.borrow().driver.clone() else {
             return (crate::winenv::defs::nt::ddk::STATUS_INVALID_DEVICE_REQUEST, Vec::new());
         };
@@ -425,20 +437,35 @@ impl WindowsEmulator {
     }
 
     /// Give the profiler, the current run and the current position to `record`, if a run is active.
-    pub fn record_event<T>(&mut self, record: impl FnOnce(&mut Profiler, &mut Run, &TracePosition) -> T) -> Option<T> {
+    pub fn record_event<T>(
+        &mut self,
+        record: impl FnOnce(&mut Profiler, &mut Run, &TracePosition) -> T,
+    ) -> Option<T> {
         let run = self.curr_run.clone()?;
         let pos = self.get_trace_position();
         let mut run = run.borrow_mut();
         Some(record(&mut self.profiler, &mut run, &pos))
     }
 
-    pub fn record_file_event(&mut self, path: &str, event_type: EventType, details: AccessDetails) -> Result<()> {
+    pub fn record_file_event(
+        &mut self,
+        path: &str,
+        event_type: EventType,
+        details: AccessDetails,
+    ) -> Result<()> {
         log::debug!("{}: {path}", event_type.as_str());
-        self.record_event(|profiler, run, pos| profiler.record_file_access_event(run, pos, path, event_type, details))
-            .unwrap_or(Ok(()))
+        self.record_event(|profiler, run, pos| {
+            profiler.record_file_access_event(run, pos, path, event_type, details)
+        })
+        .unwrap_or(Ok(()))
     }
 
-    pub fn record_registry_event(&mut self, path: &str, event_type: EventType, details: AccessDetails) -> Result<()> {
+    pub fn record_registry_event(
+        &mut self,
+        path: &str,
+        event_type: EventType,
+        details: AccessDetails,
+    ) -> Result<()> {
         log::debug!("{}: {path}", event_type.as_str());
         self.record_event(|profiler, run, pos| {
             profiler.record_registry_access_event(run, pos, path, event_type, details)
@@ -592,7 +619,8 @@ impl WindowsEmulator {
 
     /// Get the vectored exception handlers of the current process, in the order that the dispatcher calls them.
     pub fn get_veh_handlers(&self) -> Vec<u64> {
-        self.get_state_process().map_or_else(|| self.veh_handlers.clone(), |p| p.borrow().veh_handlers.clone())
+        self.get_state_process()
+            .map_or_else(|| self.veh_handlers.clone(), |p| p.borrow().veh_handlers.clone())
     }
 
     /// Change the vectored exception handlers of the current process.
@@ -605,7 +633,8 @@ impl WindowsEmulator {
 
     /// Get the filter that SetUnhandledExceptionFilter set for the current process, or 0.
     pub fn get_unhandled_exception_handler(&self) -> u64 {
-        self.get_state_process().map_or(self.unhandled_exception_filter, |p| p.borrow().unhandled_exception_filter)
+        self.get_state_process()
+            .map_or(self.unhandled_exception_filter, |p| p.borrow().unhandled_exception_filter)
     }
 
     /// Set the unhandled exception filter of the current process.
@@ -618,7 +647,8 @@ impl WindowsEmulator {
 
     /// Get the function tables that the current process added at runtime.
     pub fn get_function_tables(&self) -> Vec<FunctionTable> {
-        self.get_state_process().map_or_else(|| self.function_tables.clone(), |p| p.borrow().function_tables.clone())
+        self.get_state_process()
+            .map_or_else(|| self.function_tables.clone(), |p| p.borrow().function_tables.clone())
     }
 
     fn with_function_tables<T>(&mut self, change: impl FnOnce(&mut Vec<FunctionTable>) -> T) -> T {
@@ -822,7 +852,10 @@ impl WindowsEmulator {
         Ok((self.new_named_handle(mutant.clone().into(), name), mutant))
     }
 
-    pub fn create_semaphore(&mut self, name: &str) -> Result<(u64, Shared<crate::windows::objman::Semaphore>)> {
+    pub fn create_semaphore(
+        &mut self,
+        name: &str,
+    ) -> Result<(u64, Shared<crate::windows::objman::Semaphore>)> {
         let semaphore = Shared::new(crate::windows::objman::Semaphore::new(self)?);
         Ok((self.new_named_handle(semaphore.clone().into(), name), semaphore))
     }
@@ -844,7 +877,13 @@ impl WindowsEmulator {
     /// # Errors
     /// `FileSystem`: if there is no program name, if the program path is a directory or ends in a separator, or if the
     /// configuration names a host file that does not exist.
-    pub fn create_process(&mut self, path: &str, cmdline: &str, is_child: bool, cd: &str) -> Result<Shared<Process>> {
+    pub fn create_process(
+        &mut self,
+        path: &str,
+        cmdline: &str,
+        is_child: bool,
+        cd: &str,
+    ) -> Result<Shared<Process>> {
         let file_path = if !path.is_empty() {
             path.trim().trim_matches('"')
         } else {
@@ -867,7 +906,8 @@ impl WindowsEmulator {
 
         let data = self.get_module_data_from_emu_file(file_path)?;
         // Give the values to the constructor, because it writes them into the PEB ProcessParameters.
-        let process = Process::new(self, ProcessOptions { path: file_path, cmdline, cd, ..Default::default() })?;
+        let process =
+            Process::new(self, ProcessOptions { path: file_path, cmdline, cd, ..Default::default() })?;
         self.om.add_object(process.clone().into());
 
         // A program such as cmd.exe has placeholder data in the default config. It gets a synthetic module, so that the
@@ -1052,7 +1092,11 @@ impl WindowsEmulator {
         }
         let is_amd64 = self.is_x64();
         let mut context = thread_context::Context::new(is_amd64);
-        context.set_flags(if is_amd64 { thread_context::CONTEXT_ALL_AMD64 } else { thread_context::CONTEXT_ALL_I386 });
+        context.set_flags(if is_amd64 {
+            thread_context::CONTEXT_ALL_AMD64
+        } else {
+            thread_context::CONTEXT_ALL_I386
+        });
         context.read_registers(self);
         if let Some(thread) = &self.curr_thread {
             thread_context::get_debug_registers(&thread.borrow(), &mut context);
@@ -1148,7 +1192,9 @@ impl WindowsEmulator {
     pub fn get_kernel_modules(&self) -> Vec<Shared<RuntimeModule>> {
         let mut modules = self.sys_modules.clone();
         if self.is_kernel_mode {
-            modules.extend(self.get_peb_modules().into_iter().filter(|module| !self.sys_modules.contains(module)));
+            modules.extend(
+                self.get_peb_modules().into_iter().filter(|module| !self.sys_modules.contains(module)),
+            );
         }
         modules
     }

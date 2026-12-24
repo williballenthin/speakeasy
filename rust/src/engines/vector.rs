@@ -478,9 +478,12 @@ impl Float {
         bits & self.infinity() == 0 && bits & (self.sign_bit() - 1) != 0
     }
 
-    /// Get the result of an operation that has a NaN operand, or no valid result.
+    /// Get the result of an operation that has a NaN operand, or no valid result. Of two NaNs, Unicorn takes a quiet
+    /// one, or the one with the larger significand, as the x87 unit does.
     fn select_nan(self, a: u64, b: u64) -> u64 {
+        let rank = |bits: u64| (bits & self.quiet_bit() != 0, bits & (self.sign_bit() - 1), bits & self.sign_bit() == 0);
         match (self.is_nan(a), self.is_nan(b)) {
+            (true, true) if rank(b) > rank(a) => b | self.quiet_bit(),
             (true, _) => a | self.quiet_bit(),
             (false, true) => b | self.quiet_bit(),
             _ => self.sign_bit() | self.infinity() | self.quiet_bit(),

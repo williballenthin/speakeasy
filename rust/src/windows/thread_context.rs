@@ -24,7 +24,8 @@ pub const CONTEXT_DEBUG_REGISTERS: u32 = 0x10;
 pub const CONTEXT_EXTENDED_REGISTERS: u32 = 0x20;
 
 // CONTEXT_FULL and CONTEXT_ALL of winnt.h, which differ by architecture
-pub const CONTEXT_FULL_AMD64: u32 = CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+pub const CONTEXT_FULL_AMD64: u32 =
+    CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 pub const CONTEXT_ALL_AMD64: u32 = CONTEXT_FULL_AMD64 | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS;
 pub const CONTEXT_FULL_I386: u32 = CONTEXT_i386 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
 pub const CONTEXT_ALL_I386: u32 =
@@ -133,7 +134,11 @@ pub fn has(flags: u32, section: u32) -> bool {
 
 impl Context {
     pub fn new(is_amd64: bool) -> Self {
-        if is_amd64 { Self::Amd64(Box::new(CONTEXT64::new(8))) } else { Self::I386(Box::new(CONTEXT::new(4))) }
+        if is_amd64 {
+            Self::Amd64(Box::new(CONTEXT64::new(8)))
+        } else {
+            Self::I386(Box::new(CONTEXT::new(4)))
+        }
     }
 
     pub fn is_amd64(&self) -> bool {
@@ -220,8 +225,8 @@ impl Context {
     pub fn register_state(&self) -> IndexMap<String, u64> {
         let names: &[&str] = if self.is_amd64() {
             &[
-                "Rsp", "Rbp", "Rip", "Rsi", "Rdi", "Rax", "Rbx", "Rcx", "Rdx", "R8", "R9", "R10", "R11", "R12", "R13",
-                "R14", "R15",
+                "Rsp", "Rbp", "Rip", "Rsi", "Rdi", "Rax", "Rbx", "Rcx", "Rdx", "R8", "R9", "R10", "R11",
+                "R12", "R13", "R14", "R15",
             ]
         } else {
             &["Esp", "Ebp", "Eip", "Esi", "Edi", "Eax", "Ebx", "Ecx", "Edx"]
@@ -255,10 +260,14 @@ impl Context {
     pub fn read_registers(&mut self, emu: &mut WindowsEmulator) {
         match self {
             Self::I386(context) => {
-                CPU_REGISTERS_I386.iter().for_each(|field| (field.set)(context, emu.reg_read(field.register)));
+                CPU_REGISTERS_I386
+                    .iter()
+                    .for_each(|field| (field.set)(context, emu.reg_read(field.register)));
             }
             Self::Amd64(context) => {
-                CPU_REGISTERS_AMD64.iter().for_each(|field| (field.set)(context, emu.reg_read(field.register)));
+                CPU_REGISTERS_AMD64
+                    .iter()
+                    .for_each(|field| (field.set)(context, emu.reg_read(field.register)));
             }
         }
     }
@@ -267,10 +276,14 @@ impl Context {
     pub fn write_registers(&self, emu: &mut WindowsEmulator) {
         match self {
             Self::I386(context) => {
-                CPU_REGISTERS_I386.iter().for_each(|field| emu.reg_write(field.register, (field.get)(context)));
+                CPU_REGISTERS_I386
+                    .iter()
+                    .for_each(|field| emu.reg_write(field.register, (field.get)(context)));
             }
             Self::Amd64(context) => {
-                CPU_REGISTERS_AMD64.iter().for_each(|field| emu.reg_write(field.register, (field.get)(context)));
+                CPU_REGISTERS_AMD64
+                    .iter()
+                    .for_each(|field| emu.reg_write(field.register, (field.get)(context)));
             }
         }
     }

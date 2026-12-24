@@ -59,7 +59,8 @@ impl MappedImage {
                 }
                 return Ok(text);
             }
-            let ascii_name: Vec<u8> = name.iter().map(|byte| if byte.is_ascii() { *byte } else { b'x' }).collect();
+            let ascii_name: Vec<u8> =
+                name.iter().map(|byte| if byte.is_ascii() { *byte } else { b'x' }).collect();
             if !is_valid_dos_filename(&ascii_name) {
                 bail!(Value, "invalid import DLL name");
             }
@@ -166,11 +167,15 @@ pub fn get_import_slots(read: &mut Reader, base: u64, ptr_size: usize) -> Result
         return Ok(None);
     }
     let image_size = get_u32(&opt, 56);
-    let (import_rva, import_size) = (get_u32(&opt, directory_offset + 8), get_u32(&opt, directory_offset + 12));
+    let (import_rva, import_size) =
+        (get_u32(&opt, directory_offset + 8), get_u32(&opt, directory_offset + 12));
     if get_u32(&opt, directory_offset - 4) < 2 || import_rva == 0 && import_size == 0 {
         return Ok(None);
     }
-    if import_rva == 0 || import_size == 0 || u64::from(import_rva) + u64::from(import_size) > image_size.into() {
+    if import_rva == 0
+        || import_size == 0
+        || u64::from(import_rva) + u64::from(import_size) > image_size.into()
+    {
         bail!(Value, "import directory outside image");
     }
     Ok(Some(ImportSlots {

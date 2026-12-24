@@ -1,8 +1,8 @@
 //! The part of the emulator that is only for drivers in kernel mode.
 use crate::{
     bail,
-    emu_struct::EmuStruct,
     common::PERM_MEM_RX,
+    emu_struct::EmuStruct,
     errors::Result,
     memmgr::{MapOptions, PAGE_SIZE},
     profiler::Run,
@@ -145,7 +145,8 @@ impl WindowsEmulator {
             _ => "unk",
         };
         let map_tag = format!("api.pool.{name}.{tag}");
-        let options = MapOptions { tag: Some(&map_tag), process: self.get_system_process(), ..Default::default() };
+        let options =
+            MapOptions { tag: Some(&map_tag), process: self.get_system_process(), ..Default::default() };
         let address = self.mem_map(size, options)?;
         self.kernel.pool_allocs.push((address, pool_type, size, tag.to_owned()));
         Ok(address)
@@ -154,12 +155,15 @@ impl WindowsEmulator {
     fn init_kernel_sys_modules(&mut self) -> Result<()> {
         let config = self.config.clone();
         let modules = &config.modules.system;
-        let group: Vec<_> =
-            modules.iter().map(|module| (module.name.clone(), module.base_addr, module.path.clone())).collect();
+        let group: Vec<_> = modules
+            .iter()
+            .map(|module| (module.name.clone(), module.base_addr, module.path.clone()))
+            .collect();
         self.sys_modules = self.init_module_group(&group, None)?;
         for module_config in modules {
             let Some(driver_config) = &module_config.driver else { continue };
-            let module = self.sys_modules.iter().find(|module| module.borrow().name == module_config.name).cloned();
+            let module =
+                self.sys_modules.iter().find(|module| module.borrow().name == module_config.name).cloned();
             let Some(module) = module else { continue };
             let driver = self.create_driver_object(Some(module), Some(&driver_config.name))?;
             for device in &driver_config.devices {
@@ -200,7 +204,8 @@ impl WindowsEmulator {
         }
 
         // The System process is the current process at start.
-        let system = self.processes.iter().find(|process| process.borrow().name.to_lowercase() == "system").cloned();
+        let system =
+            self.processes.iter().find(|process| process.borrow().name.to_lowercase() == "system").cloned();
         if let Some(process) = system {
             self.set_current_process(&process);
         }
@@ -232,7 +237,11 @@ impl WindowsEmulator {
     ///
     /// If `runs.exports` is true, the emulator also runs the exports, the IRP handlers and the unload routine of the driver
     /// after DriverEntry. See `queue_driver_routines`.
-    pub(super) fn run_kernel_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
+    pub(super) fn run_kernel_module(
+        &mut self,
+        module: &Shared<RuntimeModule>,
+        entry_point: Option<u64>,
+    ) -> Result<()> {
         // Create the service key for the driver
         let driver = self.create_driver_object(Some(module.clone()), None)?;
         let (address, reg_path, reg_path_ptr) = {
@@ -362,8 +371,9 @@ impl WindowsEmulator {
         let aliases = pe.map(|pe| get_export_aliases(&pe.borrow().get_exports())).unwrap_or_default();
         if !aliases.is_empty() {
             // Each export gets the same placeholder arguments.
-            let args: Vec<u64> =
-                (0..4).map(|index| self.mem_alloc(8, &format!("emu.export_arg_{index}"))).collect::<Result<_>>()?;
+            let args: Vec<u64> = (0..4)
+                .map(|index| self.mem_alloc(8, &format!("emu.export_arg_{index}")))
+                .collect::<Result<_>>()?;
             for exports in &aliases {
                 let name = exports[0].name.as_deref().filter(|name| !name.is_empty());
                 self.add_driver_run(RunType::Export, name, exports[0].address, args.clone());
@@ -393,7 +403,10 @@ impl WindowsEmulator {
 
     /// Add a run of a driver routine to the queue.
     fn add_driver_run(&mut self, kind: RunType, name: Option<&str>, address: u64, args: Vec<u64>) {
-        self.add_run(Shared::new(Run { name: name.map(str::to_owned), ..Self::new_run(kind, address, args) }));
+        self.add_run(Shared::new(Run {
+            name: name.map(str::to_owned),
+            ..Self::new_run(kind, address, args)
+        }));
     }
 
     /// Record the return value of the run. After DriverEntry, add the runs of the other driver routines.
@@ -407,7 +420,8 @@ impl WindowsEmulator {
         if run.borrow().r#type == Some(RunType::DriverEntry) {
             // The first argument of DriverEntry is the driver object.
             let address = run.borrow().args.first().copied();
-            let driver = self.kernel.drivers.iter().find(|driver| Some(driver.borrow().address) == address).cloned();
+            let driver =
+                self.kernel.drivers.iter().find(|driver| Some(driver.borrow().address) == address).cloned();
             if let Some(driver) = driver {
                 self.queue_driver_routines(&driver, Some(&run))?;
             }
@@ -425,7 +439,9 @@ impl WindowsEmulator {
     /// # Errors
     /// `Kernel`: if `ntoskrnl` is not loaded.
     pub fn get_kernel_mod(&self) -> Result<Shared<RuntimeModule>> {
-        let Some(module) = self.get_mod_by_name("ntoskrnl") else { bail!(Kernel, "Failed to get kernel base") };
+        let Some(module) = self.get_mod_by_name("ntoskrnl") else {
+            bail!(Kernel, "Failed to get kernel base")
+        };
         Ok(module)
     }
 
