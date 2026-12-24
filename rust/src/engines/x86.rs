@@ -4,7 +4,7 @@ use icicle_cpu::{Cpu, ValueSource};
 use pcode::{Value, VarNode};
 
 /// the XCR0 register: x87 and SSE state enabled, AVX not.
-const XCR0: u64 = 0b11;
+pub const XCR0: u64 = 0b11;
 
 /// `pshufb dst, src`: shuffle the bytes of `dst` using the indexes in `src`;
 /// an index with its high bit set selects zero. for MMX (8 bytes) and SSE (16 bytes) registers.

@@ -1,8 +1,25 @@
 //! Speakeasy: a Windows user mode and kernel mode emulator for malware analysis.
+pub mod artifacts;
+pub mod binemu;
+pub mod cli_config;
 pub mod common;
+pub mod config;
+pub mod disasm;
 pub mod emu_struct;
 pub mod engines;
 pub mod errors;
+pub mod gdb;
+pub mod memmgr;
+pub mod pe;
+pub mod profiler;
+pub mod profiler_events;
+pub mod pyutil;
+pub mod report;
+pub mod report_types;
+pub mod resources;
+pub mod rng;
 pub mod shared;
+pub mod version;
+pub mod volumes;
 pub mod windows;
 pub mod winenv;

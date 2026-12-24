@@ -1,68 +1,35 @@
-//! A decoder for the few x86 instructions that the engine runs itself.
+//! A decoder for the prefixes, the opcode and the operands of x86 instructions.
 //!
-//! SLEIGH describes these instructions with user operations or approximations, for example an `int3` as a call
-//! through the interrupt descriptor table. The engine replaces their p-code with an exit, and runs them in Rust.
+//! The SLEIGH specification decodes the instructions for the lifter. The engine needs this decoder for the instructions
+//! that it runs itself or whose p-code it replaces, and for the length of an instruction that is not in memory
+//! completely.
 
+/// The largest number of bytes of an instruction.
+pub const MAX_LENGTH: usize = 15;
+
+/// Why bytes are not an instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SystemInstruction {
-    /// `int n` and `int3`: the interrupt number.
-    Interrupt(u8),
-    Into,
-    Halt,
-    /// `in`: the port, or `None` for DX, and the size in bytes.
-    In(Option<u8>, u8),
-    Out(Option<u8>, u8),
-    Syscall,
-    Sysenter,
-    Cpuid,
-    Undefined,
-    Rdtsc,
-    Rdtscp,
-    ReadMsr,
-    WriteMsr,
-    /// `mov sreg, r/m16`: the segment register number.
-    MoveToSegment(u8),
-    PopSegment(u8),
-    /// `lds`, `les`, `lss`, `lfs` and `lgs`.
-    LoadFarPointer(u8),
-    StoreGdt,
-    StoreIdt,
-    LoadGdt,
-    LoadIdt,
-    StoreLdt,
-    StoreTask,
-    StoreMachineStatus,
+pub enum DecodeError {
+    /// The instruction needs more bytes than there are.
+    Truncated,
+    /// The instruction has more than `MAX_LENGTH` bytes.
+    TooLong,
 }
 
-/// Instructions that can set the trap flag, or that divide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PatchedInstruction {
-    System(SystemInstruction),
-    /// `popf` and `iret`.
-    LoadsFlags,
-    /// `div` and `idiv`: whether the division is signed, and the size of the operand in bytes.
-    Divide { signed: bool, size: u8 },
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpcodeMap {
+    #[default]
+    OneByte,
+    /// The opcodes after 0x0F.
+    TwoByte,
+    /// The opcodes after 0x0F 0x38.
+    Map38,
+    /// The opcodes after 0x0F 0x3A.
+    Map3A,
 }
 
-/// The prefixes, the opcode and the operands of an instruction.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Decoded {
-    pub is_64bit: bool,
-    pub operand_size: u8,
-    pub address_size: u8,
-    pub rex: u8,
-    /// The segment override: 0 to 5 for ES, CS, SS, DS, FS and GS.
-    pub segment: Option<u8>,
-    pub repeat: Option<u8>,
-    /// The offset of the ModRM byte, if there is one.
-    pub modrm_offset: usize,
-    pub modrm: u8,
-    /// Whether the instruction is `ins` or `outs`.
-    pub is_string: bool,
-}
-
-/// The base registers, the index register, the scale and the displacement of a memory operand.
-#[derive(Clone, Copy, Debug, Default)]
+/// A memory operand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryOperand {
     pub base: Option<u8>,
     pub index: Option<u8>,
@@ -71,26 +38,181 @@ pub struct MemoryOperand {
     pub rip_relative: bool,
 }
 
+/// The numbers of the segment registers.
+pub const ES: u8 = 0;
+pub const CS: u8 = 1;
+pub const SS: u8 = 2;
+pub const DS: u8 = 3;
+pub const FS: u8 = 4;
+pub const GS: u8 = 5;
+
+/// The fields of a VEX prefix that are not in `Decoded` already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vex {
+    pub register: u8,
+    pub is_256bit: bool,
+}
+
+/// The parts of an instruction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Decoded {
+    pub is_64bit: bool,
+    pub length: usize,
+    /// The number of bytes before the opcode, with the REX prefix.
+    pub prefix_count: usize,
+    pub map: OpcodeMap,
+    pub opcode: u8,
+    pub operand_size: u8,
+    pub address_size: u8,
+    pub rex: u8,
+    pub vex: Option<Vex>,
+    /// The segment override.
+    pub segment: Option<u8>,
+    /// The last repeat prefix, 0xF2 or 0xF3.
+    pub repeat: Option<u8>,
+    pub has_operand_prefix: bool,
+    pub has_lock: bool,
+    pub modrm: Option<u8>,
+    pub memory: Option<MemoryOperand>,
+    pub immediate: i64,
+    /// The selector of a far pointer, or the nesting level of `enter`.
+    pub second_immediate: u16,
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, DecodeError> {
+        if self.at >= MAX_LENGTH {
+            return Err(DecodeError::TooLong);
+        }
+        let byte = *self.bytes.get(self.at).ok_or(DecodeError::Truncated)?;
+        self.at += 1;
+        Ok(byte)
+    }
+
+    /// Read a little-endian value of `size` bytes, and extend its sign.
+    fn signed(&mut self, size: u8) -> Result<i64, DecodeError> {
+        let mut value = 0;
+        for i in 0..size {
+            value |= (self.byte()? as u64) << (8 * i);
+        }
+        let shift = 64 - 8 * size as u32;
+        Ok(if size == 0 { 0 } else { ((value << shift) as i64) >> shift })
+    }
+}
+
+fn has_modrm(map: OpcodeMap, opcode: u8, is_64bit: bool) -> bool {
+    match map {
+        OpcodeMap::OneByte => match opcode {
+            0x00..=0x3f => opcode & 7 < 4,
+            0x62 | 0x63 | 0x69 | 0x6b | 0x80..=0x8f | 0xc0 | 0xc1 | 0xc6 | 0xc7 | 0xd0..=0xd3 | 0xd8..=0xdf => true,
+            0xc4 | 0xc5 => !is_64bit,
+            0xf6 | 0xf7 | 0xfe | 0xff => true,
+            _ => false,
+        },
+        OpcodeMap::TwoByte => !matches!(
+            opcode,
+            0x04..=0x0c | 0x0e | 0x30..=0x37 | 0x77 | 0x80..=0x8f | 0xa0..=0xa2 | 0xa8..=0xaa | 0xc8..=0xcf
+        ),
+        OpcodeMap::Map38 | OpcodeMap::Map3A => true,
+    }
+}
+
 impl Decoded {
     pub fn is_memory(&self) -> bool {
-        self.modrm >> 6 != 3
+        self.memory.is_some()
     }
 
+    /// The segment of the memory operand: the override, SS for an address from the stack, or DS.
+    pub fn data_segment(&self) -> u8 {
+        let is_stack = |register: Option<u8>| matches!(register, Some(4 | 5));
+        let default = if is_stack(self.memory.and_then(|memory| memory.base)) { SS } else { DS };
+        self.segment.unwrap_or(default)
+    }
+
+    /// The register field of the ModRM byte, without the REX prefix.
     pub fn reg(&self) -> u8 {
-        self.modrm >> 3 & 7
+        self.modrm.unwrap_or(0) >> 3 & 7
     }
 
+    /// The register operand of the ModRM byte.
+    pub fn reg_index(&self) -> u8 {
+        self.reg() | (self.rex & 4) << 1
+    }
+
+    /// The register that the ModRM byte selects in place of a memory operand.
     pub fn rm(&self) -> u8 {
-        self.modrm & 7 | (self.rex & 1) << 3
+        self.modrm.unwrap_or(0) & 7 | (self.rex & 1) << 3
     }
 
-    /// Get the memory operand of the ModRM byte. `bytes` is the instruction.
-    pub fn memory_operand(&self, bytes: &[u8]) -> MemoryOperand {
-        let (mode, rm) = (self.modrm >> 6, self.modrm & 7);
-        let mut at = self.modrm_offset + 1;
+    /// The register in the low bits of the opcode.
+    pub fn opcode_register(&self) -> u8 {
+        self.opcode & 7 | (self.rex & 1) << 3
+    }
+
+    /// Whether the instruction is `ins` or `outs`.
+    pub fn is_port_string(&self) -> bool {
+        self.map == OpcodeMap::OneByte && matches!(self.opcode, 0x6c..=0x6f)
+    }
+
+    /// Whether the instruction is a string instruction with a repeat prefix.
+    pub fn is_repeated_string(&self) -> bool {
+        self.repeat.is_some()
+            && self.map == OpcodeMap::OneByte
+            && matches!(self.opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf)
+    }
+
+    /// The size of a stack operand. In 64-bit code, it is 8 bytes unless there is an operand size prefix.
+    pub fn stack_size(&self) -> u8 {
+        match (self.is_64bit, self.operand_size) {
+            (_, 2) => 2,
+            (true, _) => 8,
+            (false, _) => 4,
+        }
+    }
+
+    fn immediate_sizes(&self) -> (u8, u8) {
+        let word_or_dword = self.operand_size.min(4);
+        match self.map {
+            OpcodeMap::OneByte => match self.opcode {
+                0x00..=0x3f => match self.opcode & 7 {
+                    4 => (1, 0),
+                    5 => (word_or_dword, 0),
+                    _ => (0, 0),
+                },
+                0x68 | 0x69 | 0x81 | 0xa9 | 0xc7 | 0xe8 | 0xe9 => (word_or_dword, 0),
+                0x6a | 0x6b | 0x70..=0x7f | 0x80 | 0x82 | 0x83 | 0xa8 | 0xb0..=0xb7 | 0xc0 | 0xc1 | 0xc6 => (1, 0),
+                0xcd | 0xd4 | 0xd5 | 0xe0..=0xe7 | 0xeb => (1, 0),
+                0x9a | 0xea => (word_or_dword, 2),
+                0xa0..=0xa3 => (self.address_size, 0),
+                0xb8..=0xbf => (self.operand_size, 0),
+                0xc2 | 0xca => (2, 0),
+                0xc8 => (2, 1),
+                0xf6 if self.reg() < 2 => (1, 0),
+                0xf7 if self.reg() < 2 => (word_or_dword, 0),
+                _ => (0, 0),
+            },
+            OpcodeMap::TwoByte => match self.opcode {
+                0x0f | 0x70..=0x73 | 0xa4 | 0xac | 0xba | 0xc2 | 0xc4..=0xc6 => (1, 0),
+                0x80..=0x8f => (word_or_dword, 0),
+                _ => (0, 0),
+            },
+            OpcodeMap::Map38 => (0, 0),
+            OpcodeMap::Map3A => (1, 0),
+        }
+    }
+
+    fn read_memory_operand(&mut self, reader: &mut Reader, modrm: u8) -> Result<(), DecodeError> {
+        let (mode, rm) = (modrm >> 6, modrm & 7);
+        if mode == 3 {
+            return Ok(());
+        }
         let mut operand = MemoryOperand { scale: 1, ..Default::default() };
-        let byte = |i: usize| bytes.get(i).copied().unwrap_or(0);
-        let dword = |i: usize| i32::from_le_bytes(std::array::from_fn(|k| byte(i + k))) as i64;
+        let displacement_size;
         if self.address_size == 2 {
             const PAIRS: [(Option<u8>, Option<u8>); 8] = [
                 (Some(3), Some(6)),
@@ -103,188 +225,133 @@ impl Decoded {
                 (Some(3), None),
             ];
             (operand.base, operand.index) = PAIRS[rm as usize];
-            let word = |i: usize| i16::from_le_bytes([byte(i), byte(i + 1)]) as i64;
-            match mode {
-                0 if rm == 6 => (operand.base, operand.displacement) = (None, word(at)),
-                1 => operand.displacement = byte(at) as i8 as i64,
-                2 => operand.displacement = word(at),
-                _ => {}
+            displacement_size = match mode {
+                0 if rm == 6 => {
+                    operand.base = None;
+                    2
+                }
+                mode => mode,
+            };
+        } else {
+            operand.base = Some(rm | (self.rex & 1) << 3);
+            let mut low = rm;
+            if rm == 4 {
+                let sib = reader.byte()?;
+                operand.scale = 1 << (sib >> 6);
+                let index = sib >> 3 & 7 | (self.rex & 2) << 2;
+                operand.index = (index != 4).then_some(index);
+                operand.base = Some(sib & 7 | (self.rex & 1) << 3);
+                low = sib & 7;
             }
-            return operand;
+            displacement_size = match mode {
+                0 if low == 5 => {
+                    operand.base = None;
+                    operand.rip_relative = self.is_64bit && rm == 5;
+                    4
+                }
+                1 => 1,
+                2 => 4,
+                _ => 0,
+            };
         }
-        operand.base = Some(self.rm());
-        if rm == 4 {
-            let sib = byte(at);
-            at += 1;
-            operand.scale = 1 << (sib >> 6);
-            let index = sib >> 3 & 7 | (self.rex & 2) << 2;
-            operand.index = (index != 4).then_some(index);
-            operand.base = Some(sib & 7 | (self.rex & 1) << 3);
-            if sib & 7 == 5 && mode == 0 {
-                operand.base = None;
-                operand.displacement = dword(at);
+        operand.displacement = reader.signed(displacement_size)?;
+        self.memory = Some(operand);
+        Ok(())
+    }
+
+    fn read_vex(&mut self, reader: &mut Reader, first: u8) -> Result<(), DecodeError> {
+        let mut byte = reader.byte()?;
+        let mut rex = 0x40 | if byte & 0x80 == 0 { 4 } else { 0 };
+        self.map = OpcodeMap::TwoByte;
+        if first == 0xc4 {
+            rex |= if byte & 0x40 == 0 { 2 } else { 0 } | if byte & 0x20 == 0 { 1 } else { 0 };
+            self.map = match byte & 0x1f {
+                2 => OpcodeMap::Map38,
+                3 => OpcodeMap::Map3A,
+                _ => OpcodeMap::TwoByte,
+            };
+            byte = reader.byte()?;
+            if byte & 0x80 != 0 {
+                rex |= 8;
             }
-        } else if rm == 5 && mode == 0 {
-            operand.base = None;
-            operand.rip_relative = self.is_64bit;
-            operand.displacement = dword(at);
         }
-        match mode {
-            1 => operand.displacement = byte(at) as i8 as i64,
-            2 => operand.displacement = dword(at),
+        self.rex = if self.is_64bit { rex } else { 0x40 | rex & 8 };
+        self.operand_size = if rex & 8 != 0 && self.is_64bit { 8 } else { 4 };
+        match byte & 3 {
+            1 => self.has_operand_prefix = true,
+            2 => self.repeat = Some(0xf3),
+            3 => self.repeat = Some(0xf2),
             _ => {}
         }
-        operand
+        let register = !byte >> 3 & if self.is_64bit { 15 } else { 7 };
+        self.vex = Some(Vex { register, is_256bit: byte & 4 != 0 });
+        self.opcode = reader.byte()?;
+        Ok(())
     }
 }
 
-/// Decode the instruction at the start of `bytes`, if the engine must patch or run it.
-pub fn decode(bytes: &[u8], is_64bit: bool) -> Option<(PatchedInstruction, Decoded)> {
-    use PatchedInstruction::*;
-    use SystemInstruction::*;
-
-    let mut decoded = Decoded {
-        is_64bit,
-        operand_size: 4,
-        address_size: if is_64bit { 8 } else { 4 },
-        ..Default::default()
-    };
-    let mut at = 0;
-    loop {
-        match *bytes.get(at)? {
-            0x66 => decoded.operand_size = 2,
-            0x67 => decoded.address_size = if is_64bit { 4 } else { 2 },
-            0x26 => decoded.segment = Some(0),
-            0x2e => decoded.segment = Some(1),
-            0x36 => decoded.segment = Some(2),
-            0x3e => decoded.segment = Some(3),
-            0x64 => decoded.segment = Some(4),
-            0x65 => decoded.segment = Some(5),
-            0xf0 => {}
-            prefix @ (0xf2 | 0xf3) => decoded.repeat = Some(prefix),
-            _ => break,
-        }
-        at += 1;
-    }
-    if is_64bit && bytes.get(at)? & 0xf0 == 0x40 {
-        decoded.rex = bytes[at];
-        if decoded.rex & 8 != 0 {
-            decoded.operand_size = 8;
-        }
-        at += 1;
-    }
-    let opcode = *bytes.get(at)?;
-    at += 1;
-    let next = bytes.get(at).copied();
-    let with_modrm = |decoded: &mut Decoded, at: usize| -> Option<()> {
-        decoded.modrm_offset = at;
-        decoded.modrm = *bytes.get(at)?;
-        Some(())
-    };
-    let io_size = |opcode: u8, decoded: &Decoded| if opcode & 1 == 0 { 1 } else { decoded.operand_size.min(4) };
-    let instruction = match opcode {
-        0xcc => System(Interrupt(3)),
-        0xcd => System(Interrupt(next?)),
-        0xf1 => System(Undefined),
-        0xce if !is_64bit => System(Into),
-        0xf4 => System(Halt),
-        0xe4 | 0xe5 => System(In(Some(next?), io_size(opcode, &decoded))),
-        0xe6 | 0xe7 => System(Out(Some(next?), io_size(opcode, &decoded))),
-        0xec | 0xed => System(In(None, io_size(opcode, &decoded))),
-        0xee | 0xef => System(Out(None, io_size(opcode, &decoded))),
-        0x6c | 0x6d => {
-            decoded.is_string = true;
-            System(In(None, io_size(opcode, &decoded)))
-        }
-        0x6e | 0x6f => {
-            decoded.is_string = true;
-            System(Out(None, io_size(opcode, &decoded)))
-        }
-        0x9d | 0xcf => LoadsFlags,
-        0x07 if !is_64bit => System(PopSegment(0)),
-        0x17 if !is_64bit => System(PopSegment(2)),
-        0x1f if !is_64bit => System(PopSegment(3)),
-        0x8e => {
-            with_modrm(&mut decoded, at)?;
-            System(MoveToSegment(decoded.reg()))
-        }
-        0xc4 | 0xc5 if !is_64bit && next? >> 6 != 3 => {
-            with_modrm(&mut decoded, at)?;
-            System(LoadFarPointer(if opcode == 0xc4 { 0 } else { 3 }))
-        }
-        0xf6 | 0xf7 => {
-            with_modrm(&mut decoded, at)?;
-            let size = if opcode == 0xf6 { 1 } else { decoded.operand_size };
-            match decoded.reg() {
-                6 => Divide { signed: false, size },
-                7 => Divide { signed: true, size },
-                _ => return None,
-            }
-        }
-        0x0f => {
-            let opcode = next?;
-            at += 1;
-            match opcode {
-                0x05 => System(Syscall),
-                0x34 => System(Sysenter),
-                0xa2 => System(Cpuid),
-                0x0b => System(Undefined),
-                0x31 => System(Rdtsc),
-                0x33 => System(Undefined),
-                0x32 => System(ReadMsr),
-                0x30 => System(WriteMsr),
-                0xa1 => System(PopSegment(4)),
-                0xa9 => System(PopSegment(5)),
-                0xb2 | 0xb4 | 0xb5 => {
-                    with_modrm(&mut decoded, at)?;
-                    System(LoadFarPointer(match opcode {
-                        0xb2 => 2,
-                        0xb4 => 4,
-                        _ => 5,
-                    }))
-                }
-                0x00 => {
-                    with_modrm(&mut decoded, at)?;
-                    match decoded.reg() {
-                        0 => System(StoreLdt),
-                        1 => System(StoreTask),
-                        _ => return None,
-                    }
-                }
-                0x01 => {
-                    with_modrm(&mut decoded, at)?;
-                    match (decoded.reg(), decoded.is_memory()) {
-                        _ if decoded.modrm == 0xf9 => System(Rdtscp),
-                        (0, true) => System(StoreGdt),
-                        (1, true) => System(StoreIdt),
-                        (2, true) => System(LoadGdt),
-                        (3, true) => System(LoadIdt),
-                        (4, _) => System(StoreMachineStatus),
-                        _ => return None,
-                    }
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some((instruction, decoded))
-}
-
-/// Whether the instruction at the start of `bytes` is a string instruction with a repeat prefix. The value tells
-/// whether it has an address size prefix.
-pub fn is_repeated_string_instruction(bytes: &[u8], is_64bit: bool) -> Option<bool> {
-    let mut is_repeated = false;
-    let mut has_address_prefix = false;
-    for byte in bytes {
+/// Decode the instruction at the start of `bytes`. This does not check if the processor knows the opcode.
+pub fn decode(bytes: &[u8], is_64bit: bool) -> Result<Decoded, DecodeError> {
+    let mut decoded =
+        Decoded { is_64bit, operand_size: 4, address_size: if is_64bit { 8 } else { 4 }, ..Default::default() };
+    let mut reader = Reader { bytes, at: 0 };
+    let mut opcode = loop {
+        let byte = reader.byte()?;
         match byte {
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0xf0 => {}
-            0x67 => has_address_prefix = true,
-            0xf2 | 0xf3 => is_repeated = true,
-            0x40..=0x4f if is_64bit => {}
-            0xa4..=0xa7 | 0xaa..=0xaf => return is_repeated.then_some(has_address_prefix),
-            _ => return None,
+            0x66 => decoded.has_operand_prefix = true,
+            0x67 => decoded.address_size = if is_64bit { 4 } else { 2 },
+            0x26 | 0x2e | 0x36 | 0x3e if is_64bit => {}
+            0x26 => decoded.segment = Some(ES),
+            0x2e => decoded.segment = Some(CS),
+            0x36 => decoded.segment = Some(SS),
+            0x3e => decoded.segment = Some(DS),
+            0x64 => decoded.segment = Some(FS),
+            0x65 => decoded.segment = Some(GS),
+            0xf0 => decoded.has_lock = true,
+            0xf2 | 0xf3 => decoded.repeat = Some(byte),
+            0x40..=0x4f if is_64bit => {
+                decoded.rex = byte;
+                continue;
+            }
+            _ => break byte,
+        }
+        // A REX prefix counts only directly before the opcode.
+        decoded.rex = 0;
+    };
+    decoded.prefix_count = reader.at - 1;
+    decoded.operand_size = match (decoded.rex & 8 != 0, decoded.has_operand_prefix) {
+        (true, _) => 8,
+        (false, true) => 2,
+        (false, false) => 4,
+    };
+    let is_vex =
+        matches!(opcode, 0xc4 | 0xc5) && (is_64bit || bytes.get(reader.at).is_some_and(|modrm| modrm >> 6 == 3));
+    if is_vex {
+        decoded.read_vex(&mut reader, opcode)?;
+        opcode = decoded.opcode;
+    } else if opcode == 0x0f {
+        opcode = reader.byte()?;
+        decoded.map = match opcode {
+            0x38 => OpcodeMap::Map38,
+            0x3a => OpcodeMap::Map3A,
+            _ => OpcodeMap::TwoByte,
+        };
+        if decoded.map != OpcodeMap::TwoByte {
+            opcode = reader.byte()?;
         }
     }
-    None
+    decoded.opcode = opcode;
+    if has_modrm(decoded.map, opcode, is_64bit) {
+        let modrm = reader.byte()?;
+        decoded.modrm = Some(modrm);
+        // Moves from and to control registers and debug registers have only register operands.
+        if !(decoded.map == OpcodeMap::TwoByte && matches!(opcode, 0x20..=0x23)) {
+            decoded.read_memory_operand(&mut reader, modrm)?;
+        }
+    }
+    let (first, second) = decoded.immediate_sizes();
+    decoded.immediate = reader.signed(first)?;
+    decoded.second_immediate = reader.signed(second)? as u16;
+    decoded.length = reader.at;
+    Ok(decoded)
 }

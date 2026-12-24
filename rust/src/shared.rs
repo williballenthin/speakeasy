@@ -30,6 +30,11 @@ impl<T: ?Sized> Shared<T> {
         self.0.borrow_mut()
     }
 
+    /// Borrow the value if nothing else borrows it.
+    pub fn try_borrow_mut(&self) -> Option<RefMut<'_, T>> {
+        self.0.try_borrow_mut().ok()
+    }
+
     pub fn downgrade(&self) -> WeakShared<T> {
         WeakShared(Rc::downgrade(&self.0))
     }

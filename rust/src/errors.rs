@@ -1,5 +1,5 @@
 //! The errors of the emulator.
-use crate::common::InvalidAccess;
+use crate::{common::InvalidAccess, windows::guest_callbacks::CallbackError};
 
 /// An error of the emulator. The variants follow the error classes of the Python version.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -39,9 +39,16 @@ pub enum EmuError {
     /// The emulator accessed guest memory that is not mapped. `size` is the size of the whole access.
     #[error("{}", describe_memory_error(.access))]
     Memory { access: InvalidAccess, address: u64, size: u64 },
+    #[error("Invalid instruction (UC_ERR_INSN_INVALID)")]
+    InvalidInstruction,
+    #[error("Is a directory: {0}")]
+    IsADirectory(String),
     /// A value is not valid, where the Python version raises `ValueError` or a similar built-in exception.
     #[error("{0}")]
     Value(String),
+    /// An API handler or an exception handler failed, and the run ends.
+    #[error("{0}")]
+    Callback(Box<CallbackError>),
 }
 
 fn describe_memory_error(access: &InvalidAccess) -> &'static str {

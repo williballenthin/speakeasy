@@ -1,0 +1,914 @@
+//! The part of the emulator that is only for user mode processes.
+use std::time::Instant;
+
+use crate::{
+    artifacts::get_sha256,
+    bail,
+    common::InvalidAccess,
+    errors::{EmuError, Result},
+    memmgr::{MapOptions, MemMap},
+    profiler::{InputMetadata, Run},
+    pyutil::{ntpath, posixpath, subprocess::list2cmdline},
+    report::{ErrorInfo, ErrorType, FileType, LoadedModule, MemoryRegion, RunType},
+    shared::Shared,
+    windows::{
+        common::{MACHINE_BASE, PeParser, THISCALL_MEMBER},
+        loaders::{DLL_PROCESS_ATTACH, ExportEntry, ImageSource, PeLoader, RuntimeModule, ShellcodeLoader, get_prot_string},
+        objman::{Device, Process, ProcessOptions, Thread},
+        winemu::{WindowsEmulator, get_export_aliases, get_report_arch},
+    },
+    winenv::{
+        api::usermode::{kernel32::PROCESSOR_COUNT, shell32::split_command_line},
+        arch::{self, ARCH_X86, CALL_CONV_STDCALL},
+        codepage::{encode_ansi, encode_utf16},
+        defs::windows::windows as windefs,
+    },
+};
+
+/// The base of the placeholder arguments of a run.
+const ARGS_BASE: u64 = 0x4142_0000;
+
+/// The state of the emulator that only user mode uses.
+#[derive(Default)]
+pub struct Win32State {
+    pub argv: Vec<String>,
+    /// The image of the process in which a DLL or shellcode input runs.
+    pub container_image: Option<Shared<RuntimeModule>>,
+    pub(super) file_name: String,
+    pub(super) mod_name: String,
+}
+
+/// Get whether an export run gets arguments of its own: a ServiceMain, or `this` for an x86 member.
+fn has_export_args(module: &RuntimeModule, export: &ExportEntry) -> bool {
+    let name = export.name.as_deref().unwrap_or("");
+    name.starts_with("ServiceMain") || (module.arch == ARCH_X86 && THISCALL_MEMBER.is_match(name))
+}
+
+/// Get the character width of the arguments of a ServiceMain from the suffix of its name.
+fn get_service_main_char_width(export_name: &str) -> usize {
+    if export_name.ends_with('A') { 1 } else { 2 }
+}
+
+impl WindowsEmulator {
+    /// Get the command line of the current process, or an empty string if there is no process.
+    pub fn get_command_line(&self) -> String {
+        self.get_current_process().map(|process| process.borrow().cmdline.clone()).unwrap_or_default()
+    }
+
+    /// Get the `argv` of the current process, split from its command line.
+    pub fn get_argv(&self) -> Vec<String> {
+        let command_line = self.get_command_line();
+        if command_line.is_empty() { Vec::new() } else { split_command_line(&command_line) }
+    }
+
+    /// Point the CRT command line globals, such as msvcrt `_acmdln`, at the command line of the current process.
+    ///
+    /// The globals initialize with the machine, before a process exists, and all processes share one CRT image.
+    fn init_crt_command_line(&mut self) -> Result<()> {
+        for entry in self.api_registry.data_entries.clone() {
+            let is_command_line = {
+                let entry = entry.borrow();
+                entry.initialized && ["_acmdln", "_wcmdln"].contains(&&*entry.name())
+            };
+            if is_command_line {
+                entry.borrow_mut().initialized = false;
+                self.initialize_api_data(&entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Get the command line of the process in which the input runs.
+    ///
+    /// `process.command_line` wins over `configured`, the command line of the container entry. Without either, the command
+    /// line is the quoted image path followed by `argv`.
+    fn get_main_command_line(&self, path: &str, configured: Option<&str>) -> String {
+        if let Some(command_line) = self.config.process.command_line.as_deref().or(configured) {
+            return command_line.to_owned();
+        }
+        let args = list2cmdline(&self.win32.argv);
+        match (path.is_empty(), args.is_empty()) {
+            (true, _) => args,
+            (false, true) => format!("\"{path}\""),
+            (false, false) => format!("\"{path}\" {args}"),
+        }
+    }
+
+    /// Write the arguments of a ServiceMain to memory. Return `argc` and the address of `argv`.
+    fn build_service_main_args(&mut self, service_name: &str, char_width: usize) -> Result<(u64, u64)> {
+        let ptr_size = self.ptr_size as u64;
+        let text = format!("{service_name}\0");
+        let name = if char_width == 1 { encode_ansi(&text) } else { encode_utf16(&text) };
+        // The argument and the NULL pointer at the end
+        let pointers_size = 2 * ptr_size;
+        let options =
+            MapOptions { base: Some(ARGS_BASE), tag: Some("emu.service_main_argv"), ..Default::default() };
+        let argv = self.mem_map(pointers_size + name.len() as u64, options)?;
+        self.write_ptr(argv, argv + pointers_size)?;
+        self.mem_write(argv + pointers_size, &name)?;
+        self.write_ptr(argv + ptr_size, 0)?;
+        Ok((1, argv))
+    }
+
+    /// Add a vectored exception handler. If `is_first` is true, the handler goes before the others.
+    pub fn add_vectored_exception_handler(&mut self, is_first: bool, handler: u64) {
+        self.with_veh_handlers(|handlers| {
+            if !handlers.contains(&handler) {
+                handlers.insert(if is_first { 0 } else { handlers.len() }, handler);
+            }
+        });
+    }
+
+    pub fn remove_vectored_exception_handler(&mut self, handler: u64) {
+        self.with_veh_handlers(|handlers| {
+            if let Some(index) = handlers.iter().position(|other| *other == handler) {
+                handlers.remove(index);
+            }
+        });
+    }
+
+    /// Add the processes of the config to the process list.
+    ///
+    /// Skip the entry with `is_main_exe`: the main process is the container process or the process of the input EXE.
+    fn init_win32_processes(&mut self) -> Result<()> {
+        let config = self.config.clone();
+        for entry in config.processes.iter().filter(|entry| entry.is_main_exe != Some(true)) {
+            // The fixed PEB address is for the main process, which the emulator creates later
+            let options = ProcessOptions {
+                name: &entry.name,
+                path: &entry.path,
+                base: entry.base_addr,
+                cmdline: entry.command_line.as_deref().unwrap_or(""),
+                session: entry.session.unwrap_or(0) as u32,
+                fixed_peb: false,
+                ..Default::default()
+            };
+            let process = Process::new(self, options)?;
+            self.om.add_object(process.clone().into());
+            if let Some(pid) = entry.pid {
+                process.borrow_mut().id = pid as u32;
+            }
+            self.processes.push(process);
+        }
+        Ok(())
+    }
+
+    /// Load the input image. `pe` is the PE that the caller parsed from `path` or `data`.
+    pub fn load_module(
+        &mut self,
+        pe: &mut PeParser,
+        path: Option<&str>,
+        data: Option<Vec<u8>>,
+        filename: Option<&str>,
+    ) -> Result<Shared<RuntimeModule>> {
+        if self.is_kernel_mode {
+            return self.load_kernel_module(pe, path, data, filename);
+        }
+        let data = data.filter(|data| !data.is_empty());
+        self.init_name(path, data.as_deref(), filename);
+        let data = match data {
+            Some(data) => data,
+            None => read_host_file(path)?,
+        };
+
+        let mut emu_path = self.get_cd();
+        if !emu_path.ends_with('\\') {
+            emu_path.push('\\');
+        }
+        emu_path.push_str(posixpath::basename(&self.win32.file_name));
+        self.fileman.add_existing_file(&emu_path, data.clone());
+
+        self.set_input_metadata(pe)?;
+
+        let mut image = PeLoader::new(path.map(str::to_owned), Some(data), "").make_image(Some(pe))?;
+        image.name = self.win32.mod_name.clone();
+        image.emu_path = emu_path;
+        let module = self.load_image(image, None, true)?;
+        let (sp, return_hook) = (self.get_stack_ptr(), self.return_hook);
+        self.set_func_args(sp, return_hook, &[], CALL_CONV_STDCALL, true)?;
+        let base = module.borrow().base;
+        self.input.borrow_mut().image_base = Some(base);
+        Ok(module)
+    }
+
+    /// Add the runs of a module to the queue: the TLS callbacks, the entry point and the exports.
+    ///
+    /// Return the runs of the TLS callbacks and the entry point.
+    fn prepare_module_for_emulation(
+        &mut self,
+        module: &Shared<RuntimeModule>,
+        entry_point: Option<u64>,
+    ) -> Result<Vec<Shared<Run>>> {
+        let mut startup = Vec::new();
+        let (base, image_size, ep, is_exe, callbacks) = {
+            let module = module.borrow();
+            let callbacks = module.get_tls_callbacks().to_vec();
+            (module.base, module.image_size, module.get_ep(), module.is_exe(), callbacks)
+        };
+        // TLS callbacks run before the entry point of the module.
+        for (index, address) in callbacks.into_iter().enumerate() {
+            if base < address && address - base < image_size {
+                let run = Self::new_run(RunType::TlsCallback, address, vec![base, DLL_PROCESS_ATTACH, 0]);
+                startup.push(Shared::new(Run { name: Some(index.to_string()), ..run }));
+            }
+        }
+
+        let start = entry_point.map_or(ep, |offset| base.wrapping_add(offset));
+        let run = if is_exe {
+            let args: Vec<u64> =
+                (0..4).map(|index| self.mem_alloc(8, &format!("emu.module_arg_{index}"))).collect::<Result<_>>()?;
+            Self::new_run(RunType::ModuleEntry, start, args)
+        } else {
+            let run = Self::new_run(RunType::DllEntry, start, vec![base, DLL_PROCESS_ATTACH, 0]);
+            Run { name: Some("DLL_PROCESS_ATTACH".to_owned()), ..run }
+        };
+        if entry_point.is_some() || is_exe || start != base {
+            startup.push(Shared::new(run));
+        }
+        self.run_queue.extend(startup.iter().cloned());
+
+        if self.config.runs.exports {
+            // The export runs come after the DllMain run in the queue, because an export can depend on the state that DllMain
+            // sets up.
+            self.queue_exports(module)?;
+        }
+        Ok(startup)
+    }
+
+    fn queue_exports(&mut self, module: &Shared<RuntimeModule>) -> Result<()> {
+        let aliases = get_export_aliases(&module.borrow().get_exports());
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let map_arg = |emu: &mut Self, tag: &str| {
+            emu.mem_map(8, MapOptions { base: Some(ARGS_BASE), tag: Some(tag), ..Default::default() })
+        };
+        let args: Vec<u64> =
+            (0..4).map(|index| map_arg(self, &format!("emu.export_arg_{index}"))).collect::<Result<_>>()?;
+        let mut this = None;
+        for exports in aliases {
+            // Run the alias that gets its own arguments, if one does.
+            let export = exports.iter().find(|export| has_export_args(&module.borrow(), export)).unwrap_or(&exports[0]);
+            let name = export.name.as_deref().unwrap_or("");
+            let args = if name.starts_with("ServiceMain") {
+                let (argc, argv) = self.build_service_main_args("IPRIP", get_service_main_char_width(name))?;
+                vec![argc, argv]
+            } else {
+                // Each export gets the same placeholder arguments.
+                args.clone()
+            };
+            let mut run = Self::new_run(RunType::Export, export.address, args);
+            run.name = Some(if name.is_empty() {
+                format!("#{}", export.ordinal)
+            } else {
+                name.to_owned()
+            });
+            if module.borrow().arch == ARCH_X86 && THISCALL_MEMBER.is_match(name) {
+                let this = match this {
+                    Some(this) => this,
+                    None => *this.insert(map_arg(self, "emu.export_this")?),
+                };
+                run.registers.insert(arch::X86_REG_ECX, this);
+            }
+            self.add_run(Shared::new(run));
+        }
+        Ok(())
+    }
+
+    /// Add the runs of a loaded module to the run queue, and run the queue.
+    ///
+    /// With `runs.exports`, the runs include the exports of the module. With `runs.children`, the child processes that the
+    /// module creates run after the module. `entry_point` is the RVA to start at instead of the module entry point.
+    pub fn run_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
+        if self.is_kernel_mode {
+            return self.run_kernel_module(module, entry_point);
+        }
+        self.with_execution_budget(|emu| emu.run_win32_module(module, entry_point))
+    }
+
+    fn run_win32_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
+        let startup = self.prepare_module_for_emulation(module, entry_point)?;
+        let (base, emu_path, stack_commit) = {
+            let module = module.borrow();
+            (module.base, module.emu_path.clone(), module.stack_commit)
+        };
+
+        // The main module gets a new process if there is no container process.
+        let process = match self.get_current_process() {
+            Some(process) => process,
+            None => {
+                let cmdline = self.get_main_command_line(&emu_path, None);
+                let options =
+                    ProcessOptions { path: &emu_path, base, pe: Some(module.clone()), cmdline: &cmdline, ..Default::default() };
+                let process = Process::new(self, options)?;
+                self.processes.push(process.clone());
+                self.set_current_process(&process);
+                self.init_crt_command_line()?;
+                self.om.add_object(process.clone().into());
+                if let Some(map) = self.get_address_map(base) {
+                    map.borrow_mut().process = Some(process.clone());
+                }
+                process
+            }
+        };
+        self.input.borrow_mut().pid = Some(process.borrow().id);
+
+        let thread = self.new_process_thread(&process, stack_commit)?;
+        for run in &startup {
+            run.borrow_mut().thread = Some(thread.clone());
+        }
+        self.alloc_win32_peb(&process)?;
+        let peb = process.borrow().peb.address;
+        self.init_teb(&thread, peb)?;
+        self.start()?;
+
+        if !self.config.runs.children || self.child_processes.is_empty() {
+            return Ok(());
+        }
+        self.run_child_processes(process)
+    }
+
+    /// Create the main thread of `process` and make it the current thread.
+    fn new_process_thread(&mut self, process: &Shared<Process>, stack_commit: u64) -> Result<Shared<Thread>> {
+        let thread = Shared::new(Thread::new(self, self.stack_base, stack_commit)?);
+        thread.borrow_mut().process = Some(process.clone());
+        self.om.add_object(thread.clone().into());
+        process.borrow_mut().threads.push(thread.clone());
+        self.curr_thread = Some(thread.clone());
+        Ok(thread)
+    }
+
+    /// Run the child processes that the guest created, until none is left or the total time ran out.
+    fn run_child_processes(&mut self, main: Shared<Process>) -> Result<()> {
+        let mut not_run = 0;
+        let mut finished = Some(main);
+        while !self.child_processes.is_empty() && !self.is_execution_budget_exhausted() {
+            let child = self.child_processes.remove(0);
+            // The load of a child counts against limits.total_time. Each load maps and protects memory, and this gets slow
+            // when many children ran before.
+            let started = Instant::now();
+            let result = self.load_child_process(&child, &mut finished);
+            let is_exhausted = self.add_execution_time(started.elapsed().as_secs_f64());
+            if !result? {
+                continue;
+            }
+            if is_exhausted {
+                // The load used up the time, so the queued runs of this child do not start.
+                self.cancel_execution_runs(None);
+                not_run = 1;
+                break;
+            }
+            if let Some(thread) = self.get_current_thread() {
+                self.om.add_object(thread.into());
+            }
+            self.start()?;
+            finished = Some(child);
+        }
+
+        not_run += self.child_processes.len();
+        if not_run > 0 {
+            let noun = if not_run == 1 { "process" } else { "processes" };
+            self.profiler.record_error_event(ErrorInfo {
+                context_summary: Some(format!("{not_run} child {noun} did not run")),
+                ..ErrorInfo::new(ErrorType::TotalTimeLimit)
+            });
+        }
+        Ok(())
+    }
+
+    /// Load the image of a child process and queue its runs. Return `false` if the child does not run.
+    fn load_child_process(&mut self, child: &Shared<Process>, finished: &mut Option<Shared<Process>>) -> Result<bool> {
+        let data = child.borrow_mut().pe_data.take().filter(|data| !data.is_empty());
+        let Some(data) = data else {
+            self.skip_child_process(child, "no PE image in the emulated file system");
+            return Ok(false);
+        };
+
+        // All processes share one address space. The process that ran before gives up its image, PEB and heap, so that the
+        // child loads at its preferred base and gets its own PEB and heap. It also closes its handles, so a named object that
+        // only it had open, such as a mutex, is gone when the child looks for it.
+        if let Some(process) = finished.take() {
+            self.free_process_memory(&process)?;
+            self.close_all_handles(&process);
+        }
+
+        let thread = child.borrow().threads[0].clone();
+        self.set_current_process(child);
+        self.curr_thread = Some(thread.clone());
+        self.init_crt_command_line()?;
+
+        let path = child.borrow().path.clone();
+        let image = PeLoader::new(None, Some(data), "").make_image(None).map_err(EmuError::from);
+        let module = image.and_then(|mut image| {
+            image.name = posixpath::splitext(ntpath::basename(&path)).0.to_owned();
+            image.emu_path = path.clone();
+            self.load_image(image, None, false)
+        });
+        let module = match module {
+            Ok(module) => module,
+            Err(error) if error.is_windows_error() || matches!(error, EmuError::Value(_) | EmuError::Input(_)) => {
+                self.skip_child_process(child, &error.to_string());
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+
+        {
+            let mut child = child.borrow_mut();
+            child.base = module.borrow().base;
+            child.pe = Some(module.clone());
+            let mut thread = thread.borrow_mut();
+            thread.stack_base = self.stack_base;
+            thread.stack_commit = module.borrow().stack_commit;
+        }
+        self.alloc_win32_peb(child)?;
+        let dlls: Vec<_> = self.get_peb_modules().into_iter().filter(|module| module.borrow().is_dll()).collect();
+        self.init_peb(&dlls, child)?;
+        for run in self.prepare_module_for_emulation(&module, None)? {
+            run.borrow_mut().thread = Some(thread.clone());
+        }
+        Ok(true)
+    }
+
+    /// Log a warning and add a child_process_skipped error for a child process that does not run.
+    fn skip_child_process(&mut self, child: &Shared<Process>, reason: &str) {
+        let child = child.borrow();
+        log::warn!("skipping child process {}: {reason}", child.path);
+        self.profiler.record_error_event(ErrorInfo {
+            pid: Some(child.id),
+            context_summary: Some(format!("{}: {reason}", child.path)),
+            ..ErrorInfo::new(ErrorType::ChildProcessSkipped)
+        });
+    }
+
+    /// Unmap the image, PEB, loader list and heap blocks of a process that finished.
+    ///
+    /// Memory that API handlers keep a pointer to stays mapped.
+    fn free_process_memory(&mut self, process: &Shared<Process>) -> Result<()> {
+        let pe = process.borrow().pe.clone();
+        if let Some(pe) = pe.filter(|pe| self.modules.contains(pe)) {
+            self.discard_module(&pe)?;
+        }
+        let mut addresses = {
+            let mut process = process.borrow_mut();
+            let mut addresses = vec![process.peb.address, process.peb.object.ProcessParameters];
+            if process.is_peb_active {
+                addresses.push(process.peb_ldr_data.address);
+                addresses.extend(process.ldr_entries.iter().map(|entry| entry.address));
+            }
+            process.is_peb_active = false;
+            process.remove_all_modules_from_peb();
+            addresses
+        };
+        addresses.extend(self.get_mem_maps().iter().filter_map(|map| {
+            let map = map.borrow();
+            (map.process.as_ref() == Some(process) && map.get_tag().starts_with("api.heap")).then_some(map.base)
+        }));
+        addresses.into_iter().try_for_each(|address| self.mem_free(address))
+    }
+
+    fn init_name(&mut self, path: Option<&str>, data: Option<&[u8]>, filename: Option<&str>) {
+        let file_name = match (filename.filter(|name| !name.is_empty()), data) {
+            (Some(filename), _) => ntpath::basename(filename).to_owned(),
+            (None, Some(data)) => {
+                self.win32.mod_name = get_sha256(data);
+                self.win32.file_name = format!("{}.exe", self.win32.mod_name);
+                return;
+            }
+            (None, None) => posixpath::basename(path.unwrap_or("")).to_owned(),
+        };
+        self.win32.mod_name = posixpath::splitext(&file_name).0.to_owned();
+        self.win32.file_name = file_name;
+    }
+
+    /// Load shellcode for the architecture `arch`. Return its address.
+    pub fn load_shellcode(
+        &mut self,
+        path: Option<&str>,
+        arch: u32,
+        data: Option<Vec<u8>>,
+        filename: Option<&str>,
+    ) -> Result<u64> {
+        let filename = filename.filter(|name| !name.is_empty());
+        self.init_name(path, data.as_deref().filter(|data| !data.is_empty()), filename);
+        let data = match data {
+            Some(data) => data,
+            None => read_host_file(path)?,
+        };
+        let hash = get_sha256(&data);
+        let size = data.len() as u64;
+
+        let mut image = ShellcodeLoader::new(data, arch).make_image();
+        image.name = if filename.is_some() { self.win32.mod_name.clone() } else { hash.clone() };
+        let module = self.load_image(image, None, true)?;
+        let address = module.borrow().base;
+        let metadata = InputMetadata {
+            path: path.map(str::to_owned),
+            sha256: Some(hash),
+            size: Some(size),
+            arch: get_report_arch(arch),
+            file_type: Some(FileType::Shellcode),
+            image_base: Some(address),
+            emu_version: self.get_emu_version().to_owned(),
+            os_run: self.get_osver_string(),
+            ..Default::default()
+        };
+        self.add_input_metadata(metadata);
+        Ok(address)
+    }
+
+    /// Add a run for the loaded shellcode at `address` + `offset`, and run the queue.
+    ///
+    /// # Errors
+    /// `Win32`: if no loaded module starts at `address`.
+    pub fn run_shellcode(&mut self, address: u64, stack_commit: u64, offset: u64) -> Result<()> {
+        if address == 0 || !self.modules.iter().any(|module| module.borrow().base == address) {
+            bail!(Win32, "Invalid shellcode address");
+        }
+        let stack_size = self.config.runs.stack_size;
+        let (stack_base, sp) = self.alloc_stack(if stack_size != 0 { stack_size } else { stack_commit })?;
+        self.stack_base = stack_base;
+        self.set_func_args(sp, self.return_hook, &[0x7000], CALL_CONV_STDCALL, true)?;
+
+        let map_arg = |index: u64| {
+            let tag = format!("emu.shellcode_arg_{index}");
+            self.mem_map(1024, MapOptions { base: Some(ARGS_BASE + index), tag: Some(&tag), ..Default::default() })
+        };
+        let args: Vec<u64> = (0..4).map(map_arg).collect::<Result<_>>()?;
+        self.reg_write(arch::X86_REG_ECX, 1024);
+        self.add_run(Shared::new(Self::new_run(RunType::Shellcode, address.wrapping_add(offset), args)));
+
+        // The shellcode gets a new process if there is no container process.
+        let process = match self.get_current_process() {
+            Some(process) => process,
+            None => {
+                let cmdline = self.get_main_command_line("", None);
+                let process = Process::new(self, ProcessOptions { cmdline: &cmdline, ..Default::default() })?;
+                self.processes.push(process.clone());
+                self.set_current_process(&process);
+                self.init_crt_command_line()?;
+                process
+            }
+        };
+        self.input.borrow_mut().pid = Some(process.borrow().id);
+        if let Some(map) = self.get_address_map(address) {
+            map.borrow_mut().process = Some(process.clone());
+        }
+
+        let thread = self.new_process_thread(&process, stack_commit)?;
+        thread.borrow_mut().process = None;
+        self.alloc_win32_peb(&process)?;
+        let peb = process.borrow().peb.address;
+        self.init_teb(&thread, peb)?;
+        self.start()
+    }
+
+    /// Set up the PEB of a process.
+    pub(crate) fn alloc_peb(&mut self, process: &Shared<Process>) -> Result<()> {
+        if self.is_kernel_mode { self.alloc_kernel_peb(process) } else { self.alloc_win32_peb(process) }
+    }
+
+    /// Set up the PEB of a user mode process.
+    ///
+    /// Map the loader data, fill in the version fields and add the modules to the loader lists.
+    fn alloc_win32_peb(&mut self, process: &Shared<Process>) -> Result<()> {
+        if process.borrow().is_peb_active {
+            return Ok(());
+        }
+        let size = process.borrow().peb_ldr_data.sizeof() as u64;
+        let (base, size) = self.get_valid_ranges(size, None, None)?;
+        self.mem_reserve(size, Some(base), None, Some("emu.struct.PEB_LDR_DATA"), 0, false)?;
+        let version = self.config.system.os_ver.clone();
+        {
+            let mut process = process.borrow_mut();
+            process.set_peb_ldr_address(self, base)?;
+            process.is_peb_active = true;
+            let image_base = process.base;
+            let peb = &mut process.peb;
+            peb.object.ImageBaseAddress = image_base;
+            peb.object.OSMajorVersion = version.major.unwrap_or(0) as u32;
+            peb.object.OSMinorVersion = version.minor.unwrap_or(0) as u32;
+            peb.object.OSBuildNumber = version.build.unwrap_or(0) as u16;
+            peb.object.OSPlatformId = windefs::VER_PLATFORM_WIN32_NT;
+            peb.object.NumberOfProcessors = PROCESSOR_COUNT;
+            peb.write_back(self)?;
+        }
+        self.mem_map_reserve(base)?;
+
+        let main = {
+            let process = process.borrow();
+            process.pe.clone().or_else(|| {
+                let is_main = |module: &&Shared<RuntimeModule>| {
+                    let module = module.borrow();
+                    module.base == process.base && module.is_exe()
+                };
+                self.modules.iter().find(is_main).cloned()
+            })
+        };
+        if let Some(main) = main.filter(|main| main.borrow().visible_in_peb) {
+            process.borrow_mut().add_module_to_peb(self, &main)?;
+        }
+        process.borrow_mut().initializing_peb = true;
+        let result = self.ensure_core_dlls_loaded().and_then(|()| {
+            let modules = self.get_ordered_peb_modules(process, true);
+            self.init_peb(&modules, process)
+        });
+        process.borrow_mut().initializing_peb = false;
+        result
+    }
+
+    /// Get the modules of the loader lists of a process: the main image, then the core DLLs, then the other DLLs.
+    fn get_ordered_peb_modules(&self, process: &Shared<Process>, include_defaults: bool) -> Vec<Shared<RuntimeModule>> {
+        const CORE_ORDER: [&str; 3] = ["ntdll", "kernel32", "kernelbase"];
+        let process = process.borrow();
+        let mut exe_modules = Vec::new();
+        let mut core_modules = Vec::new();
+        let mut other_modules = Vec::new();
+        for shared in self.get_peb_modules() {
+            let module = shared.borrow();
+            if module.is_driver() {
+                continue;
+            }
+            if module.is_exe() {
+                if process.pe.as_ref() == Some(&shared) || module.base == process.base {
+                    exe_modules.push(shared.clone());
+                }
+                continue;
+            }
+            let is_default = include_defaults && self.module_loader.shared_peb_modules.contains(&module.base);
+            if !process.peb_modules().contains_key(&module.base) && !is_default {
+                continue;
+            }
+            let mut name = module.name.to_lowercase();
+            if name.is_empty() {
+                name = posixpath::splitext(module.get_base_name()).0.to_lowercase();
+            }
+            match CORE_ORDER.iter().position(|core| *core == name) {
+                Some(order) => core_modules.push((order, shared.clone())),
+                None => other_modules.push(shared.clone()),
+            }
+        }
+        core_modules.sort_by_key(|(order, _)| *order);
+        exe_modules.extend(core_modules.into_iter().map(|(_, module)| module));
+        exe_modules.extend(other_modules);
+        exe_modules
+    }
+
+    /// Get the return address that the code of `run` returns to. A return to it ends the run.
+    ///
+    /// On Windows, BaseThreadInitThunk of kernel32 calls the entry point of an EXE and the start routine of a thread. So these
+    /// runs return to a jump in kernel32 that goes to the return hook. A search down from the return address finds the headers
+    /// of kernel32. The other runs return to the return hook.
+    pub(crate) fn get_run_return_address(&mut self, run: &Shared<Run>) -> Result<u64> {
+        if self.is_kernel_mode || !matches!(run.borrow().r#type, Some(RunType::ModuleEntry | RunType::Thread)) {
+            return Ok(self.return_hook);
+        }
+        if let Some(address) = self.thread_return_addr {
+            return Ok(address);
+        }
+        let Some(kernel32) = self.get_mod_by_name("kernel32") else { return Ok(self.return_hook) };
+        match self.add_api_jump(&kernel32, self.return_hook) {
+            Err(error) if error.is_windows_error() => {
+                log::debug!("thread start routines return to the return hook: {error}");
+                Ok(self.return_hook)
+            }
+            address => {
+                let address = address?;
+                self.thread_return_addr = Some(address);
+                Ok(address)
+            }
+        }
+    }
+
+    fn ensure_core_dlls_loaded(&mut self) -> Result<()> {
+        for dll in ["ntdll", "kernel32", "kernelbase"] {
+            let module = match self.get_mod_by_name(dll) {
+                Some(module) => module,
+                None => self.load_module_by_name(dll, None, None, None, None)?,
+            };
+            let base = module.borrow().base;
+            self.module_loader.shared_peb_modules.insert(base);
+        }
+        Ok(())
+    }
+
+    pub(super) fn init_win32_machine_structures(&mut self) -> Result<()> {
+        self.setup_gdt()?;
+        self.setup_user_shared_data()?;
+        self.peb_addr = if self.is_x64() { self.gs_addr + 0x60 } else { self.fs_addr + 0x30 };
+        self.add_config_symlinks();
+
+        self.init_win32_sys_modules()?;
+        let config = self.config.clone();
+        let user: Vec<_> = config
+            .modules
+            .user
+            .iter()
+            .map(|module| (module.name.clone(), module.base_addr, module.path.clone()))
+            .collect();
+        self.init_module_group(&user, Some(0x6F00_0000))?;
+        self.init_win32_processes()
+    }
+
+    /// Load the system modules of the config, hide them from the PEB and create their devices.
+    fn init_win32_sys_modules(&mut self) -> Result<()> {
+        let config = self.config.clone();
+        let modules = &config.modules.system;
+        let group: Vec<_> =
+            modules.iter().map(|module| (module.name.clone(), module.base_addr, module.path.clone())).collect();
+        self.sys_modules = self.init_module_group(&group, None)?;
+        for module in &self.sys_modules {
+            module.borrow_mut().visible_in_peb = false;
+        }
+        for driver in modules.iter().filter_map(|module| module.driver.as_ref()) {
+            for config in &driver.devices {
+                let device = Shared::new(Device::new(self));
+                self.om.add_object(device.clone().into());
+                device.borrow_mut().name = config.name.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the container image and make its process the current process.
+    ///
+    /// A DLL or shellcode input runs in this process. Call this method before the input image loads.
+    ///
+    /// The container image is the image of the entry in `processes` of the config that has `is_main_exe` set. If the config has
+    /// no such entry, do nothing.
+    ///
+    /// # Errors
+    /// `Windows`: if the container is already loaded. `OutOfMemory`: if, on x86, the container image does not fit below the
+    /// TEB. `Config`: if `argv` and the `command_line` of the entry are both set.
+    pub fn load_container(&mut self) -> Result<Option<Shared<Process>>> {
+        if self.win32.container_image.is_some() {
+            bail!(Windows, "the container is already loaded");
+        }
+        let config = self.config.clone();
+        let Some(entry) = config.processes.iter().find(|entry| entry.is_main_exe == Some(true)) else { return Ok(None) };
+        if !self.win32.argv.is_empty() && entry.command_line.is_some() {
+            bail!(Config, "argv conflicts with the command_line of the is_main_exe process: set only one");
+        }
+
+        // Load the container image in the machine range, so that the input image can use its preferred base.
+        let image = self.allocations_from(MACHINE_BASE, |emu| {
+            emu.init_module_group(&[(entry.name.clone(), MACHINE_BASE, entry.path.clone())], Some(0x6F00_0000))
+        })?;
+        let image = image[0].clone();
+        self.win32.container_image = Some(image.clone());
+        let cmdline = self.get_main_command_line(&entry.path, entry.command_line.as_deref());
+        let base = image.borrow().base;
+        let options = ProcessOptions {
+            name: &entry.name,
+            path: &entry.path,
+            base,
+            cmdline: &cmdline,
+            session: entry.session.unwrap_or(0) as u32,
+            ..Default::default()
+        };
+        let process = Process::new(self, options)?;
+        self.processes.push(process.clone());
+        self.set_current_process(&process);
+        self.init_crt_command_line()?;
+        Ok(Some(process))
+    }
+
+    /// End the current run, because the guest ended its process.
+    ///
+    /// The other runs of the process still run, and they can use the handles of the process. So with `runs.children`,
+    /// `run_module` closes the handles after the last run, before the next child process starts.
+    ///
+    /// # Errors
+    /// `Windows`: if the emulator runs in kernel mode, which has no process to end.
+    pub fn exit_process(&mut self) -> Result<()> {
+        if self.is_kernel_mode {
+            bail!(Windows, "process exit needs user mode");
+        }
+        self.end_run(None, false);
+        Ok(())
+    }
+
+    /// Map the loader data of the current process when the guest reads it. Return whether the access can continue.
+    pub(crate) fn map_loader_data(&mut self, access: InvalidAccess, address: u64) -> Result<bool> {
+        if self.is_kernel_mode || access != InvalidAccess::Read {
+            return Ok(false);
+        }
+        let Some(process) = self.get_current_process() else { return Ok(false) };
+        let (base, size) = {
+            let process = process.borrow();
+            (process.peb_ldr_data.address, process.peb_ldr_data.sizeof() as u64)
+        };
+        if address <= base || address >= base + size {
+            return Ok(false);
+        }
+        self.mem_map_reserve(base)?;
+        let modules = self.get_ordered_peb_modules(&process, false);
+        self.init_peb(&modules, &process)?;
+        Ok(true)
+    }
+
+    /// Find the decoded strings if the config asks for them, then stop the emulation.
+    pub(crate) fn on_emu_complete(&mut self) -> Result<()> {
+        if !std::mem::replace(&mut self.is_emu_complete, true) && self.config.memory.strings {
+            let (ansi, unicode) = self.get_mem_strings()?;
+            let get_new = |strings: Vec<(usize, String)>, known: &[String]| {
+                let known: std::collections::HashSet<&String> = known.iter().collect();
+                let strings = strings.into_iter().map(|(_, string)| string);
+                let new: indexmap::IndexSet<String> = strings.filter(|string| !known.contains(string)).collect();
+                new.into_iter().collect::<Vec<_>>()
+            };
+            self.profiler.decoded_strings.ansi = get_new(ansi, &self.profiler.strings.ansi);
+            self.profiler.decoded_strings.unicode = get_new(unicode, &self.profiler.strings.unicode);
+        }
+        self.stop_engine();
+        self.profiler.stop_run_clock();
+        Ok(())
+    }
+
+    /// Record the result of the run: the return value, the exit code of the thread, and the memory layout.
+    pub(super) fn on_win32_run_complete(&mut self) -> Result<()> {
+        let Some(run) = self.curr_run.clone() else { return Ok(()) };
+        let value = self.get_return_val();
+        run.borrow_mut().return_value = Some(value);
+        if let Some(thread) = run.borrow().thread.clone() {
+            thread.borrow_mut().exit_code.get_or_insert(value & 0xFFFF_FFFF);
+        }
+        let mut files = Vec::new();
+        for file in self.get_dropped_files()? {
+            let mut file = file.borrow_mut();
+            files.push((file.path.clone(), file.get_contents()?));
+        }
+        self.profiler.record_dropped_files_event(&mut run.borrow_mut(), files);
+        self.capture_memory_layout(&run);
+        Ok(())
+    }
+
+    /// Get whether the guest owns the data of a memory map, so that the report keeps its contents.
+    ///
+    /// The guest owns its allocations and heaps (`api.*` tags), the regions with no tag that API handlers allocate for it, its
+    /// static TLS data (`emu.tls.*` tags) and the images of the modules that load from a file, such as the input. The emulator
+    /// owns the stub images of the system modules, its other structures and the stacks.
+    fn is_guest_memory(&self, map: &MemMap) -> bool {
+        let tag = map.get_tag();
+        if tag.is_empty() || tag.starts_with("api.") || tag.starts_with("emu.tls.") {
+            return true;
+        }
+        let module = self.get_image_module(map);
+        module.is_some_and(|module| module.borrow().image.source != ImageSource::Synthetic)
+    }
+
+    /// Record the memory layout and the loaded modules in the report of the run.
+    fn capture_memory_layout(&mut self, run: &Shared<Run>) {
+        let config = self.config.clone();
+        let captures_dumps = config.memory.final_contents;
+        let keeps_freed = config.memory.freed_regions;
+        let mut regions = Vec::new();
+        for shared in self.get_mem_maps().to_vec() {
+            let (base, size, is_free, is_guest) = {
+                let map = shared.borrow();
+                (map.base, map.size, map.free, captures_dumps && self.is_guest_memory(&map))
+            };
+            if is_free && !keeps_freed {
+                continue;
+            }
+            let data = if is_guest { self.mem_read(base, size as usize).ok() } else { None };
+            for part in self.get_region_parts(&shared) {
+                let data_ref = data.as_ref().map(|data| {
+                    let start = ((part.base - base) as usize).min(data.len());
+                    let end = start.saturating_add(part.size as usize).min(data.len());
+                    self.profiler.artifact_store.put_bytes(&data[start..end])
+                });
+                regions.push(MemoryRegion {
+                    base: part.base,
+                    size: part.size,
+                    permissions: get_prot_string(part.perms.unwrap_or(0)),
+                    tag: part.tag,
+                    module: part.module,
+                    section: part.section,
+                    freed: keeps_freed.then_some(is_free),
+                    data_ref,
+                });
+            }
+        }
+        let mut run = run.borrow_mut();
+        run.memory_regions.extend(regions);
+        for module in &self.modules {
+            let module = module.borrow();
+            if module.image_size == 0 {
+                continue;
+            }
+            let base_name = module.get_base_name();
+            run.loaded_modules.push(LoadedModule {
+                name: if base_name.is_empty() { module.name.clone() } else { base_name.to_owned() },
+                path: module.emu_path.clone(),
+                base: module.base,
+                size: module.image_size,
+            });
+        }
+    }
+}
+
+fn read_host_file(path: Option<&str>) -> Result<Vec<u8>> {
+    let path = path.unwrap_or("");
+    std::fs::read(path).map_err(|error| EmuError::Input(format!("cannot read {path}: {error}")))
+}

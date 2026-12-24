@@ -31,12 +31,28 @@ sleigh-compile = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
+capstone = { version = "0.14", default-features = false, features = ["arch_x86", "full", "std"] }
 regex = "1"
+sha1 = "0.10"
 sha2 = "0.10"
-flate2 = "1"
+md-5 = "0.10"
+hmac = { version = "0.12", features = ["reset"] }
+digest = "0.10"
+aes = "0.8"
+num-bigint = "0.4"
+num-traits = "0.2"
+unicode-normalization = "0.1"
+# zlib, linked statically: the payloads of a report are the same bytes as from other programs that use zlib
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+libz-sys = { version = "1", default-features = false, features = ["static"] }
+rustc-hash = "2"
 base64 = "0.22"
 serde-xml-rs = "0.8"
 target-lexicon = "0.13"
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 debug = 1

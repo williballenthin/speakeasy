@@ -13,11 +13,14 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use icicle_cpu::{ValueSource, mem::perm};
+use indexmap::IndexMap;
 use pcode::VarNode;
 
 use super::{
-    decode::{self, Decoded, SystemInstruction},
+    system::{DEBUG_EXCEPTION, DIVIDE_ERROR, Progress},
     vm::{Vm, VmExit},
+    softfloat::F80,
+    x87::X87,
 };
 use crate::{
     common::{self, InvalidAccess},
@@ -26,22 +29,12 @@ use crate::{
 
 /// The number of instructions between two checks of the timeout.
 const FUEL_CHUNK: u64 = 1 << 20;
+/// The number of memory accesses that the engine keeps in their order.
+const ORDERED_ACCESSES: usize = 1 << 20;
 
-const CR0: u64 = 0x11;
 const MSR_TSC: u32 = 0x10;
 const MSR_FS_BASE: u32 = 0xC000_0100;
 const MSR_GS_BASE: u32 = 0xC000_0101;
-
-const CS: u8 = 1;
-const SS: u8 = 2;
-const FS: u8 = 4;
-const GS: u8 = 5;
-
-pub const DIVIDE_ERROR: u32 = 0;
-pub const DEBUG_EXCEPTION: u32 = 1;
-const OVERFLOW: u32 = 4;
-const SEGMENT_NOT_PRESENT: u32 = 11;
-const GENERAL_PROTECTION: u32 = 13;
 
 /// Why guest code stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,29 +80,33 @@ pub struct Region {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct DescriptorTable {
-    base: u64,
-    limit: u32,
+pub(super) struct DescriptorTable {
+    pub base: u64,
+    pub limit: u32,
 }
 
 pub struct EmuEngine {
-    vm: Vm,
-    is_64bit: bool,
+    pub(super) vm: Vm,
+    pub(super) is_64bit: bool,
     registers: HashMap<arch::Register, VarNode>,
-    /// The general purpose registers by number, in 1, 2, 4 and 8 byte forms.
-    general: Vec<VarNode>,
+    /// The general purpose registers by number, in their full size.
+    pub(super) general: Vec<VarNode>,
     flags: Vec<(u32, VarNode)>,
-    segments: [VarNode; 6],
-    segment_bases: [VarNode; 2],
-    x87: [VarNode; 8],
-    gdtr: DescriptorTable,
-    idtr: DescriptorTable,
+    pub(super) segments: [VarNode; 6],
+    pub(super) segment_bases: [VarNode; 2],
+    pub(super) x87: X87,
+    pub(super) mxcsr: VarNode,
+    pub(super) xmm: Vec<VarNode>,
+    pub(super) gdtr: DescriptorTable,
+    pub(super) idtr: DescriptorTable,
     msrs: HashMap<u32, u64>,
     tsc_offset: u64,
     exit_event: Option<Arc<AtomicBool>>,
     code_stops: Vec<(u64, u64)>,
     block_stops: Vec<(u64, u64)>,
-    stops_at_accesses: bool,
+    pub(super) stops_at_accesses: bool,
+    /// Whether the trap flag was set at the start of the current instruction.
+    traps: bool,
     remaining: u64,
     deadline: Option<Instant>,
     /// The address of the last `Code` exit, until the instruction there runs.
@@ -118,8 +115,11 @@ pub struct EmuEngine {
     reported_block: Option<u64>,
     /// The instruction that ran before the PC. The caller can change it, for code that the engine does not run.
     pub previous_address: u64,
-    /// The memory accesses of the instructions that this module runs.
+    /// The memory accesses since the last call of `drain_accesses`, without those that the VM still has.
     accesses: Vec<(u64, bool)>,
+    /// The number of accesses for each address, for the accesses before those in `accesses`.
+    access_counts: IndexMap<(u64, bool), u64>,
+    pub(super) progress: Progress,
 }
 
 fn to_native_perms(perms: u32) -> u8 {
@@ -148,38 +148,6 @@ fn from_native_perms(native: u8) -> u32 {
         }
     }
     perms
-}
-
-/// Get EAX, EBX, ECX and EDX of `cpuid`. The values are those of QEMU's Haswell-like model without AVX, and leaf 1
-/// tells that no hypervisor is present.
-fn get_cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
-    let leaf = match leaf {
-        0x0..=0xd | 0x8000_0000..=0x8000_0008 => leaf,
-        _ if leaf & 0xF000_0000 == 0x4000_0000 => return [0; 4],
-        _ => 0xd,
-    };
-    match (leaf, subleaf) {
-        (0x0, _) => [0xd, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
-        (0x1, _) => [0x306c4, 0x800, 0x4ed8_2203, 0x78b_fbfd],
-        (0x2, _) => [0x1, 0, 0, 0x2c_307d],
-        (0x4, 0) => [0x121, 0x1c0_003f, 0x3f, 0x1],
-        (0x4, 1) => [0x122, 0x1c0_003f, 0x3f, 0x1],
-        (0x4, 2) => [0x143, 0x3c0_003f, 0xfff, 0x1],
-        (0x5, _) => [0, 0, 0x3, 0],
-        (0x6, _) => [0x4, 0, 0, 0],
-        (0x7, 0) => [0, 0x389, 0, 0],
-        (0xd, 0) => [0x7, 0x240, 0x340, 0],
-        (0xd, 1) => [0x1, 0, 0, 0],
-        (0xd, 2) => [0x100, 0x240, 0, 0],
-        (0x8000_0000, _) => [0x8000_0008, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
-        (0x8000_0001, _) => [0x306c4, 0, 0x21, 0x2810_0800],
-        (0x8000_0002, _) => [0x6574_6e49, 0x6f43_206c, 0x5020_6572, 0x6563_6f72],
-        (0x8000_0003, _) => [0x726f_7373, 0x6148_2820, 0x6c65_7773, 0x296c],
-        (0x8000_0005, _) => [0x1ff_01ff, 0x1ff_01ff, 0x4002_0140, 0x4002_0140],
-        (0x8000_0006, _) => [0, 0x4200_4200, 0x200_8140, 0],
-        (0x8000_0008, _) => [0x3028, 0, 0, 0],
-        _ => [0; 4],
-    }
 }
 
 /// Read the time stamp counter of the host.
@@ -221,7 +189,6 @@ impl EmuEngine {
             (arch::X86_REG_XMM3, "XMM3"),
             (arch::X86_REG_XMM4, "XMM4"),
             (arch::X86_REG_FPCW, "FPUControlWord"),
-            (arch::X86_REG_FPTAG, "FPUTagWord"),
             (arch::X86_REG_MXCSR, "MXCSR"),
             (arch::X86_REG_ES, "ES"),
             (arch::X86_REG_CS, "CS"),
@@ -286,10 +253,8 @@ impl EmuEngine {
         for (segment, name) in segments.iter_mut().zip(["ES", "CS", "SS", "DS", "FS", "GS"]) {
             *segment = get(name)?;
         }
-        let mut x87 = [VarNode::NONE; 8];
-        for (i, register) in x87.iter_mut().enumerate() {
-            *register = get(&format!("ST{i}"))?;
-        }
+        let xmm = (0..if is_64bit { 16 } else { 8 }).map(|i| get(&format!("XMM{i}"))).collect::<Result<_>>()?;
+        let mxcsr = get("MXCSR")?;
         let segment_bases = [get("FS_OFFSET")?, get("GS_OFFSET")?];
         let mut engine = Self {
             registers,
@@ -297,7 +262,9 @@ impl EmuEngine {
             flags,
             segments,
             segment_bases,
-            x87,
+            x87: vm.x87(),
+            mxcsr,
+            xmm,
             is_64bit,
             gdtr: DescriptorTable::default(),
             idtr: DescriptorTable::default(),
@@ -307,12 +274,15 @@ impl EmuEngine {
             code_stops: Vec::new(),
             block_stops: Vec::new(),
             stops_at_accesses: false,
+            traps: false,
             remaining: 0,
             deadline: None,
             reported_code: None,
             reported_block: None,
             previous_address: 0,
             accesses: Vec::new(),
+            access_counts: IndexMap::new(),
+            progress: Progress::default(),
             vm,
         };
         engine.reset_registers();
@@ -324,22 +294,13 @@ impl EmuEngine {
         for i in 0..self.general.len() {
             self.write_varnode(self.general[i], 0);
         }
-        for register in self.x87 {
-            self.write_varnode(register, 0);
+        self.x87.reset(&mut self.vm.cpu);
+        for i in 0..8 {
+            self.x87.write_register(&mut self.vm.cpu, i, F80::ZERO);
         }
-        let get = |name: &str| self.vm.cpu.arch.sleigh.get_varnode(name).expect("the register is in the specification");
-        let values = [
-            (get("CR0"), CR0),
-            (get("FPUStatusWord"), 0),
-            (get("FPUControlWord"), 0x37F),
-            (get("FPUTagWord"), 0xFFFF),
-            (get("MXCSR"), 0x1F80),
-        ];
-        for (register, value) in values {
-            self.write_varnode(register, value as u128);
-        }
+        self.write_varnode(self.mxcsr, 0x1F80);
         self.write_flags(2);
-        self.vm.set_pc(0);
+        self.set_pc(0);
     }
 
     /// Set the event that stops the guest when another thread sets it.
@@ -407,20 +368,20 @@ impl EmuEngine {
 
     // Registers
 
-    fn read_varnode(&self, register: VarNode) -> u128 {
+    pub(super) fn read_varnode(&self, register: VarNode) -> u128 {
         self.vm.cpu.read_dynamic(register.into()).zxt()
     }
 
-    fn write_varnode(&mut self, register: VarNode, value: u128) {
+    pub(super) fn write_varnode(&mut self, register: VarNode, value: u128) {
         self.vm.cpu.write_trunc(register, value);
     }
 
-    fn read_flags(&self) -> u64 {
+    pub(super) fn read_flags(&self) -> u64 {
         let bits = self.flags.iter().map(|(bit, register)| (self.read_varnode(*register) as u64) << bit);
         bits.fold(2, |flags, bit| flags | bit)
     }
 
-    fn write_flags(&mut self, value: u64) {
+    pub(super) fn write_flags(&mut self, value: u64) {
         for i in 0..self.flags.len() {
             let (bit, register) = self.flags[i];
             let mask = if bit == 12 { 3 } else { 1 };
@@ -428,29 +389,8 @@ impl EmuEngine {
         }
     }
 
-    fn read_x87_top(&self) -> usize {
-        (self.read_x87_status() >> 11 & 7) as usize
-    }
-
-    fn read_x87_status(&self) -> u64 {
-        let register = self.vm.cpu.arch.sleigh.get_varnode("FPUStatusWord").expect("x86 has the x87 status word");
-        self.read_varnode(register) as u64
-    }
-
-    /// Write the x87 status word. The registers are relative to the top of the stack, so a new top moves them.
-    fn write_x87_status(&mut self, value: u64) {
-        let shift = ((value >> 11 & 7) as usize + 8 - self.read_x87_top()) % 8;
-        let values = self.x87.map(|register| self.read_varnode(register));
-        for i in 0..8 {
-            self.write_varnode(self.x87[i], values[(i + shift) % 8]);
-        }
-        let register = self.vm.cpu.arch.sleigh.get_varnode("FPUStatusWord").expect("x86 has the x87 status word");
-        self.write_varnode(register, value as u128);
-    }
-
-    /// Get the register of the x87 stack that holds physical register `index`.
-    fn get_x87_register(&self, index: u32) -> VarNode {
-        self.x87[(index as usize + 8 - self.read_x87_top()) % 8]
+    pub(super) fn read_x87_top(&self) -> usize {
+        (self.read_varnode(self.x87.status) >> 11 & 7) as usize
     }
 
     /// Read a register of up to 128 bits.
@@ -463,9 +403,10 @@ impl EmuEngine {
         Ok(match register {
             arch::X86_REG_EIP | arch::AMD64_REG_RIP => self.pc() as u128,
             arch::X86_REG_EFLAGS => self.read_flags() as u128,
-            arch::X86_REG_FPSW => self.read_x87_status() as u128,
+            arch::X86_REG_FPSW => self.read_varnode(self.x87.status),
+            arch::X86_REG_FPTAG => self.x87.compute_tags(&self.vm.cpu) as u128,
             arch::X86_REG_FP0..arch::X86_REG_FPCW => {
-                self.read_varnode(self.get_x87_register(register - arch::X86_REG_FP0))
+                self.x87.read_register(&self.vm.cpu, (register - arch::X86_REG_FP0) as usize).0
             }
             arch::X86_REG_GDTR => self.gdtr.base as u128,
             arch::X86_REG_IDTR => self.idtr.base as u128,
@@ -481,9 +422,10 @@ impl EmuEngine {
 
     pub fn reg_write_wide(&mut self, register: arch::Register, value: u128) -> Result<()> {
         self.vm.drop_suspended();
+        self.progress = Progress::default();
         if let arch::X86_REG_FS | arch::X86_REG_GS = register {
-            let index = (register - arch::X86_REG_FS) as usize;
-            let base = self.read_descriptor(value as u16).map_or(0, get_descriptor_base);
+            let index = if register == arch::X86_REG_FS { 0 } else { 1 };
+            let base = self.get_segment_base(value as u16);
             self.write_varnode(self.segment_bases[index], base as u128);
         }
         if let Some(varnode) = self.registers.get(&register) {
@@ -493,9 +435,11 @@ impl EmuEngine {
         match register {
             arch::X86_REG_EIP | arch::AMD64_REG_RIP => self.set_pc(value as u64),
             arch::X86_REG_EFLAGS => self.write_flags(value as u64),
-            arch::X86_REG_FPSW => self.write_x87_status(value as u64),
+            arch::X86_REG_FPSW => self.write_varnode(self.x87.status, value),
+            arch::X86_REG_FPTAG => self.x87.write_tags(&mut self.vm.cpu, value as u16),
             arch::X86_REG_FP0..arch::X86_REG_FPCW => {
-                self.write_varnode(self.get_x87_register(register - arch::X86_REG_FP0), value);
+                let index = (register - arch::X86_REG_FP0) as usize;
+                self.x87.write_register(&mut self.vm.cpu, index, F80(value));
             }
             _ => return Err(anyhow!("Unknown register: {register}")),
         }
@@ -556,7 +500,7 @@ impl EmuEngine {
         self.tsc_offset = self.tsc_offset.wrapping_add(ticks);
     }
 
-    fn read_tsc(&self) -> u64 {
+    pub(super) fn read_tsc(&self) -> u64 {
         read_host_tsc().wrapping_add(self.tsc_offset)
     }
 
@@ -565,6 +509,7 @@ impl EmuEngine {
     }
 
     pub fn set_pc(&mut self, pc: u64) {
+        self.progress = Progress::default();
         self.vm.set_pc(if self.is_64bit { pc } else { pc & 0xFFFF_FFFF });
     }
 
@@ -614,13 +559,36 @@ impl EmuEngine {
         self.vm.last_instruction()
     }
 
-    /// Hand the address of each memory access since the last call to `consume`, with whether it is a write and the
-    /// number of accesses.
-    pub fn drain_accesses(&mut self, mut consume: impl FnMut(u64, bool, u32)) {
+    /// Hand the addresses of the memory accesses since the last call to `consume`, with whether it is a write and the
+    /// number of accesses. The addresses come in the order of the accesses, but if there are more than
+    /// `ORDERED_ACCESSES`, the older ones come once for each address.
+    pub fn drain_accesses(&mut self, mut consume: impl FnMut(u64, bool, u64)) {
+        self.collect_accesses();
+        for ((address, is_write), count) in self.access_counts.drain(..) {
+            consume(address, is_write, count);
+        }
         for (address, is_write) in self.accesses.drain(..) {
             consume(address, is_write, 1);
         }
-        self.vm.drain_accesses(|access| consume(access.address, access.is_write, access.count));
+    }
+
+    /// Take the memory accesses of the VM.
+    fn collect_accesses(&mut self) {
+        if self.accesses.len() > ORDERED_ACCESSES {
+            for access in self.accesses.drain(..) {
+                *self.access_counts.entry(access).or_insert(0) += 1;
+            }
+        }
+        let accesses = &mut self.accesses;
+        self.vm.drain_accesses(|address, is_write| accesses.push((address, is_write)));
+    }
+
+    /// Record a memory access of an instruction that `system` runs.
+    pub(super) fn record_access(&mut self, address: u64, is_write: bool) {
+        if self.vm.enable_trace {
+            self.collect_accesses();
+            self.accesses.push((address, is_write));
+        }
     }
 
     /// Hand the addresses of instructions, and how often they ran since the last call, to `consume`.
@@ -670,11 +638,16 @@ impl EmuEngine {
 
     /// Run guest code until the next event. Return `None` if the guest can continue.
     fn run_once(&mut self) -> Option<EngineExit> {
+        if self.progress.is_pending {
+            return self.convert_exit(VmExit::System);
+        }
         let pc = self.pc();
         let is_suspended = self.vm.is_suspended();
         if !is_suspended {
             if self.remaining == 0 {
-                return Some(EngineExit::Count);
+                // The processor fetches the next instruction before it counts it.
+                let fault = self.vm.find_fetch_fault(pc).map(|fault| self.convert_exit(fault));
+                return fault.unwrap_or(Some(EngineExit::Count));
             }
             if is_in(&self.code_stops, pc) && self.reported_code != Some(pc) {
                 self.reported_code = Some(pc);
@@ -683,11 +656,13 @@ impl EmuEngine {
         }
         self.reported_code = None;
 
-        let traps = self.vm.trap_flag();
-        self.vm.arm_trap_flag(traps);
+        if !is_suspended {
+            self.traps = self.vm.trap_flag();
+        }
+        self.vm.arm_trap_flag(self.vm.trap_flag());
         let before = self.vm.instruction_count();
         let is_code_stop = is_in(&self.code_stops, pc);
-        let mut exit = if self.stops_at_accesses || traps || is_code_stop || is_suspended && self.has_step_modes() {
+        let mut exit = if self.stops_at_accesses || self.traps || is_code_stop || is_suspended && self.has_step_modes() {
             self.vm.step(self.stops_at_accesses)
         } else {
             self.vm.run(self.remaining.min(FUEL_CHUNK))
@@ -719,7 +694,7 @@ impl EmuEngine {
         } else {
             self.count_instructions(before);
         }
-        self.convert_exit(exit, traps)
+        self.convert_exit(exit)
     }
 
     fn has_step_modes(&self) -> bool {
@@ -736,11 +711,15 @@ impl EmuEngine {
         }
     }
 
-    fn convert_exit(&mut self, exit: VmExit, traps: bool) -> Option<EngineExit> {
+    fn convert_exit(&mut self, exit: VmExit) -> Option<EngineExit> {
         let pc = self.pc();
         Some(match exit {
-            VmExit::Fuel if traps && !self.vm.is_suspended() => EngineExit::Interrupt(DEBUG_EXCEPTION),
-            VmExit::Fuel | VmExit::TraceFull | VmExit::WatchedCode => return None,
+            VmExit::Fuel if self.traps && !self.vm.is_suspended() => EngineExit::Interrupt(DEBUG_EXCEPTION),
+            VmExit::Fuel | VmExit::WatchedCode => return None,
+            VmExit::TraceFull => {
+                self.collect_accesses();
+                return None;
+            }
             VmExit::TrapFlag => return None,
             VmExit::WatchedWrite { address, size } => EngineExit::WatchedWrite { address, size: size as u32 },
             VmExit::BeforeAccess { address, size, is_write, value } => {
@@ -759,7 +738,6 @@ impl EmuEngine {
                 let access = if is_mapped { InvalidAccess::PermExec } else { InvalidAccess::Exec };
                 EngineExit::InvalidMemory { access, address: self.mask_address(address), size: 1, value: 0 }
             }
-            VmExit::InvalidInstruction => EngineExit::InvalidInstruction,
             VmExit::DivideError => EngineExit::Interrupt(DIVIDE_ERROR),
             VmExit::Unsupported(code) => {
                 log::error!("0x{pc:x}: the engine cannot run the instruction (code 0x{code:x})");
@@ -767,337 +745,14 @@ impl EmuEngine {
             }
             VmExit::System => match self.run_system_instruction() {
                 Some(exit) => exit,
-                None if traps => EngineExit::Interrupt(DEBUG_EXCEPTION),
+                None if self.traps => EngineExit::Interrupt(DEBUG_EXCEPTION),
                 None => return None,
             },
         })
     }
 
     /// Without page tables, the processor uses 52 bits of an address.
-    fn mask_address(&self, address: u64) -> u64 {
+    pub(super) fn mask_address(&self, address: u64) -> u64 {
         if self.is_64bit { address & 0xF_FFFF_FFFF_FFFF } else { address }
     }
-
-    // Instructions that need the operating environment
-
-    /// Move the PC after the instruction at the PC.
-    pub fn skip_instruction(&mut self) {
-        let next = self.vm.next_pc();
-        self.set_pc(next);
-    }
-
-    /// Give the value of an `in` instruction to the guest, and move the PC after the instruction.
-    pub fn finish_in(&mut self, value: u32, size: u32) {
-        let mut bytes = [0; 16];
-        self.vm.peek(self.pc(), &mut bytes);
-        if let Some((_, decoded)) = decode::decode(&bytes, self.is_64bit)
-            && decoded.is_string
-        {
-            let address = self.read_index_register(7, &decoded);
-            if let Err(exit) = self.guest_write(address, &value.to_le_bytes()[..size as usize]) {
-                log::debug!("0x{:x}: a string input failed: {exit:?}", self.pc());
-            }
-            self.advance_string_instruction(7, size, &decoded);
-            return;
-        }
-        let register = self.general[0];
-        match size {
-            4 => self.write_varnode(register, value as u128),
-            _ => self.write_varnode(register.truncate(size as u8), value as u128),
-        }
-        self.skip_instruction();
-    }
-
-    /// Move the PC after an `out` instruction.
-    pub fn finish_out(&mut self, size: u32) {
-        let mut bytes = [0; 16];
-        self.vm.peek(self.pc(), &mut bytes);
-        match decode::decode(&bytes, self.is_64bit) {
-            Some((_, decoded)) if decoded.is_string => self.advance_string_instruction(6, size, &decoded),
-            _ => self.skip_instruction(),
-        }
-    }
-
-    fn read_index_register(&self, index: usize, decoded: &Decoded) -> u64 {
-        self.read_varnode(self.general[index].truncate(decoded.address_size)) as u64
-    }
-
-    fn advance_string_instruction(&mut self, index: usize, size: u32, decoded: &Decoded) {
-        let step = if self.read_flags() & 0x400 != 0 { (size as u64).wrapping_neg() } else { size as u64 };
-        let value = self.read_index_register(index, decoded).wrapping_add(step);
-        self.write_general(index, decoded.address_size, value);
-        if decoded.repeat.is_some() {
-            let count = self.read_index_register(1, decoded).wrapping_sub(1);
-            self.write_general(1, decoded.address_size, count);
-            if count != 0 {
-                return;
-            }
-        }
-        self.skip_instruction();
-    }
-
-    fn write_general(&mut self, index: usize, size: u8, value: u64) {
-        let register = self.general[index];
-        match size {
-            4 | 8 => self.write_varnode(register, if size == 4 { value & 0xFFFF_FFFF } else { value } as u128),
-            _ => self.write_varnode(register.truncate(size), value as u128),
-        }
-    }
-
-    fn guest_read(&mut self, address: u64, buffer: &mut [u8]) -> Result<(), EngineExit> {
-        let size = buffer.len() as u32;
-        match self.vm.region_at(address).copied() {
-            Some(region) if region.perms & perm::READ == 0 => {
-                Err(EngineExit::InvalidMemory { access: InvalidAccess::PermRead, address, size, value: 0 })
-            }
-            Some(_) if self.vm.read(address, buffer) => {
-                self.accesses.push((address, false));
-                Ok(())
-            }
-            _ => Err(EngineExit::InvalidMemory { access: InvalidAccess::Read, address, size, value: 0 }),
-        }
-    }
-
-    fn guest_write(&mut self, address: u64, data: &[u8]) -> Result<(), EngineExit> {
-        let size = data.len() as u32;
-        let value = data.iter().rev().fold(0, |value, byte| value << 8 | *byte as u64);
-        match self.vm.region_at(address).copied() {
-            Some(region) if region.perms & perm::WRITE == 0 => {
-                Err(EngineExit::InvalidMemory { access: InvalidAccess::PermWrite, address, size, value })
-            }
-            Some(_) if self.vm.write(address, data) => {
-                self.accesses.push((address, true));
-                Ok(())
-            }
-            _ => Err(EngineExit::InvalidMemory { access: InvalidAccess::Write, address, size, value }),
-        }
-    }
-
-    /// Get the address of the memory operand of the instruction at the PC.
-    fn get_operand_address(&mut self, bytes: &[u8], decoded: &Decoded) -> u64 {
-        let operand = decoded.memory_operand(bytes);
-        let read = |index: Option<u8>| index.map_or(0, |i| self.read_varnode(self.general[i as usize]) as u64);
-        let mut address = (operand.displacement as u64)
-            .wrapping_add(read(operand.base))
-            .wrapping_add(read(operand.index).wrapping_mul(operand.scale as u64));
-        if operand.rip_relative {
-            address = address.wrapping_add(self.vm.next_pc_after(self.pc()));
-        }
-        address &= match decoded.address_size {
-            2 => 0xFFFF,
-            4 => 0xFFFF_FFFF,
-            _ => u64::MAX,
-        };
-        if let Some(segment @ (FS | GS)) = decoded.segment {
-            address = address.wrapping_add(self.read_varnode(self.segment_bases[(segment - FS) as usize]) as u64);
-        }
-        if self.is_64bit { address } else { address & 0xFFFF_FFFF }
-    }
-
-    fn read_descriptor(&mut self, selector: u16) -> Option<u64> {
-        let offset = (selector & !7) as u32;
-        if selector & 4 != 0 || selector & !3 == 0 || offset + 7 > self.gdtr.limit {
-            return None;
-        }
-        let mut bytes = [0; 8];
-        self.vm.read(self.gdtr.base + offset as u64, &mut bytes).then(|| u64::from_le_bytes(bytes))
-    }
-
-    /// Load a segment register, with the checks of the processor for a load at privilege level 0.
-    fn load_segment(&mut self, segment: u8, selector: u16) -> Result<(), EngineExit> {
-        const PRESENT: u64 = 1 << 47;
-        const NOT_SYSTEM: u64 = 1 << 44;
-        const CODE: u64 = 1 << 43;
-        const READABLE_OR_WRITABLE: u64 = 1 << 41;
-
-        let fault = Err(EngineExit::Interrupt(GENERAL_PROTECTION));
-        let mut base = 0;
-        if selector & !3 == 0 {
-            if segment == SS && !(self.is_64bit && selector & 3 == 0) {
-                return fault;
-            }
-        } else {
-            let Some(descriptor) = self.read_descriptor(selector) else { return fault };
-            let is_code = descriptor & CODE != 0;
-            let is_allowed = descriptor & READABLE_OR_WRITABLE != 0;
-            let level = descriptor >> 45 & 3;
-            if descriptor & NOT_SYSTEM == 0 || is_code && !is_allowed {
-                return fault;
-            }
-            if segment == SS && (is_code || !is_allowed || selector & 3 != 0 || level != 0) {
-                return fault;
-            }
-            if segment != SS && !(is_code && descriptor & 1 << 42 != 0) && level < (selector & 3) as u64 {
-                return fault;
-            }
-            if descriptor & PRESENT == 0 {
-                return Err(EngineExit::Interrupt(SEGMENT_NOT_PRESENT));
-            }
-            base = get_descriptor_base(descriptor);
-        }
-        self.write_varnode(self.segments[segment as usize], selector as u128);
-        if segment >= FS {
-            self.write_varnode(self.segment_bases[(segment - FS) as usize], base as u128);
-        }
-        Ok(())
-    }
-
-    /// Run the instruction at the PC. Return `None` if the guest can continue.
-    fn run_system_instruction(&mut self) -> Option<EngineExit> {
-        let mut bytes = [0; 16];
-        self.vm.peek(self.pc(), &mut bytes);
-        let Some((decode::PatchedInstruction::System(instruction), decoded)) = decode::decode(&bytes, self.is_64bit)
-        else {
-            return Some(EngineExit::InvalidInstruction);
-        };
-        match self.try_system_instruction(instruction, &decoded, &bytes) {
-            Ok(()) => {
-                self.skip_instruction();
-                None
-            }
-            Err(exit) => Some(exit),
-        }
-    }
-
-    fn try_system_instruction(
-        &mut self,
-        instruction: SystemInstruction,
-        decoded: &Decoded,
-        bytes: &[u8],
-    ) -> Result<(), EngineExit> {
-        use SystemInstruction::*;
-
-        let low = |engine: &Self, index: usize| engine.read_varnode(engine.general[index]) as u32;
-        let port_number = |engine: &Self, port: Option<u8>| match port {
-            Some(port) => port as u32,
-            None => low(engine, 2) & 0xFFFF,
-        };
-        match instruction {
-            Interrupt(number) => {
-                self.skip_instruction();
-                return Err(EngineExit::Interrupt(number as u32));
-            }
-            Into => {
-                if self.read_flags() & 0x800 != 0 {
-                    self.skip_instruction();
-                    return Err(EngineExit::Interrupt(OVERFLOW));
-                }
-            }
-            Halt => {
-                self.skip_instruction();
-                return Err(EngineExit::Halt);
-            }
-            In(port, size) => return Err(EngineExit::In { port: port_number(self, port), size: size as u32 }),
-            Out(port, size) => {
-                let mut value = low(self, 0) & u32::MAX >> (32 - size as u32 * 8);
-                if decoded.is_string {
-                    let mut data = [0; 4];
-                    let address = self.read_index_register(6, decoded);
-                    self.guest_read(address, &mut data[..size as usize])?;
-                    value = u32::from_le_bytes(data);
-                }
-                return Err(EngineExit::Out { port: port_number(self, port), size: size as u32, value });
-            }
-            Syscall => return Err(EngineExit::Syscall),
-            Sysenter => return Err(EngineExit::Sysenter),
-            Undefined => return Err(EngineExit::InvalidInstruction),
-            Cpuid => {
-                let [eax, ebx, ecx, edx] = get_cpuid(low(self, 0), low(self, 1));
-                for (index, value) in [(0, eax), (3, ebx), (1, ecx), (2, edx)] {
-                    self.write_varnode(self.general[index], value as u128);
-                }
-            }
-            Rdtsc | Rdtscp => {
-                let tsc = self.read_tsc();
-                self.write_varnode(self.general[0], (tsc & 0xFFFF_FFFF) as u128);
-                self.write_varnode(self.general[2], (tsc >> 32) as u128);
-                if instruction == Rdtscp {
-                    self.write_varnode(self.general[1], 0);
-                }
-            }
-            ReadMsr => {
-                let value = self.read_msr(low(self, 1));
-                self.write_varnode(self.general[0], (value & 0xFFFF_FFFF) as u128);
-                self.write_varnode(self.general[2], (value >> 32) as u128);
-            }
-            WriteMsr => {
-                let value = (low(self, 2) as u64) << 32 | low(self, 0) as u64;
-                self.write_msr(low(self, 1), value);
-            }
-            MoveToSegment(segment) => {
-                if segment == CS || segment > GS {
-                    return Err(EngineExit::InvalidInstruction);
-                }
-                let selector = if decoded.is_memory() {
-                    let mut data = [0; 2];
-                    let address = self.get_operand_address(bytes, decoded);
-                    self.guest_read(address, &mut data)?;
-                    u16::from_le_bytes(data)
-                } else {
-                    self.read_varnode(self.general[decoded.rm() as usize]) as u16
-                };
-                self.load_segment(segment, selector)?;
-            }
-            PopSegment(segment) => {
-                let size = match decoded.operand_size {
-                    2 => 2,
-                    _ if self.is_64bit => 8,
-                    _ => 4,
-                };
-                let sp = self.read_varnode(self.general[4]) as u64;
-                let mut data = [0; 8];
-                self.guest_read(sp, &mut data[..size])?;
-                self.load_segment(segment, u16::from_le_bytes([data[0], data[1]]))?;
-                self.write_varnode(self.general[4], sp.wrapping_add(size as u64) as u128);
-            }
-            LoadFarPointer(segment) => {
-                if !decoded.is_memory() {
-                    return Err(EngineExit::InvalidInstruction);
-                }
-                let address = self.get_operand_address(bytes, decoded);
-                let size = decoded.operand_size as usize;
-                let mut data = [0; 8];
-                let mut selector = [0; 2];
-                self.guest_read(address, &mut data[..size])?;
-                self.guest_read(address.wrapping_add(size as u64), &mut selector)?;
-                self.load_segment(segment, u16::from_le_bytes(selector))?;
-                let register = (decoded.reg() | (decoded.rex & 4) << 1) as usize;
-                self.write_general(register, decoded.operand_size, u64::from_le_bytes(data));
-            }
-            StoreGdt | StoreIdt => {
-                let table = if instruction == StoreGdt { self.gdtr } else { self.idtr };
-                let address = self.get_operand_address(bytes, decoded);
-                self.guest_write(address, &(table.limit as u16).to_le_bytes())?;
-                let size = if self.is_64bit { 8 } else { 4 };
-                let base = if decoded.operand_size == 2 && !self.is_64bit { table.base & 0xFF_FFFF } else { table.base };
-                self.guest_write(address.wrapping_add(2), &base.to_le_bytes()[..size])?;
-            }
-            LoadGdt | LoadIdt => {
-                let address = self.get_operand_address(bytes, decoded);
-                let mut limit = [0; 2];
-                let mut base = [0; 8];
-                self.guest_read(address, &mut limit)?;
-                self.guest_read(address.wrapping_add(2), &mut base[..if self.is_64bit { 8 } else { 4 }])?;
-                let table = DescriptorTable {
-                    base: u64::from_le_bytes(base),
-                    limit: u16::from_le_bytes(limit) as u32,
-                };
-                *(if instruction == LoadGdt { &mut self.gdtr } else { &mut self.idtr }) = table;
-            }
-            StoreLdt | StoreTask | StoreMachineStatus => {
-                let value = if instruction == StoreMachineStatus { CR0 } else { 0 };
-                if decoded.is_memory() {
-                    let address = self.get_operand_address(bytes, decoded);
-                    self.guest_write(address, &(value as u16).to_le_bytes())?;
-                } else {
-                    self.write_general(decoded.rm() as usize, decoded.operand_size, value);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn get_descriptor_base(descriptor: u64) -> u64 {
-    descriptor >> 16 & 0xFF_FFFF | descriptor >> 56 << 24
 }

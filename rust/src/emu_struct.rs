@@ -29,6 +29,23 @@
 //!     }
 //! }
 //! ```
+//!
+//! `for ptr_size` after the name gives the expressions the pointer size of the instance. `pack(1)` sets the pack of
+//! the struct for all pointer sizes:
+//!
+//! ```ignore
+//! emu_struct! {
+//!     pub struct DEVICE_OBJECT for ptr_size {
+//!         Reserved: Ptr,
+//!         Padding: Array<u8> = if ptr_size == 8 { 8 } else { 0 },
+//!     }
+//!
+//!     pub struct USB_ENDPOINT_DESCRIPTOR pack(1) {
+//!         wMaxPacketSize: u16,
+//!         bInterval: u8,
+//!     }
+//! }
+//! ```
 use std::{fmt::Debug, marker::PhantomData};
 
 /// How a field type is laid out in guest memory.
@@ -229,6 +246,12 @@ pub fn get_default_pack(ptr_size: usize) -> usize {
     if ptr_size == 0 { 1 } else { ptr_size * 2 }
 }
 
+/// Get the name of a C field from its identifier. Names that are keywords are `r#type` and `Self_` in the Rust struct.
+#[doc(hidden)]
+pub fn get_field_name(identifier: &'static str) -> &'static str {
+    if identifier == "Self_" { "Self" } else { identifier.strip_prefix("r#").unwrap_or(identifier) }
+}
+
 /// Overwrite the start of an array field, as an assignment of bytes to a C array does.
 pub fn overwrite(field: &mut [u8], data: &[u8]) {
     field[..data.len()].copy_from_slice(data);
@@ -238,7 +261,7 @@ pub fn overwrite(field: &mut [u8], data: &[u8]) {
 macro_rules! emu_struct {
     ($(
         $(#[$meta:meta])*
-        pub struct $name:ident $(($($param:ident : $param_type:ty),* $(,)?))? {
+        pub struct $name:ident $(($($param:ident : $param_type:ty),* $(,)?))? $(for $size:ident)? $(pack($pack:literal))? {
             $($(#[$field_meta:meta])* $field:ident : $type:ty $(= $length:expr)?),* $(,)?
         }
     )*) => {$(
@@ -255,6 +278,7 @@ macro_rules! emu_struct {
             pub fn new(ptr_size: usize $($(, $param: $param_type)*)?) -> Self {
                 use $crate::emu_struct::Layout;
                 let mut this = Self { ptr_size, $($field: <$type as Layout>::create(ptr_size),)* };
+                $(let $size = ptr_size;)?
                 $($(<$type as Layout>::resize(&mut this.$field, ptr_size, $length);)?)*
                 this
             }
@@ -264,6 +288,10 @@ macro_rules! emu_struct {
                 let mut this = Self::new(ptr_size $($(, $param)*)?);
                 $crate::emu_struct::EmuStruct::cast(&mut this, data);
                 this
+            }
+
+            fn get_pack(ptr_size: usize) -> usize {
+                [$($pack,)? $crate::emu_struct::get_default_pack(ptr_size)][0]
             }
 
             fn get_max_align(ptr_size: usize) -> usize {
@@ -281,27 +309,27 @@ macro_rules! emu_struct {
 
             #[allow(unused_mut, unused_variables)]
             fn fields(&self) -> Vec<$crate::emu_struct::FieldLayout> {
-                use $crate::emu_struct::{Layout, get_default_pack, place_field};
-                let pack = get_default_pack(self.ptr_size);
+                use $crate::emu_struct::{Layout, get_field_name, place_field};
+                let pack = Self::get_pack(self.ptr_size);
                 let (mut end, mut max_align) = (0, 1);
                 vec![$({
                     let size = <$type as Layout>::size(&self.$field, self.ptr_size);
                     let align = <$type as Layout>::align(self.ptr_size);
                     let offset = place_field(&mut end, size, align, pack, &mut max_align);
-                    $crate::emu_struct::FieldLayout { name: stringify!($field), offset, size }
+                    $crate::emu_struct::FieldLayout { name: get_field_name(stringify!($field)), offset, size }
                 }),*]
             }
 
             fn sizeof(&self) -> usize {
-                let align = Self::get_max_align(self.ptr_size).min($crate::emu_struct::get_default_pack(self.ptr_size));
-                self.fields().last().map_or(0, |field| field.offset + field.size).next_multiple_of(align)
+                let align = Self::get_max_align(self.ptr_size).min(Self::get_pack(self.ptr_size));
+                $crate::emu_struct::EmuStruct::fields(self).last().map_or(0, |field| field.offset + field.size).next_multiple_of(align)
             }
 
             #[allow(unused_mut, unused_variables, unused_assignments)]
             fn get_bytes(&self) -> Vec<u8> {
-                use $crate::emu_struct::{EmuStruct, Layout};
-                let mut out = vec![0; self.sizeof()];
-                let mut fields = self.fields().into_iter();
+                use $crate::emu_struct::Layout;
+                let mut out = vec![0; $crate::emu_struct::EmuStruct::sizeof(self)];
+                let mut fields = $crate::emu_struct::EmuStruct::fields(self).into_iter();
                 $(
                     let field = fields.next().expect("each field has a layout");
                     <$type as Layout>::write(
@@ -315,8 +343,8 @@ macro_rules! emu_struct {
 
             #[allow(unused_mut, unused_variables)]
             fn cast(&mut self, data: &[u8]) {
-                use $crate::emu_struct::{EmuStruct, Layout};
-                let mut fields = self.fields().into_iter();
+                use $crate::emu_struct::Layout;
+                let mut fields = $crate::emu_struct::EmuStruct::fields(self).into_iter();
                 $(
                     let field = fields.next().expect("each field has a layout");
                     if let Some(data) = data.get(field.offset..field.offset + field.size) {
@@ -339,7 +367,7 @@ macro_rules! emu_struct {
             }
 
             fn align(ptr_size: usize) -> usize {
-                $name::get_max_align(ptr_size).min($crate::emu_struct::get_default_pack(ptr_size))
+                $name::get_max_align(ptr_size).min($name::get_pack(ptr_size))
             }
 
             fn write(value: &$name, _: usize, out: &mut [u8]) {

@@ -1,0 +1,1 @@
+pub const SEC_E_INVALID_HANDLE: u32 = 0x80090301;

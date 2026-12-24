@@ -7,10 +7,10 @@
 //! #[api_handler("kernel32")]
 //! impl Kernel32 {
 //!     #[apihook("GetTickCount", argc = 0)]
-//!     fn GetTickCount(emu: &mut WindowsEmulator, argv: &mut Args, ctx: &mut ApiContext) -> ApiResult { … }
+//!     fn GetTickCount(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<u32> { … }
 //!
 //!     #[apihook("EnumFontsA", argc = 4)]
-//!     async fn EnumFontsA(co: &mut Coroutine, argv: Args, ctx: ApiContext) -> ApiResult { … }
+//!     async fn EnumFontsA(co: &mut Coroutine, argv: Vec<u64>, ctx: ApiContext) -> Result<u64> { … }
 //!
 //!     #[impdata("_acmdln")]
 //!     fn _acmdln(emu: &mut WindowsEmulator, address: u64) -> Result<u64> { … }
@@ -18,7 +18,7 @@
 //! ```
 //!
 //! `apihook` takes the export name (the name of the function if it is absent), `argc`, `conv` (a `CALL_CONV_*`
-//! constant) and `ordinal`. A function can have more than one `apihook` attribute.
+//! constant) and `ordinal`. A handler returns `Result<T>`, where `T` implements `IntoHandlerResult`.
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
@@ -86,10 +86,16 @@ pub fn api_handler(attribute: TokenStream, item: TokenStream) -> TokenStream {
                 let ordinal = hook.ordinal.map_or(quote!(None), |e| quote!(Some(#e)));
                 let call = if is_coroutine {
                     quote!(crate::winenv::api::api::HandlerFunction::Coroutine(|mut co, argv, ctx| {
-                        Box::pin(async move { #handler::#ident(&mut co, argv, ctx).await })
+                        Box::pin(async move {
+                            let result = #handler::#ident(&mut co, argv, ctx).await?;
+                            Ok(crate::winenv::api::api::IntoHandlerResult::into_handler_result(result))
+                        })
                     }))
                 } else {
-                    quote!(crate::winenv::api::api::HandlerFunction::Direct(#handler::#ident))
+                    quote!(crate::winenv::api::api::HandlerFunction::Direct(|emu, argv, ctx| {
+                        let result = #handler::#ident(emu, argv, ctx)?;
+                        Ok(crate::winenv::api::api::IntoHandlerResult::into_handler_result(result))
+                    }))
                 };
                 functions.push(quote!(crate::winenv::api::api::FunctionHook {
                     name: #name,
@@ -111,7 +117,7 @@ pub fn api_handler(attribute: TokenStream, item: TokenStream) -> TokenStream {
         function.attrs = kept;
     }
     quote! {
-        #[allow(non_snake_case)]
+        #[allow(non_snake_case, clippy::unnecessary_wraps)]
         #block
 
         impl crate::winenv::api::api::ApiHandler for #handler {

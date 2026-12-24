@@ -1,0 +1,777 @@
+//! P-code for the integer instructions whose flags, order of memory accesses, or address computation the SLEIGH
+//! specification does not have right.
+//!
+//! Intel leaves some flags undefined, for example the adjust flag of the logic instructions. These flags get the
+//! values that Unicorn gives them.
+use icicle_cpu::{Cpu, ValueSource};
+use pcode::{BranchHint, Op, Value, VarNode};
+
+use super::{
+    decode::{Decoded, OpcodeMap},
+    emit::{Emitter, Operand, RAX, RBX, RCX, RDI, RDX, RSI, RSP},
+};
+
+/// An instruction whose p-code this module writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegerInstruction {
+    /// `rol`, `ror`, `rcl`, `rcr`, `shl`, `shr` and `sar`.
+    Shift,
+    DoubleShift,
+    BitTest,
+    BitScan,
+    CompareExchange,
+    CompareExchangeWide,
+    Exchange,
+    String,
+    TableLookup,
+    PushAll,
+    PopAll,
+    PushSegment(u8),
+    PushFlags,
+    PopFlags,
+    PopOperand,
+    DecimalAdjust,
+    Enter,
+    MoveFromSegment,
+    AdjustPrivilegeLevel,
+    /// `jmp` and `call` with the target in an operand.
+    IndirectJump,
+    IndirectCall,
+}
+
+impl IntegerInstruction {
+    pub fn from_decoded(decoded: &Decoded) -> Option<Self> {
+        use IntegerInstruction::*;
+
+        if decoded.vex.is_some() {
+            return None;
+        }
+        let is_memory = decoded.is_memory();
+        Some(match (decoded.map, decoded.opcode) {
+            (OpcodeMap::OneByte, opcode) => match opcode {
+                0x06 | 0x0E | 0x16 | 0x1E if !decoded.is_64bit => PushSegment(opcode >> 3),
+                0x27 | 0x2F | 0x37 | 0x3F | 0xD4 | 0xD5 if !decoded.is_64bit => DecimalAdjust,
+                0x60 if !decoded.is_64bit => PushAll,
+                0x61 if !decoded.is_64bit => PopAll,
+                0x63 if !decoded.is_64bit => AdjustPrivilegeLevel,
+                0x86 | 0x87 => Exchange,
+                0x8C => MoveFromSegment,
+                0x8F if decoded.reg() == 0 => PopOperand,
+                0x9C => PushFlags,
+                0x9D => PopFlags,
+                0xA4..=0xA7 | 0xAA..=0xAF => String,
+                0xC0 | 0xC1 | 0xD0..=0xD3 => Shift,
+                0xC8 => Enter,
+                0xD7 => TableLookup,
+                0xFF if decoded.reg() == 2 => IndirectCall,
+                0xFF if decoded.reg() == 4 => IndirectJump,
+                _ => return None,
+            },
+            (OpcodeMap::TwoByte, opcode) => match opcode {
+                0xA0 | 0xA8 => PushSegment(4 + (opcode >> 3 & 1)),
+                0xA3 | 0xAB | 0xB3 | 0xBB => BitTest,
+                0xBA if decoded.reg() >= 4 => BitTest,
+                0xA4 | 0xA5 | 0xAC | 0xAD => DoubleShift,
+                0xB0 | 0xB1 => CompareExchange,
+                0xBC | 0xBD => BitScan,
+                0xC7 if is_memory && decoded.reg() == 1 => CompareExchangeWide,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// Whether the adjust flag is undefined after the instruction, and the SLEIGH specification keeps it.
+fn is_logic(decoded: &Decoded) -> bool {
+    decoded.map == OpcodeMap::OneByte
+        && match decoded.opcode {
+            0x08..=0x0D | 0x20..=0x25 | 0x30..=0x35 | 0x84 | 0x85 | 0xA8 | 0xA9 => true,
+            0x80..=0x83 => matches!(decoded.reg(), 1 | 4 | 6),
+            0xF6 | 0xF7 => decoded.reg() < 2,
+            _ => false,
+        }
+}
+
+/// Get the register with the lower half of the product of a multiplication.
+fn get_product(decoded: &Decoded) -> Option<(u8, u8)> {
+    match (decoded.map, decoded.opcode, decoded.reg()) {
+        (OpcodeMap::OneByte, 0xF6, 4 | 5) => Some((RAX, 1)),
+        (OpcodeMap::OneByte, 0xF7, 4 | 5) => Some((RAX, decoded.operand_size)),
+        (OpcodeMap::OneByte, 0x69 | 0x6B, _) | (OpcodeMap::TwoByte, 0xAF, _) => {
+            Some((decoded.reg_index(), decoded.operand_size))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the instruction is a branch with a distance that sets only the lower 16 bits of the instruction pointer, and
+/// clears the others.
+pub fn is_short_pointer_branch(decoded: &Decoded) -> bool {
+    let is_relative = match decoded.map {
+        OpcodeMap::OneByte => matches!(decoded.opcode, 0x70..=0x7F | 0xE0..=0xE3 | 0xE8 | 0xE9 | 0xEB),
+        OpcodeMap::TwoByte => matches!(decoded.opcode, 0x80..=0x8F),
+        _ => false,
+    };
+    is_relative && !decoded.is_64bit && decoded.operand_size == 2
+}
+
+impl Emitter<'_> {
+    /// Complete the p-code of the SLEIGH specification for an integer instruction.
+    pub fn complete_integer(&mut self) {
+        let flags = self.registers.flags;
+        if is_logic(&self.decoded) {
+            self.copy(flags.adjust, 0_u8);
+        } else if let Some((index, size)) = get_product(&self.decoded) {
+            let product = self.register(index, size);
+            self.set_result_flags(product);
+            self.copy(flags.adjust, 0_u8);
+        } else if is_short_pointer_branch(&self.decoded) {
+            let next = self.address + self.decoded.length as u64;
+            let target = next.wrapping_add(self.decoded.immediate as u64) & 0xFFFF;
+            for op in &mut self.block.instructions {
+                if let (Op::Branch(_), [condition, Value::Const(old, size)]) = (op.op, op.inputs.get())
+                    && old != next
+                {
+                    *op = (op.op, (condition, Value::Const(target, size))).into();
+                }
+            }
+        }
+    }
+
+    pub fn emit_integer(&mut self, instruction: IntegerInstruction, decimal_helper: u16) {
+        match instruction {
+            IntegerInstruction::Shift => self.emit_shift(),
+            IntegerInstruction::DoubleShift => self.emit_double_shift(),
+            IntegerInstruction::BitTest => self.emit_bit_test(),
+            IntegerInstruction::BitScan => self.emit_bit_scan(),
+            IntegerInstruction::CompareExchange => self.emit_compare_exchange(),
+            IntegerInstruction::CompareExchangeWide => self.emit_compare_exchange_wide(),
+            IntegerInstruction::Exchange => self.emit_exchange(),
+            IntegerInstruction::String => self.emit_string(),
+            IntegerInstruction::TableLookup => self.emit_table_lookup(),
+            IntegerInstruction::PushAll => self.emit_push_all(),
+            IntegerInstruction::PopAll => self.emit_pop_all(),
+            IntegerInstruction::PushSegment(segment) => {
+                let value = self.extend(self.registers.segments[segment as usize], self.decoded.stack_size());
+                self.push(value);
+            }
+            IntegerInstruction::PushFlags => self.emit_push_flags(),
+            IntegerInstruction::PopFlags => self.emit_pop_flags(),
+            IntegerInstruction::PopOperand => self.emit_pop_operand(),
+            IntegerInstruction::DecimalAdjust => self.emit_decimal_adjust(decimal_helper),
+            IntegerInstruction::Enter => self.emit_enter(),
+            IntegerInstruction::MoveFromSegment => self.emit_move_from_segment(),
+            IntegerInstruction::AdjustPrivilegeLevel => self.emit_adjust_privilege_level(),
+            IntegerInstruction::IndirectJump => self.emit_indirect_branch(false),
+            IntegerInstruction::IndirectCall => self.emit_indirect_branch(true),
+        }
+    }
+
+    /// Get the size of the operand. The lowest bit of the opcode selects one byte or the operand size.
+    fn width(&self) -> u8 {
+        if self.decoded.opcode & 1 == 0 { 1 } else { self.decoded.operand_size }
+    }
+
+    /// Get the number of bits to shift, the lower bits of the count. If it is in a register, the condition of `select`
+    /// tells if it is not zero.
+    fn shift_count(&mut self, count: Option<u8>, size: u8, divisor: Option<u8>) -> Value {
+        let mask = if size == 8 { 0x3F } else { 0x1F };
+        if let Some(count) = count {
+            let count = count & mask;
+            return divisor.map_or(count, |divisor| count % divisor).into();
+        }
+        let mut count = self.compute(1, Op::IntAnd, self.registers.general[RCX as usize].truncate(1), mask);
+        if let Some(divisor) = divisor {
+            count = self.compute(1, Op::IntRem, count, divisor);
+        }
+        let is_shifted = self.compute(1, Op::IntNotEqual, count, 0_u8);
+        self.set_condition(is_shifted);
+        count.into()
+    }
+
+    /// Give the flags new values if the shift count is not zero.
+    fn set_shift_flags(&mut self, count: Value, values: &[(VarNode, Value)]) {
+        if let Value::Const(count, _) = count {
+            if count != 0 {
+                values.iter().for_each(|(flag, value)| self.copy(*flag, *value));
+            }
+            return;
+        }
+        for (flag, value) in values {
+            let value = self.select(*value, *flag);
+            self.copy(*flag, value);
+        }
+    }
+
+    fn get_bit(&mut self, value: VarNode, bit: impl Into<Value>) -> VarNode {
+        let shifted = self.compute(value.size, Op::IntRight, value, bit);
+        self.compute(1, Op::IntAnd, shifted.truncate(1), 1_u8)
+    }
+
+    /// Set the flags of a shift. `previous` is the operand after a shift by one bit less than `result`.
+    fn finish_shift(&mut self, count: Value, previous: VarNode, result: VarNode, is_left: bool) {
+        let flags = self.registers.flags;
+        let carry = self.get_bit(previous, if is_left { 8 * previous.size - 1 } else { 0 });
+        let changed = self.compute(result.size, Op::IntXor, previous, result);
+        let overflow = self.is_negative(changed);
+        let (zero, sign) = (self.is_zero(result), self.is_negative(result));
+        let parity = self.has_even_parity(result);
+        self.set_shift_flags(
+            count,
+            &[
+                (flags.carry, carry.into()),
+                (flags.overflow, overflow.into()),
+                (flags.adjust, 0_u8.into()),
+                (flags.zero, zero.into()),
+                (flags.sign, sign.into()),
+                (flags.parity, parity.into()),
+            ],
+        );
+    }
+
+    fn subtract_one(&mut self, count: Value) -> Value {
+        match count {
+            Value::Const(count, size) => Value::Const(count.saturating_sub(1), size),
+            _ => {
+                let previous = self.compute(1, Op::IntSub, count, 1_u8);
+                self.compute(1, Op::IntAnd, previous, 0x3F_u8).into()
+            }
+        }
+    }
+
+    fn emit_shift(&mut self) {
+        let size = self.width();
+        let count = match self.decoded.opcode {
+            0xC0 | 0xC1 => Some(self.decoded.immediate as u8),
+            0xD0 | 0xD1 => Some(1),
+            _ => None,
+        };
+        // The rotation of a byte or a word with the carry flag starts again after all bits.
+        let divisor = (matches!(self.decoded.reg(), 2 | 3) && size < 4).then_some(8 * size + 1);
+        let count = self.shift_count(count, size, divisor);
+        let operand = self.operand();
+        let value = self.read(operand, size);
+        match self.decoded.reg() {
+            0 | 1 => return self.emit_rotate(operand, value, count),
+            2 | 3 => return self.emit_rotate_with_carry(operand, value, count),
+            _ => {}
+        }
+        let (op, is_left) = match self.decoded.reg() {
+            5 => (Op::IntRight, false),
+            7 => (Op::IntSignedRight, false),
+            _ => (Op::IntLeft, true),
+        };
+        let wide_size = size.max(4);
+        let wide = if op == Op::IntSignedRight && size < wide_size {
+            self.convert(wide_size, Op::SignExtend, value)
+        } else {
+            self.extend(value, wide_size)
+        };
+        let previous_count = self.subtract_one(count);
+        let previous = self.compute(wide_size, op, wide, previous_count).truncate(size);
+        let result = self.compute(wide_size, op, wide, count).truncate(size);
+        self.write(operand, result);
+        self.finish_shift(count, previous, result, is_left);
+    }
+
+    fn emit_rotate(&mut self, operand: Operand, value: VarNode, count: Value) {
+        let (size, flags) = (value.size, self.registers.flags);
+        let is_left = self.decoded.reg() == 0;
+        let bits = 8 * size;
+        let amount = self.compute(1, Op::IntAnd, count, bits - 1);
+        let opposite = self.compute(1, Op::IntSub, bits, amount);
+        let opposite = self.compute(1, Op::IntAnd, opposite, bits - 1);
+        let (left, right) = if is_left { (amount, opposite) } else { (opposite, amount) };
+        let high = self.compute(size, Op::IntLeft, value, left);
+        let low = self.compute(size, Op::IntRight, value, right);
+        let result = self.compute(size, Op::IntOr, high, low);
+        self.write(operand, result);
+        let top = self.get_bit(result, bits - 1);
+        let (carry, other) = if is_left { (self.get_bit(result, 0_u8), top) } else { (top, self.get_bit(result, bits - 2)) };
+        let overflow = self.compute(1, Op::IntXor, carry, other);
+        self.set_shift_flags(count, &[(flags.carry, carry.into()), (flags.overflow, overflow.into())]);
+    }
+
+    fn emit_rotate_with_carry(&mut self, operand: Operand, value: VarNode, count: Value) {
+        let (size, flags) = (value.size, self.registers.flags);
+        let is_left = self.decoded.reg() == 2;
+        let bits = 8 * size;
+        // The parts on both sides of the carry. The distances are smaller than the size if the count is not zero.
+        let previous = self.subtract_one(count);
+        let rest = self.compute(1, Op::IntSub, bits - 1, previous);
+        let rest = self.compute(1, Op::IntAnd, rest, 0x3F_u8);
+        let (near, far) = if is_left { (Op::IntLeft, Op::IntRight) } else { (Op::IntRight, Op::IntLeft) };
+        let shifted = self.compute(size, near, value, previous);
+        let carry_index = if is_left { bits - 1 } else { 0 };
+        let new_carry = self.get_bit(shifted, carry_index);
+        let first = self.compute(size, near, shifted, 1_u8);
+        let second = self.compute(size, far, value, 1_u8);
+        let second = self.compute(size, far, second, rest);
+        let carry = self.extend(flags.carry, size);
+        let carry = self.compute(size, Op::IntLeft, carry, if is_left { previous } else { rest.into() });
+        let result = self.compute(size, Op::IntOr, first, second);
+        let result = self.compute(size, Op::IntOr, result, carry);
+        let result = match count {
+            Value::Const(0, _) => value,
+            Value::Const(..) => result,
+            Value::Var(_) => self.select(result, value),
+        };
+        self.write(operand, result);
+        let changed = self.compute(size, Op::IntXor, value, result);
+        let overflow = self.is_negative(changed);
+        self.set_shift_flags(count, &[(flags.carry, new_carry.into()), (flags.overflow, overflow.into())]);
+    }
+
+    fn emit_double_shift(&mut self) {
+        let size = self.decoded.operand_size;
+        let is_left = self.decoded.opcode < 0xA8;
+        let count = (self.decoded.opcode & 1 == 0).then_some(self.decoded.immediate as u8);
+        let count = self.shift_count(count, size, None);
+        let previous_count = self.subtract_one(count);
+        let operand = self.operand();
+        let value = self.read(operand, size);
+        let filler = self.register(self.decoded.reg_index(), size);
+        let op = if is_left { Op::IntLeft } else { Op::IntRight };
+        let (previous, result) = if size == 8 {
+            let previous = self.compute(8, op, value, previous_count);
+            let first = self.compute(8, op, value, count);
+            let rest = self.compute(1, Op::IntSub, 63_u8, previous_count);
+            let opposite = if is_left { Op::IntRight } else { Op::IntLeft };
+            let second = self.compute(8, opposite, filler, rest);
+            // The other operand has no part in the result if the count is zero. A shift by 64 bits is not possible.
+            let second = match count {
+                Value::Const(0, _) => return self.write(operand, value),
+                Value::Const(..) => second,
+                Value::Var(_) => self.select(second, 0_u64),
+            };
+            (previous, self.compute(8, Op::IntOr, first, second))
+        } else {
+            // The operands are parts of one value of 8 bytes. With 2 bytes, the first operand comes in again after
+            // the second operand.
+            let half = 32_u8;
+            let parts: &[(VarNode, u8)] = match (size, is_left) {
+                (2, _) => &[(value, 0), (filler, 16), (value, 32)],
+                (_, true) => &[(filler, 0), (value, half)],
+                (_, false) => &[(value, 0), (filler, half)],
+            };
+            let mut joined = self.extend(parts[0].0, 8);
+            for (part, position) in &parts[1..] {
+                let part = self.extend(*part, 8);
+                let part = self.compute(8, Op::IntLeft, part, *position);
+                joined = self.compute(8, Op::IntOr, joined, part);
+            }
+            let start = if is_left { half / 8 } else { 0 };
+            let previous = self.compute(8, op, joined, previous_count).slice(start, size);
+            (previous, self.compute(8, op, joined, count).slice(start, size))
+        };
+        self.write(operand, result);
+        self.finish_shift(count, previous, result, is_left);
+    }
+
+    fn emit_bit_test(&mut self) {
+        let size = self.decoded.operand_size;
+        let bits = 8 * size;
+        let has_immediate = self.decoded.opcode == 0xBA;
+        let action = if has_immediate { self.decoded.reg() & 3 } else { self.decoded.opcode >> 3 & 3 };
+        let (bit, operand) = if has_immediate {
+            (Value::from(self.decoded.immediate as u8 & (bits - 1)), self.operand())
+        } else {
+            let index = self.register(self.decoded.reg_index(), size);
+            let bit = self.compute(1, Op::IntAnd, index.truncate(1), bits - 1);
+            let operand = match self.operand() {
+                // The index selects an element before or after the address too.
+                Operand::Memory(address) => {
+                    let shift = size.trailing_zeros() as u8;
+                    let element = self.compute(size, Op::IntSignedRight, index, 3 + shift);
+                    let offset = match address.size() {
+                        wide if wide > size => self.convert(wide, Op::SignExtend, element),
+                        wide => element.truncate(wide),
+                    };
+                    let offset = self.compute(offset.size, Op::IntLeft, offset, shift);
+                    Operand::Memory(self.compute(offset.size, Op::IntAdd, address, offset).into())
+                }
+                operand => operand,
+            };
+            (bit.into(), operand)
+        };
+        let value = self.read(operand, size);
+        let carry = self.get_bit(value, bit);
+        if action != 0 {
+            let mask = self.compute(size, Op::IntLeft, Value::Const(1, size), bit);
+            let result = match action {
+                1 => self.compute(size, Op::IntOr, value, mask),
+                2 => {
+                    let mask = self.convert(size, Op::IntNot, mask);
+                    self.compute(size, Op::IntAnd, value, mask)
+                }
+                _ => self.compute(size, Op::IntXor, value, mask),
+            };
+            self.write(operand, result);
+        }
+        self.copy(self.registers.flags.carry, carry);
+    }
+
+    /// `bsf` and `bsr`, or `tzcnt` and `lzcnt`.
+    fn emit_bit_scan(&mut self) {
+        let (size, flags) = (self.decoded.operand_size, self.registers.flags);
+        let bits = 8 * size as u64;
+        let is_forward = self.decoded.opcode == 0xBC;
+        let is_count = self.decoded.repeat == Some(0xF3);
+        let operand = self.operand();
+        let value = self.read(operand, size);
+        let is_zero = self.is_zero(value);
+        let number = if is_forward {
+            // The bits below the lowest bit that is set.
+            let below = self.compute(size, Op::IntSub, value, Value::Const(1, size));
+            let inverse = self.convert(size, Op::IntNot, value);
+            let mask = self.compute(size, Op::IntAnd, below, inverse);
+            self.convert(size, Op::IntCountOnes, mask)
+        } else {
+            self.convert(size, Op::IntCountLeadingZeroes, value)
+        };
+        for flag in [flags.adjust, flags.overflow] {
+            self.copy(flag, 0_u8);
+        }
+        if is_count {
+            self.copy(flags.carry, is_zero);
+            self.set_result_flags(number);
+            self.copy(flags.parity, 0_u8);
+            return self.set_register(self.decoded.reg_index(), number);
+        }
+        let index = if is_forward {
+            number
+        } else {
+            self.compute(size, Op::IntSub, Value::Const(bits - 1, size), number)
+        };
+        let old = self.register(self.decoded.reg_index(), size);
+        self.set_condition(is_zero);
+        let result = self.select(old, index);
+        self.set_register(self.decoded.reg_index(), result);
+        self.copy(flags.carry, 0_u8);
+        self.set_result_flags(value);
+    }
+
+    fn emit_compare_exchange(&mut self) {
+        let size = self.width();
+        let operand = self.operand();
+        let new = self.read(Operand::Register(self.decoded.reg_index()), size);
+        let accumulator = self.read(Operand::Register(RAX), size);
+        let old = self.read(operand, size);
+        let is_equal = self.compute(1, Op::IntEqual, accumulator, old);
+        self.set_condition(is_equal);
+        let stored = self.select(new, old);
+        // The instruction writes memory also if the values are different.
+        if self.decoded.is_memory() {
+            self.write(operand, stored);
+            self.set_register(RAX, old);
+        } else {
+            self.set_register(RAX, old);
+            self.write(operand, stored);
+        }
+        self.compare(accumulator, old);
+    }
+
+    fn emit_compare_exchange_wide(&mut self) {
+        let half = if self.decoded.operand_size == 8 { 8 } else { 4 };
+        let size = 2 * half;
+        let operand = self.operand();
+        let pair = |emitter: &mut Self, high: u8, low: u8| {
+            let output = emitter.block.alloc_tmp(size);
+            emitter.copy(output.slice(0, half), emitter.register(low, half));
+            emitter.copy(output.slice(half, half), emitter.register(high, half));
+            output
+        };
+        let expected = pair(self, RDX, RAX);
+        let new = pair(self, RCX, RBX);
+        let old = self.read(operand, size);
+        let halves = [0, half].map(|at| self.compute(half, Op::IntXor, expected.slice(at, half), old.slice(at, half)));
+        let difference = self.compute(half, Op::IntOr, halves[0], halves[1]);
+        let is_equal = self.is_zero(difference);
+        self.set_condition(is_equal);
+        let stored = self.block.alloc_tmp(size);
+        for at in [0, half] {
+            let part = self.select(new.slice(at, half), old.slice(at, half));
+            self.copy(stored.slice(at, half), part);
+        }
+        self.write(operand, stored);
+        for (index, at) in [(RAX, 0), (RDX, half)] {
+            let register = self.registers.general[index as usize];
+            let value = self.extend(old.slice(at, half), register.size);
+            let value = self.select(register, value);
+            self.copy(register, value);
+        }
+        self.copy(self.registers.flags.zero, is_equal);
+    }
+
+    fn emit_exchange(&mut self) {
+        let size = self.width();
+        let operand = self.operand();
+        let new = self.read(Operand::Register(self.decoded.reg_index()), size);
+        let old = self.read(operand, size);
+        self.write(operand, new);
+        self.set_register(self.decoded.reg_index(), old);
+    }
+
+    /// Add a value to a register that holds an offset of an address.
+    fn advance(&mut self, index: u8, step: VarNode) {
+        let size = self.decoded.address_size;
+        let sum = self.compute(size, Op::IntAdd, self.register(index, size), step.truncate(size));
+        self.set_register(index, sum);
+    }
+
+    fn emit_string(&mut self) {
+        let size = self.width();
+        let address_size = self.decoded.address_size;
+        let flags = self.registers.flags;
+        let repeat = self.decoded.repeat;
+        let counter = self.registers.general[RCX as usize].truncate(address_size);
+        if repeat.is_some() {
+            let is_done = self.is_zero(counter);
+            self.skip_rest_if(is_done);
+        }
+
+        let source = self.registers.general[RSI as usize].truncate(address_size);
+        let destination = self.registers.general[RDI as usize].truncate(address_size);
+        let source_address = self.linear_address(source.into());
+        // The destination is in ES, and an override does not change it.
+        let destination_address = Operand::Memory(match destination.size {
+            size if size < self.pointer_size() => self.extend(destination, self.pointer_size()).into(),
+            _ => destination.into(),
+        });
+        let accumulator = self.register(RAX, size);
+        let (uses_source, uses_destination, compares) = match self.decoded.opcode & 0xFE {
+            0xA4 => {
+                let value = self.read(Operand::Memory(source_address), size);
+                self.write(destination_address, value);
+                (true, true, false)
+            }
+            0xA6 => {
+                let second = self.read(destination_address, size);
+                let first = self.read(Operand::Memory(source_address), size);
+                self.compare(first, second);
+                (true, true, true)
+            }
+            0xAA => {
+                self.write(destination_address, accumulator);
+                (false, true, false)
+            }
+            0xAC => {
+                let value = self.read(Operand::Memory(source_address), size);
+                self.set_register(RAX, value);
+                (true, false, false)
+            }
+            _ => {
+                let value = self.read(destination_address, size);
+                self.compare(accumulator, value);
+                (false, true, true)
+            }
+        };
+
+        // The step is `size`, or `-size` if the direction flag is set.
+        let direction = self.extend(flags.direction, address_size);
+        let twice = self.compute(address_size, Op::IntMul, direction, Value::Const(2 * size as u64, address_size));
+        let step = self.compute(address_size, Op::IntSub, Value::Const(size as u64, address_size), twice);
+        if uses_source {
+            self.advance(RSI, step);
+        }
+        if uses_destination {
+            self.advance(RDI, step);
+        }
+        let Some(repeat) = repeat else { return };
+        let rest = self.compute(address_size, Op::IntSub, counter, Value::Const(1, address_size));
+        self.set_register(RCX, rest);
+        if compares {
+            let ends = self.compute(1, Op::IntEqual, flags.zero, (repeat == 0xF2) as u8);
+            self.skip_rest_if(ends);
+        }
+        self.repeat();
+    }
+
+    fn emit_table_lookup(&mut self) {
+        let size = self.decoded.address_size;
+        let base = self.registers.general[RBX as usize].truncate(size);
+        let index = self.extend(self.registers.general[RAX as usize].truncate(1), size);
+        let offset = self.compute(size, Op::IntAdd, base, index);
+        let address = self.linear_address(offset.into());
+        let value = self.read(Operand::Memory(address), 1);
+        self.set_register(RAX, value);
+    }
+
+    fn emit_push_all(&mut self) {
+        let size = self.decoded.stack_size();
+        for i in 0..8 {
+            let address = self.stack_address((i as i64 - 8) * size as i64);
+            self.store(address, self.registers.general[7 - i].truncate(size));
+        }
+        self.move_stack_pointer(-8 * size as i64);
+    }
+
+    fn emit_pop_all(&mut self) {
+        let size = self.decoded.stack_size();
+        for i in (0..8).filter(|i| 7 - i != RSP) {
+            let address = self.stack_address(i as i64 * size as i64);
+            let value = self.read(Operand::Memory(address), size);
+            self.set_register(7 - i, value);
+        }
+        self.move_stack_pointer(8 * size as i64);
+    }
+
+    fn emit_push_flags(&mut self) {
+        let size = self.decoded.stack_size();
+        // Bit 1 is always set.
+        let mut value = self.extend(2_u32, 4);
+        for (bit, _, flag) in &self.registers.all_flags {
+            let part = self.extend(*flag, 4);
+            let part = self.compute(4, Op::IntLeft, part, *bit);
+            value = self.compute(4, Op::IntOr, value, part);
+        }
+        let value = if size > 4 { self.extend(value, size) } else { value.truncate(size) };
+        self.push(value);
+    }
+
+    fn emit_pop_flags(&mut self) {
+        let size = self.decoded.stack_size();
+        let address = self.stack_address(0);
+        let value = self.read(Operand::Memory(address), size);
+        for (bit, count, flag) in &self.registers.all_flags {
+            if *bit < 8 * size {
+                let part = self.compute(size, Op::IntRight, value, *bit);
+                self.block.push((*flag, Op::IntAnd, part.truncate(1), (1_u8 << count) - 1));
+            }
+        }
+        self.move_stack_pointer(size as i64);
+    }
+
+    fn emit_pop_operand(&mut self) {
+        let size = self.decoded.stack_size();
+        let stack_address = self.stack_address(0);
+        let value = self.read(Operand::Memory(stack_address), size);
+        if !self.decoded.is_memory() {
+            self.move_stack_pointer(size as i64);
+            return self.set_register(self.decoded.rm(), value);
+        }
+        // An address relative to the stack pointer uses its value after the pop.
+        if let Some(memory) = &mut self.decoded.memory
+            && memory.base == Some(RSP)
+            && self.decoded.address_size > 2
+        {
+            memory.displacement += size as i64;
+        }
+        let operand = self.operand();
+        self.write(operand, value);
+        self.move_stack_pointer(size as i64);
+    }
+
+    fn emit_enter(&mut self) {
+        const RBP: u8 = 5;
+
+        let size = self.decoded.stack_size();
+        let pointer_size = self.pointer_size();
+        let step = size as i64;
+        let level = (self.decoded.second_immediate & 31) as i64;
+        let frame = self.block.alloc_tmp(pointer_size);
+        let address = self.stack_address(-step);
+        self.copy(frame, address);
+        self.store(frame.into(), self.registers.general[RBP as usize].truncate(size));
+        let at = |emitter: &mut Self, base: VarNode, offset: i64| {
+            let offset = emitter.constant(offset as u64, pointer_size).as_u64();
+            emitter.offset(base.into(), offset)
+        };
+        for i in 1..level {
+            let source = at(self, self.registers.general[RBP as usize], -step * i);
+            let value = self.read(Operand::Memory(source), size);
+            let target = at(self, frame, -step * i);
+            self.store(target, value);
+        }
+        if level != 0 {
+            let target = at(self, frame, -step * level);
+            self.store(target, frame.truncate(size));
+        }
+        let stack = at(self, frame, -(self.decoded.immediate as u16 as i64) - step * level);
+        self.copy(self.registers.general[RBP as usize], frame);
+        self.copy(self.registers.general[RSP as usize], stack);
+    }
+
+    fn emit_move_from_segment(&mut self) {
+        let operand = self.operand();
+        let size = if self.decoded.is_memory() { 2 } else { self.decoded.operand_size };
+        let value = self.extend(self.registers.segments[self.decoded.reg() as usize], size);
+        self.write(operand, value);
+    }
+
+    fn emit_adjust_privilege_level(&mut self) {
+        let operand = self.operand();
+        let value = self.read(operand, 2);
+        let source = self.register(self.decoded.reg_index(), 2);
+        let level = self.compute(2, Op::IntAnd, value, 3_u16);
+        let wanted = self.compute(2, Op::IntAnd, source, 3_u16);
+        let is_lower = self.compute(1, Op::IntLess, level, wanted);
+        let base = self.compute(2, Op::IntAnd, value, !3_u16);
+        let adjusted = self.compute(2, Op::IntOr, base, wanted);
+        self.set_condition(is_lower);
+        let result = self.select(adjusted, value);
+        self.write(operand, result);
+        self.copy(self.registers.flags.zero, is_lower);
+    }
+
+    fn emit_indirect_branch(&mut self, is_call: bool) {
+        let size = self.decoded.stack_size();
+        let operand = self.operand();
+        let target = self.read(operand, size);
+        let target = self.extend(target, self.pointer_size());
+        if is_call {
+            let next = self.address + self.decoded.length as u64;
+            self.push(self.constant(next, size));
+        }
+        let hint = if is_call { BranchHint::Call } else { BranchHint::Jump };
+        self.block.push((Op::Branch(hint), (1_u8, target)));
+    }
+
+    fn emit_decimal_adjust(&mut self, helper: u16) {
+        let flags = self.registers.flags;
+        let accumulator = self.registers.general[RAX as usize].truncate(2);
+        let instruction = self.decoded.opcode as u64 | (self.decoded.immediate as u8 as u64) << 8;
+        self.block.push((Op::Arg(0), Value::Const(instruction, 2)));
+        let inputs = self.block.alloc_tmp(4);
+        self.copy(inputs.slice(0, 2), accumulator);
+        self.copy(inputs.slice(2, 1), flags.carry);
+        self.copy(inputs.slice(3, 1), flags.adjust);
+        let output = self.block.alloc_tmp(4);
+        self.block.push((output, Op::PcodeOp(helper), (inputs, 0_u8)));
+        self.copy(accumulator, output.slice(0, 2));
+        self.copy(flags.carry, output.slice(2, 1));
+        self.copy(flags.adjust, output.slice(3, 1));
+        if !matches!(self.decoded.opcode, 0x37 | 0x3F) {
+            self.set_result_flags(accumulator.truncate(1));
+            self.copy(flags.overflow, 0_u8);
+        }
+    }
+}
+
+/// Run `aaa`, `aas`, `aam`, `aad`, `daa` or `das`. The lower half of the input and of the output is AX, then come the
+/// carry flag and the adjust flag. The divisor of `aam` is not zero.
+pub fn adjust_decimal(cpu: &mut Cpu, output: VarNode, inputs: [Value; 2]) {
+    let [opcode, base, ..] = cpu.args[0].to_le_bytes();
+    let [al, ah, carry, adjust] = cpu.read::<u32>(inputs[0]).to_le_bytes();
+    let (carry, adjust) = (carry != 0, adjust != 0);
+    let is_low_digit_wrong = al & 0xF > 9 || adjust;
+    let is_high_digit_wrong = al > 0x99 || carry;
+    let result = match opcode {
+        0x37 if is_low_digit_wrong => {
+            [al.wrapping_add(6) & 0xF, ah.wrapping_add(1 + (al > 0xF9) as u8), 1, 1]
+        }
+        0x3F if is_low_digit_wrong => [al.wrapping_sub(6) & 0xF, ah.wrapping_sub(1 + (al < 6) as u8), 1, 1],
+        0x37 | 0x3F => [al & 0xF, ah, 0, 0],
+        0xD4 => [al % base, al / base, 0, 0],
+        0xD5 => [ah.wrapping_mul(base).wrapping_add(al), 0, 0, 0],
+        opcode => {
+            let correction = if is_low_digit_wrong { 6 } else { 0 } + if is_high_digit_wrong { 0x60 } else { 0 };
+            let is_addition = opcode == 0x27;
+            let borrows = !is_addition && is_low_digit_wrong && al < 6;
+            let al = if is_addition { al.wrapping_add(correction) } else { al.wrapping_sub(correction) };
+            [al, ah, (is_high_digit_wrong || borrows) as u8, is_low_digit_wrong as u8]
+        }
+    };
+    cpu.write_var::<u32>(output, u32::from_le_bytes(result));
+}

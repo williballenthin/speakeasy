@@ -1,0 +1,867 @@
+//! The emulated file system: files, pipes, file mappings and directories.
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use indexmap::IndexMap;
+use sha2::{Digest, Sha256};
+
+use crate::bail;
+use crate::config::{ByteFillConfig, FileEntry, FileEntryFullPath, SpeakeasyConfig};
+use crate::errors::Result;
+use crate::profiler::AccessDetails;
+use crate::profiler_events::EventType;
+use crate::pyutil::fnmatch::fnmatch;
+use crate::pyutil::{BytesIO, SEEK_CUR, SEEK_END, SEEK_SET, ntpath, parse_int, repr_str, shlex};
+use crate::resources::{does_config_file_exist, read_config_file};
+use crate::shared::Shared;
+use crate::windows::objman::{Object, Process};
+use crate::windows::winemu::WindowsEmulator;
+
+const DIRECTORY_ENV_VARS: &[&str] = &[
+    "allusersprofile",
+    "appdata",
+    "commonprogramfiles",
+    "localappdata",
+    "path",
+    "programdata",
+    "programfiles",
+    "public",
+    "systemroot",
+    "temp",
+    "tmp",
+    "userprofile",
+    "windir",
+];
+
+const NULL_DEVICE_PREFIXES: &[&str] = &["\\\\.\\", "\\??\\"];
+
+pub fn is_null_device(path: &str) -> bool {
+    let name = NULL_DEVICE_PREFIXES.iter().find_map(|prefix| path.strip_prefix(prefix)).unwrap_or(path);
+    name.to_lowercase() == "nul"
+}
+
+pub fn get_path_key(path: &str) -> String {
+    ntpath::normpath(path).trim_end_matches('\\').to_lowercase()
+}
+
+/// A view of a file mapping in guest memory.
+#[derive(Clone, Debug)]
+pub struct MapView {
+    pub base: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub protect: u32,
+    pub process: Option<Shared<Process>>,
+}
+
+pub fn get_object_name_key(name: &str) -> String {
+    let name = name.to_lowercase();
+    let mut name = name.split_once("basenamedobjects\\").map_or(name.as_str(), |(_, rest)| rest);
+    for prefix in ["global\\", "local\\"] {
+        name = name.strip_prefix(prefix).unwrap_or(name);
+    }
+    name.to_string()
+}
+
+/// A memory mapped file.
+#[derive(Debug)]
+pub struct FileMap {
+    pub name: Option<String>,
+    pub backed_file: Option<Shared<File>>,
+    /// The views by their base address.
+    pub views: IndexMap<u64, MapView>,
+    pub size: u64,
+    pub prot: u32,
+}
+
+impl FileMap {
+    pub fn new(name: Option<String>, size: u64, prot: u32, backed_file: Option<Shared<File>>) -> Self {
+        Self { name, backed_file, views: IndexMap::new(), size, prot }
+    }
+
+    pub fn add_view(&mut self, base: u64, offset: u64, size: u64, protect: u32) {
+        self.views.insert(base, MapView { base, offset, size, protect, process: None });
+    }
+}
+
+/// The parameters of a named pipe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeInfo {
+    pub name: String,
+    pub mode: u32,
+    pub num_instances: u32,
+    pub out_size: u32,
+    pub in_size: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    /// The NUL device: reads give no data and writes discard the data.
+    NullDevice,
+    Pipe(PipeInfo),
+}
+
+/// An emulated file, pipe or NUL device.
+#[derive(Debug)]
+pub struct File {
+    pub kind: FileKind,
+    pub path: String,
+    /// The contents. None until the first use loads them from the config entry. The duplicates of a file share them.
+    pub data: Option<Shared<BytesIO>>,
+    pub pos: u64,
+    /// The file that this file object duplicates.
+    pub origin: Option<Shared<File>>,
+    pub bytes_written: u64,
+    pub is_dir: bool,
+    /// If true, each write goes to the end of the file.
+    pub append: bool,
+    pub config: Option<FileEntry>,
+}
+
+impl File {
+    pub fn new(path: &str, config: Option<FileEntry>, data: Vec<u8>) -> Self {
+        Self {
+            kind: FileKind::File,
+            path: path.to_string(),
+            data: (!data.is_empty()).then(|| Shared::new(BytesIO::new(data))),
+            pos: 0,
+            origin: None,
+            bytes_written: 0,
+            is_dir: false,
+            append: false,
+            config,
+        }
+    }
+
+    pub fn new_null_device(path: &str) -> Self {
+        Self { kind: FileKind::NullDevice, ..Self::new(path, None, Vec::new()) }
+    }
+
+    pub fn new_pipe(info: PipeInfo, config: Option<FileEntry>) -> Self {
+        let path = info.name.clone();
+        Self { kind: FileKind::Pipe(info), ..Self::new(&path, config, Vec::new()) }
+    }
+
+    pub fn is_pipe(&self) -> bool {
+        matches!(self.kind, FileKind::Pipe(_))
+    }
+
+    pub fn is_null_device(&self) -> bool {
+        self.kind == FileKind::NullDevice
+    }
+
+    /// Get the contents, and load them from the config entry at the first use.
+    ///
+    /// # Errors
+    /// `EmuError::Value` if the config entry gives a host file that is not readable. The other data methods have the
+    /// same error.
+    pub fn get_buffer(&mut self) -> Result<Shared<BytesIO>> {
+        if let Some(data) = &self.data {
+            return Ok(data.clone());
+        }
+        let data = Shared::new(BytesIO::new(self.handle_file_data()?));
+        self.data = Some(data.clone());
+        Ok(data)
+    }
+
+    /// Get a new file object for another handle: it shares the contents and has its own position.
+    pub fn duplicate(file: &Shared<File>) -> Result<Shared<File>> {
+        let mut source = file.borrow_mut();
+        if source.is_null_device() {
+            return Ok(Shared::new(Self::new_null_device(&source.path)));
+        }
+        let data = source.get_buffer()?;
+        let mut new = Self::new(&source.path, source.config.clone(), Vec::new());
+        new.data = Some(data);
+        new.origin = Some(source.origin.clone().unwrap_or_else(|| file.clone()));
+        new.is_dir = source.is_dir;
+        Ok(Shared::new(new))
+    }
+
+    /// Get the SHA-256 of the contents in hex.
+    pub fn get_hash(&mut self) -> Result<String> {
+        let digest = Sha256::digest(self.get_buffer()?.borrow().getvalue());
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    pub fn get_size(&mut self) -> Result<u64> {
+        Ok(self.get_buffer()?.borrow().getvalue().len() as u64)
+    }
+
+    /// Read up to `size` bytes at the file pointer, or all bytes to the end for a negative size.
+    ///
+    /// At the end of the file, `reset_pointer` moves the file pointer to the start before the read.
+    pub fn get_data(&mut self, size: i64, reset_pointer: bool) -> Result<Vec<u8>> {
+        if self.is_null_device() {
+            return Ok(Vec::new());
+        }
+        let buffer = self.get_buffer()?;
+        if self.pos == self.get_size()? {
+            if !reset_pointer {
+                return Ok(Vec::new());
+            }
+            self.pos = 0;
+        }
+        let mut buffer = buffer.borrow_mut();
+        buffer.seek(self.pos as i64, SEEK_SET)?;
+        let data = buffer.read(size);
+        self.pos = buffer.tell();
+        Ok(data)
+    }
+
+    /// Get all the file data and keep the file pointer.
+    pub fn get_contents(&mut self) -> Result<Vec<u8>> {
+        Ok(self.get_buffer()?.borrow().getvalue().to_vec())
+    }
+
+    /// Move the file pointer. `whence` is `SEEK_SET`, `SEEK_CUR` or `SEEK_END`; another value has no effect.
+    ///
+    /// # Errors
+    /// `EmuError::Value` if the new position is negative for `SEEK_SET`, or too large.
+    pub fn seek(&mut self, offset: i64, whence: u32) -> Result<()> {
+        if ![SEEK_CUR, SEEK_SET, SEEK_END].contains(&whence) {
+            return Ok(());
+        }
+        let buffer = self.get_buffer()?;
+        let mut buffer = buffer.borrow_mut();
+        buffer.seek(self.pos as i64, SEEK_SET)?;
+        self.pos = buffer.seek(offset, whence)?;
+        Ok(())
+    }
+
+    pub fn tell(&self) -> u64 {
+        self.pos
+    }
+
+    /// Add data at the end of the file. The file pointer does not move.
+    pub fn add_data(&mut self, data: &[u8]) -> Result<()> {
+        if self.is_null_device() {
+            return Ok(());
+        }
+        let buffer = self.get_buffer()?;
+        let mut buffer = buffer.borrow_mut();
+        buffer.seek(0, SEEK_END)?;
+        buffer.write(data)?;
+        self.count_written(data.len());
+        Ok(())
+    }
+
+    /// Write data at the file pointer, or at the end for an append-only handle.
+    ///
+    /// The file pointer moves past the data.
+    pub fn write_data(&mut self, data: &[u8]) -> Result<()> {
+        if self.is_null_device() {
+            return Ok(());
+        }
+        let buffer = self.get_buffer()?;
+        let mut buffer = buffer.borrow_mut();
+        if self.append {
+            self.pos = buffer.seek(0, SEEK_END)?;
+        }
+        buffer.seek(self.pos as i64, SEEK_SET)?;
+        buffer.write(data)?;
+        self.pos = buffer.tell();
+        self.count_written(data.len());
+        Ok(())
+    }
+
+    fn count_written(&mut self, size: usize) {
+        self.bytes_written += size as u64;
+        if let Some(origin) = &self.origin {
+            origin.borrow_mut().bytes_written += size as u64;
+        }
+    }
+
+    pub fn remove_data(&mut self) -> Result<()> {
+        let buffer = self.get_buffer()?;
+        let mut buffer = buffer.borrow_mut();
+        buffer.seek(0, SEEK_SET)?;
+        buffer.truncate();
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// Get the initial data of the file from its config entry: a host file, a byte fill, or no data.
+    fn handle_file_data(&self) -> Result<Vec<u8>> {
+        let Some(config) = &self.config else { return Ok(Vec::new()) };
+        if let Some(path) = config.path().filter(|path| !path.is_empty()) {
+            return read_config_file(path);
+        }
+        let Some(fill) = config.byte_fill() else { return Ok(Vec::new()) };
+        let byte = u8::try_from(parse_int(&fill.byte, 16)?).unwrap_or_default();
+        let mut data = Vec::new();
+        let size = usize::try_from(fill.size).unwrap_or(usize::MAX);
+        if data.try_reserve_exact(size).is_err() {
+            bail!(Value, "MemoryError");
+        }
+        data.resize(size, byte);
+        Ok(data)
+    }
+}
+
+/// The emulated files, mappings and directories.
+///
+/// The functions that take the emulator open handles in the table of the current process and record the file events.
+#[derive(Debug)]
+pub struct FileManager {
+    /// The file manager never removes a mapping, because a view keeps its mapping after the last handle closes.
+    pub mappings: Vec<Shared<FileMap>>,
+    pub config: Rc<SpeakeasyConfig>,
+    /// The program name in the command line of the config.
+    pub emulated_binname: String,
+    /// When the input is a PE, `load_module` adds it as the first file.
+    pub files: Vec<Shared<File>>,
+    pub deleted_files: Vec<Shared<File>>,
+    pub deleted_paths: HashSet<String>,
+    pub created_dirs: HashSet<String>,
+    pub removed_dirs: HashSet<String>,
+    /// Pipe names are not case sensitive, so the keys are lowercase.
+    pub named_pipes: IndexMap<String, Shared<File>>,
+}
+
+impl FileManager {
+    /// # Errors
+    /// `EmuError::Value` if the command line of the config has no closing quotation or no program name.
+    pub fn new(config: Rc<SpeakeasyConfig>) -> Result<Self> {
+        let cmdline = config.process.command_line.as_deref().unwrap_or_default();
+        let emulated_binname = match shlex::split(cmdline)?.into_iter().next() {
+            Some(name) => name,
+            None if cmdline.is_empty() => String::new(),
+            None => bail!(Value, "list index out of range"),
+        };
+
+        let full_path_entries: Vec<&FileEntryFullPath> = config
+            .filesystem
+            .files
+            .iter()
+            .filter_map(|entry| if let FileEntry::FullPath(entry) = entry { Some(entry) } else { None })
+            .collect();
+        if !full_path_entries.is_empty() {
+            log::info!("Emulated filesystem: {} full_path entries", full_path_entries.len());
+            for entry in full_path_entries {
+                let host_path = entry.path.as_deref().unwrap_or("None");
+                log::debug!("  emu_path={}  host_path={host_path}", entry.emu_path);
+            }
+        }
+
+        Ok(Self {
+            mappings: Vec::new(),
+            config,
+            emulated_binname,
+            files: Vec::new(),
+            deleted_files: Vec::new(),
+            deleted_paths: HashSet::new(),
+            created_dirs: HashSet::new(),
+            removed_dirs: HashSet::new(),
+            named_pipes: IndexMap::new(),
+        })
+    }
+
+    /// Create a mapping of the file of `hfile`, or of no file for NULL or INVALID_HANDLE_VALUE.
+    ///
+    /// Returns None if `hfile` is not an open file handle.
+    pub fn file_create_mapping(
+        emu: &mut WindowsEmulator,
+        hfile: u64,
+        name: Option<String>,
+        size: u64,
+        prot: u32,
+    ) -> Option<u64> {
+        let is_file = hfile != 0 && hfile as u32 != u32::MAX;
+        let file = if is_file { Some(Self::get_file(emu, hfile)?) } else { None };
+        let mapping = Shared::new(FileMap::new(name, size, prot, file));
+        emu.fileman.mappings.push(mapping.clone());
+        Some(emu.new_handle(Object::FileMap(mapping)))
+    }
+
+    /// Get the paths of the configured files, then the paths of the configured modules.
+    pub fn walk_files(&self) -> Vec<&str> {
+        let paths = self.config.filesystem.files.iter().filter_map(|entry| match entry {
+            FileEntry::FullPath(entry) if !entry.emu_path.is_empty() => Some(entry.emu_path.as_str()),
+            _ => None,
+        });
+        paths.chain(self.get_module_paths()).collect()
+    }
+
+    /// Get the paths of the configured user and system modules.
+    pub fn get_module_paths(&self) -> Vec<&str> {
+        let modules = &self.config.modules;
+        let user = modules.user.iter().map(|module| module.path.as_str());
+        let system = modules.system.iter().map(|module| module.path.as_str());
+        user.chain(system).filter(|path| !path.is_empty()).collect()
+    }
+
+    /// Get the immediate children that match a search pattern.
+    ///
+    /// A pattern is for example `C:\*` or `C:\Windows\*.exe`. Each item is a name and whether it is a directory. The
+    /// configured file paths give the directories.
+    pub fn find_matching_entries(&self, search: &str) -> Vec<(String, bool)> {
+        let search_dir = ntpath::dirname(search).to_lowercase();
+        let pattern = ntpath::basename(search).to_lowercase();
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        if pattern.is_empty() {
+            return entries;
+        }
+        let prefix = format!("{}\\", search_dir.trim_end_matches('\\'));
+        for emu_path in self.walk_files() {
+            let emu_path = emu_path.to_lowercase();
+            let Some(remainder) = emu_path.strip_prefix(&prefix) else { continue };
+            let (child, is_dir) = match remainder.split_once('\\') {
+                Some((child, _)) => (child, true),
+                None => (remainder, false),
+            };
+            if !entries.iter().any(|(name, _)| name == child) && fnmatch(child, &pattern) {
+                entries.push((child.to_string(), is_dir));
+            }
+        }
+        entries
+    }
+
+    /// Get the files that the guest wrote completely, also the files that the guest wrote and then deleted.
+    ///
+    /// A deleted file also has the writes of the handles that stay open after the delete.
+    pub fn get_dropped_files(&self) -> Result<Vec<Shared<File>>> {
+        let mut dropped = Vec::new();
+        for file in self.deleted_files.iter().chain(&self.files) {
+            let size = file.borrow_mut().get_size()?;
+            if file.borrow().bytes_written >= size {
+                dropped.push(file.clone());
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Open a new handle to the named file mapping. Returns None when no mapping has the name.
+    pub fn open_mapping(emu: &mut WindowsEmulator, name: &str) -> Option<u64> {
+        let key = get_object_name_key(name);
+        let has_name = |mapping: &&Shared<FileMap>| {
+            let mapping = mapping.borrow();
+            mapping.name.as_deref().is_some_and(|name| !name.is_empty() && get_object_name_key(name) == key)
+        };
+        let mapping = emu.fileman.mappings.iter().find(has_name)?.clone();
+        Some(emu.new_handle(Object::FileMap(mapping)))
+    }
+
+    /// Get the mapping that has a view with the base address.
+    pub fn get_mapping_from_addr(&self, addr: u64) -> Option<Shared<FileMap>> {
+        self.mappings.iter().find(|mapping| mapping.borrow().views.contains_key(&addr)).cloned()
+    }
+
+    /// Get the file of a handle, or None for a pipe or a handle that is not a file.
+    pub fn get_file_from_handle(emu: &WindowsEmulator, handle: u64) -> Option<Shared<File>> {
+        Self::get_file(emu, handle)
+    }
+
+    /// Get the file of an open handle, or None if the handle is not open or refers to a pipe or another object.
+    pub fn get_file(emu: &WindowsEmulator, handle: u64) -> Option<Shared<File>> {
+        match emu.get_handle_object(handle)? {
+            Object::File(file) if !file.borrow().is_pipe() => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Get the pipe of an open handle, or None if the handle is not open or refers to another object.
+    pub fn get_pipe(emu: &WindowsEmulator, handle: u64) -> Option<Shared<File>> {
+        match emu.get_handle_object(handle)? {
+            Object::File(file) if file.borrow().is_pipe() => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Get the file mapping of an open handle, or None if the handle is not open or refers to another object.
+    pub fn get_mapping(emu: &WindowsEmulator, handle: u64) -> Option<Shared<FileMap>> {
+        if let Object::FileMap(mapping) = emu.get_handle_object(handle)? { Some(mapping) } else { None }
+    }
+
+    /// Resolve a relative path against the current directory.
+    pub fn get_full_path(&self, path: &str) -> String {
+        if ntpath::isabs(path) {
+            return path.to_string();
+        }
+        ntpath::normpath(&ntpath::join(&self.config.process.current_dir, path))
+    }
+
+    pub fn get_file_from_path(emu: &WindowsEmulator, path: &str) -> Option<Shared<File>> {
+        let fileman = &emu.fileman;
+        let path = fileman.get_full_path(path);
+        let key = path.to_lowercase();
+        if let Some(file) = fileman.files.iter().find(|file| file.borrow().path.to_lowercase() == key) {
+            return Some(file.clone());
+        }
+        if Self::is_image_alias(emu, &path) { fileman.files.first().cloned() } else { None }
+    }
+
+    /// Test if a full path names the sample by the program name of the command line.
+    ///
+    /// The sample is the first file. The name refers to it only when the sample is the image of the current process, so
+    /// not in a DLL run.
+    pub fn is_image_alias(emu: &WindowsEmulator, path: &str) -> bool {
+        let fileman = &emu.fileman;
+        let Some(sample) = fileman.files.first() else { return false };
+        if fileman.emulated_binname.is_empty()
+            || path.to_lowercase() != fileman.get_full_path(&fileman.emulated_binname).to_lowercase()
+        {
+            return false;
+        }
+        emu.get_current_process().is_some_and(|process| {
+            process.borrow().path.to_lowercase() == sample.borrow().path.to_lowercase()
+        })
+    }
+
+    /// Add a file with its data, for example the input module.
+    pub fn add_existing_file(&mut self, path: &str, data: Vec<u8>) -> Shared<File> {
+        self.add_file(File::new(path, None, data))
+    }
+
+    fn add_file(&mut self, file: File) -> Shared<File> {
+        let file = Shared::new(file);
+        self.files.push(file.clone());
+        file
+    }
+
+    fn forget_file(&mut self, file: &Shared<File>) {
+        if let Some(index) = self.files.iter().position(|other| other == file) {
+            self.files.remove(index);
+        }
+    }
+
+    pub fn create_file(emu: &mut WindowsEmulator, path: &str) -> Shared<File> {
+        if let Some(file) = Self::get_file_from_path(emu, path) {
+            emu.fileman.forget_file(&file);
+        }
+        let key = get_path_key(&emu.fileman.get_full_path(path));
+        emu.fileman.deleted_paths.remove(&key);
+        emu.fileman.add_file(File::new(path, None, Vec::new()))
+    }
+
+    /// Remove a file from the emulation space, and return the removed file.
+    ///
+    /// After the removal, the configuration does not serve the path.
+    pub fn remove_file(emu: &mut WindowsEmulator, path: &str) -> Option<Shared<File>> {
+        let key = get_path_key(&emu.fileman.get_full_path(path));
+        emu.fileman.deleted_paths.insert(key);
+        let file = Self::get_file_from_path(emu, path)?;
+        emu.fileman.forget_file(&file);
+        Some(file)
+    }
+
+    /// Delete a file. Returns false when no file has the path.
+    pub fn delete_file(emu: &mut WindowsEmulator, path: &str) -> Result<bool> {
+        let exists = Self::does_file_exist(emu, path);
+        if let Some(file) = Self::remove_file(emu, path) {
+            // A file that the guest did not write is not a dropped file, and get_size on it can load host data.
+            let is_written = file.borrow().bytes_written > 0;
+            if is_written {
+                emu.fileman.deleted_files.push(file);
+            }
+        }
+        if exists {
+            let path = emu.fileman.get_full_path(path);
+            emu.record_file_event(&path, EventType::FileDelete, AccessDetails::default())?;
+        }
+        Ok(exists)
+    }
+
+    /// Copy the data of a file to a new file, and return the new file. Returns None when the source does not exist.
+    ///
+    /// # Errors
+    /// `EmuError::FileSystem` if the configuration of the source names a host file that does not exist.
+    pub fn copy_file(emu: &mut WindowsEmulator, src: &str, dst: &str) -> Result<Option<Shared<File>>> {
+        let Some(source) = Self::get_file_by_path(emu, src)? else { return Ok(None) };
+        let data = source.borrow_mut().get_contents()?;
+        let path = emu.fileman.get_full_path(dst);
+        let file = Self::create_file(emu, &path);
+        file.borrow_mut().add_data(&data)?;
+        emu.record_file_event(&path, EventType::FileCreate, AccessDetails::default())?;
+        let details = AccessDetails { data: &data, size: Some(data.len() as u64), ..Default::default() };
+        emu.record_file_event(&path, EventType::FileWrite, details)?;
+        Ok(Some(file))
+    }
+
+    /// Copy a file to a new file and remove the source, and return the new file. Returns None when the source does not
+    /// exist.
+    ///
+    /// # Errors
+    /// `EmuError::FileSystem` if the configuration of the source names a host file that does not exist.
+    pub fn move_file(emu: &mut WindowsEmulator, src: &str, dst: &str) -> Result<Option<Shared<File>>> {
+        let file = Self::copy_file(emu, src, dst)?;
+        if file.is_some() {
+            Self::remove_file(emu, src);
+        }
+        Ok(file)
+    }
+
+    /// Record that a download writes a file.
+    ///
+    /// The emulator has no content for the download, so the file manager does not create the file.
+    pub fn record_download(emu: &mut WindowsEmulator, path: &str) -> Result<()> {
+        let path = emu.fileman.get_full_path(path);
+        emu.record_file_event(&path, EventType::FileCreate, AccessDetails::default())?;
+        emu.record_file_event(&path, EventType::FileWrite, AccessDetails::default())
+    }
+
+    /// Read data from the file pointer of a file, and move the file pointer past the data. `buffer` is the address of
+    /// the guest buffer, for the event.
+    pub fn read_file(
+        emu: &mut WindowsEmulator,
+        file: &Shared<File>,
+        size: i64,
+        buffer: u64,
+    ) -> Result<Vec<u8>> {
+        let data = file.borrow_mut().get_data(size, false)?;
+        let path = file.borrow().path.clone();
+        let details =
+            AccessDetails { data: &data, buffer, size: Some(data.len() as u64), ..Default::default() };
+        emu.record_file_event(&path, EventType::FileRead, details)?;
+        Ok(data)
+    }
+
+    /// Write data to a file.
+    ///
+    /// The data goes to the file pointer, or to the end of an append-only handle, and the file pointer moves past the
+    /// data. With `at_end`, the data goes to the end of the file and the file pointer does not move.
+    pub fn write_file(
+        emu: &mut WindowsEmulator,
+        file: &Shared<File>,
+        data: &[u8],
+        buffer: u64,
+        at_end: bool,
+    ) -> Result<()> {
+        if at_end {
+            file.borrow_mut().add_data(data)?;
+        } else {
+            file.borrow_mut().write_data(data)?;
+        }
+        let path = file.borrow().path.clone();
+        let details = AccessDetails { data, buffer, size: Some(data.len() as u64), ..Default::default() };
+        emu.record_file_event(&path, EventType::FileWrite, details)
+    }
+
+    pub fn create_directory(emu: &mut WindowsEmulator, path: &str) -> Result<()> {
+        let path = emu.fileman.get_full_path(path);
+        let key = get_path_key(&path);
+        emu.fileman.removed_dirs.remove(&key);
+        emu.fileman.created_dirs.insert(key);
+        emu.record_file_event(&path, EventType::DirectoryCreate, AccessDetails::default())
+    }
+
+    pub fn remove_directory(emu: &mut WindowsEmulator, path: &str) -> Result<()> {
+        let path = emu.fileman.get_full_path(path);
+        let key = get_path_key(&path);
+        emu.fileman.created_dirs.remove(&key);
+        emu.fileman.removed_dirs.insert(key);
+        emu.record_file_event(&path, EventType::DirectoryDelete, AccessDetails::default())
+    }
+
+    /// Get the config entry that gives the content of a path.
+    pub fn get_emu_file(&self, path: &str) -> Option<FileEntry> {
+        let path = self.get_full_path(path);
+        let key = get_path_key(&path);
+        if self.deleted_paths.contains(&key) {
+            return None;
+        }
+
+        // A full_path entry matches first, then a configured module, then a by_ext entry, then the default entry.
+        let entries = &self.config.filesystem.files;
+        let lower = path.to_lowercase();
+        let matches_path = |entry: &&FileEntry| matches!(entry, FileEntry::FullPath(entry) if fnmatch(&lower, &entry.emu_path.to_lowercase()));
+        if let Some(entry) = entries.iter().find(matches_path) {
+            return Some(entry.clone());
+        }
+
+        // Configured modules exist on disk, without content.
+        if self.get_module_paths().iter().any(|module_path| get_path_key(module_path) == key) {
+            return Some(FileEntry::FullPath(FileEntryFullPath {
+                mode: "full_path".to_string(),
+                emu_path: path,
+                path: None,
+                byte_fill: Some(ByteFillConfig { byte: "0x00".to_string(), size: 0 }),
+            }));
+        }
+
+        let path_ext = ntpath::splitext(&path).1.trim_matches('.').to_lowercase();
+        let matches_ext =
+            |entry: &&FileEntry| matches!(entry, FileEntry::ByExt(entry) if entry.ext == path_ext);
+        let by_ext = if path_ext.is_empty() { None } else { entries.iter().find(matches_ext) };
+        by_ext.or_else(|| entries.iter().find(|entry| matches!(entry, FileEntry::Default(_)))).cloned()
+    }
+
+    pub fn pipe_open(
+        emu: &mut WindowsEmulator,
+        path: &str,
+        mode: u32,
+        num_instances: u32,
+        out_size: u32,
+        in_size: u32,
+    ) -> u64 {
+        let config = emu.fileman.get_emu_file(path);
+        let info = PipeInfo { name: path.to_string(), mode, num_instances, out_size, in_size };
+        let pipe = Shared::new(File::new_pipe(info, config));
+        if !path.is_empty() {
+            emu.fileman.named_pipes.insert(path.to_lowercase(), pipe.clone());
+        }
+        emu.new_handle(Object::File(pipe))
+    }
+
+    /// Open a handle to the pipe that CreateNamedPipe made with the name. Returns None if no pipe has the name.
+    pub fn open_named_pipe(
+        emu: &mut WindowsEmulator,
+        path: &str,
+        disposition: Vec<String>,
+        access: Vec<String>,
+    ) -> Result<Option<u64>> {
+        let Some(pipe) = emu.fileman.named_pipes.get(&path.to_lowercase()).cloned() else { return Ok(None) };
+        // The configured data stands for a client outside the process, so a client in the process replaces it.
+        if pipe.borrow().data.is_none() {
+            pipe.borrow_mut().config = None;
+        }
+        let handle = emu.new_handle(Object::File(pipe));
+        Self::record_open(emu, path, EventType::FileOpen, Some(handle), disposition, access)?;
+        Ok(Some(handle))
+    }
+
+    /// Get the keys of the directories that exist.
+    ///
+    /// These are the current directory, the directories that the environment names, the parents of the known files, the
+    /// directories that the program created, and their ancestors. A directory that the program removed does not exist.
+    pub fn get_directories(&self) -> HashSet<String> {
+        let process = &self.config.process;
+        let mut dirs = vec![process.current_dir.clone()];
+        dirs.extend(self.created_dirs.iter().cloned());
+        for name in DIRECTORY_ENV_VARS {
+            let value = process.env.get(*name).map_or("", String::as_str);
+            dirs.extend(value.split(';').map(str::to_string));
+        }
+        dirs.extend(self.walk_files().into_iter().map(|path| ntpath::dirname(path).to_string()));
+        dirs.extend(self.files.iter().map(|file| ntpath::dirname(&file.borrow().path).to_string()));
+
+        let mut keys = HashSet::new();
+        for dir in dirs {
+            if ntpath::splitdrive(&dir).0.is_empty() || dir.contains(['*', '?']) {
+                continue;
+            }
+            let mut key = get_path_key(&dir);
+            while keys.insert(key.clone()) {
+                key = get_path_key(ntpath::dirname(&key));
+            }
+        }
+        &keys - &self.removed_dirs
+    }
+
+    pub fn is_directory(&self, path: &str) -> bool {
+        self.get_directories().contains(&get_path_key(&self.get_full_path(path)))
+    }
+
+    pub fn does_file_exist(emu: &WindowsEmulator, path: &str) -> bool {
+        is_null_device(path)
+            || Self::get_file_from_path(emu, path).is_some()
+            || emu.fileman.get_emu_file(path).is_some()
+    }
+
+    /// Test if a file exists that the program created or that the configuration names.
+    ///
+    /// The configuration names the file by its full path. The by_ext and default handlers serve content for any
+    /// matching path, so they do not count.
+    pub fn does_file_exist_by_path(emu: &WindowsEmulator, path: &str) -> bool {
+        Self::get_file_from_path(emu, path).is_some()
+            || matches!(emu.fileman.get_emu_file(path), Some(FileEntry::FullPath(_)))
+    }
+
+    /// Get the file, pipe or file mapping of an open handle.
+    pub fn get_object_from_handle(emu: &WindowsEmulator, handle: u64) -> Option<Object> {
+        emu.get_handle_object(handle).filter(|object| matches!(object, Object::File(_) | Object::FileMap(_)))
+    }
+
+    /// Get the file that a path names, or None when no file or handler has the path.
+    ///
+    /// The configuration can give the file. The file manager then adds the file to the emulation space.
+    ///
+    /// # Errors
+    /// `EmuError::FileSystem` if the configuration names a host file that does not exist.
+    pub fn get_file_by_path(emu: &mut WindowsEmulator, path: &str) -> Result<Option<Shared<File>>> {
+        let path = emu.fileman.get_full_path(path);
+        if let Some(file) = Self::get_file_from_path(emu, &path) {
+            return Ok(Some(file));
+        }
+        let Some(config) = emu.fileman.get_emu_file(&path) else {
+            log::debug!("file_open: no handler for path {}", repr_str(&path));
+            return Ok(None);
+        };
+        if let Some(real_path) =
+            config.path().filter(|path| !path.is_empty() && !does_config_file_exist(path))
+        {
+            bail!(FileSystem, "File path not found: {real_path}");
+        }
+        Ok(Some(emu.fileman.add_file(File::new(&path, Some(config), Vec::new()))))
+    }
+
+    /// Get the size of the file that a path names, or None when no file or handler has the path.
+    ///
+    /// # Errors
+    /// `EmuError::FileSystem` if the configuration names a host file that does not exist.
+    pub fn get_file_size(emu: &mut WindowsEmulator, path: &str) -> Result<Option<u64>> {
+        Self::get_file_by_path(emu, path)?.map(|file| file.borrow_mut().get_size()).transpose()
+    }
+
+    /// Open or create a file, and return a new handle.
+    ///
+    /// Returns None when no file or handler has the path, and records the event with no handle.
+    ///
+    /// # Errors
+    /// `EmuError::FileSystem` if the configuration names a host file that does not exist.
+    pub fn file_open(emu: &mut WindowsEmulator, path: &str, options: OpenOptions) -> Result<Option<u64>> {
+        let mut event_type = EventType::FileOpen;
+        let file = if is_null_device(path) {
+            Some(Shared::new(File::new_null_device(path)))
+        } else if options.create || options.truncate {
+            if options.create {
+                event_type = EventType::FileCreate;
+            }
+            let path = emu.fileman.get_full_path(path);
+            Some(Self::create_file(emu, &path))
+        } else if let Some(file) = Self::get_file_from_path(emu, path) {
+            // The new file object shares the data, but has its own file pointer.
+            Some(File::duplicate(&file)?)
+        } else {
+            Self::get_file_by_path(emu, path)?
+        };
+        let handle = file.map(|file| emu.new_handle(Object::File(file)));
+        Self::record_open(emu, path, event_type, handle, options.disposition, options.access)?;
+        Ok(handle)
+    }
+
+    /// Record a file open or create in the report.
+    ///
+    /// A failed open records its event with no handle, because analysts look for these probes. The other file methods
+    /// record an event only when the operation succeeds.
+    pub fn record_open(
+        emu: &mut WindowsEmulator,
+        path: &str,
+        event_type: EventType,
+        handle: Option<u64>,
+        disposition: Vec<String>,
+        access: Vec<String>,
+    ) -> Result<()> {
+        let path = emu.fileman.get_full_path(path);
+        let handle = handle.unwrap_or_default();
+        emu.record_file_event(
+            &path,
+            event_type,
+            AccessDetails { handle, disposition, access, ..Default::default() },
+        )
+    }
+}
+
+/// How `FileManager::file_open` opens a file.
+#[derive(Clone, Debug, Default)]
+pub struct OpenOptions {
+    pub create: bool,
+    /// Replace the file with an empty file. The event is an open and not a create, because the caller truncates only a
+    /// file that exists.
+    pub truncate: bool,
+    /// The names of the disposition flags of the caller, for the event.
+    pub disposition: Vec<String>,
+    /// The names of the access rights of the caller, for the event.
+    pub access: Vec<String>,
+}

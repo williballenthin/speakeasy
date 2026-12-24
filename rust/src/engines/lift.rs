@@ -1,0 +1,424 @@
+//! Changes to the p-code that the SLEIGH specification gives for an instruction.
+//!
+//! The lifter calls `Patcher::patch` for each instruction. The specification is exact for most instructions. The
+//! patcher replaces the p-code of the others: it writes p-code that computes the operands, and does the operation with
+//! p-code, with a helper of `x86`, or with the x87 unit. The instructions that need the operating environment become
+//! exits, see `system`.
+use std::{cell::Cell, rc::Rc};
+
+use anyhow::Result;
+use icicle_cpu::{Cpu, ExceptionCode, ValueSource};
+use pcode::{Block, HookId, Op, PcodeOpId, Value, VarNode};
+
+use super::{
+    decode::{self, CS, DecodeError, Decoded, OpcodeMap},
+    emit::{Emitter, Operand, Registers},
+    integer::{self, IntegerInstruction},
+    system::SystemInstruction,
+    vector::{self, FloatCompare, Inputs, Place, VectorInstruction},
+    x87::{self, MemoryKind, MemoryUse, X87},
+};
+
+/// The exception code of the exit for an instruction that the engine runs.
+pub const SYSTEM_INSTRUCTION: u32 = ExceptionCode::Environment as u32;
+/// The exception code of a division that fails. icicle uses the codes below 0x10000.
+pub const DIVIDE_ERROR: u32 = 0x1_0004;
+
+const NOP: u8 = 0x90;
+/// A prefix that changes nothing. In 32-bit code, a segment override after it replaces it.
+const IGNORED_PREFIX: u8 = 0x2E;
+
+/// Who gives the p-code of an instruction.
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    /// The SLEIGH specification, and `Patcher::patch` completes it.
+    Specification,
+    /// The engine runs the instruction, see `system`.
+    System,
+    X87,
+    Integer(IntegerInstruction),
+    Vector(VectorInstruction),
+    FloatCompare(FloatCompare),
+    VectorTest,
+}
+
+impl Source {
+    fn from_decoded(decoded: &Decoded) -> Self {
+        if SystemInstruction::from_decoded(decoded).is_some() {
+            Self::System
+        } else if decoded.map == OpcodeMap::OneByte && matches!(decoded.opcode, 0xD8..=0xDF) {
+            Self::X87
+        } else if let Some(instruction) = IntegerInstruction::from_decoded(decoded) {
+            Self::Integer(instruction)
+        } else if let Some(instruction) = vector::decode_vector(decoded) {
+            Self::Vector(instruction)
+        } else if let Some(instruction) = vector::decode_compare(decoded) {
+            Self::FloatCompare(instruction)
+        } else if vector::is_test(decoded) {
+            Self::VectorTest
+        } else {
+            Self::Specification
+        }
+    }
+}
+
+/// The bytes of the instruction that the lifter works on.
+pub struct Instruction {
+    decoded: Result<Decoded, DecodeError>,
+    source: Source,
+}
+
+impl Default for Instruction {
+    fn default() -> Self {
+        Self { decoded: Err(DecodeError::Truncated), source: Source::System }
+    }
+}
+
+impl Instruction {
+    pub fn new(bytes: &[u8], is_64bit: bool) -> Self {
+        let decoded = decode::decode(bytes, is_64bit);
+        let source = decoded.as_ref().map_or(Source::System, Source::from_decoded);
+        Self { decoded, source }
+    }
+
+    /// Change the bytes to an instruction of the same length that the SLEIGH specification decodes. The
+    /// specification does not know all combinations of prefixes that the processor allows. It has no part in the
+    /// p-code of the other instructions, so that it gets a `nop` for them.
+    pub fn normalize(&self, bytes: &mut [u8]) {
+        let Ok(decoded) = &self.decoded else { return };
+        if !matches!(self.source, Source::Specification) {
+            bytes[..decoded.length - 1].fill(IGNORED_PREFIX);
+            bytes[decoded.length - 1] = NOP;
+            return;
+        }
+        let uses_address_size = decoded.is_memory()
+            || decoded.map == OpcodeMap::OneByte && matches!(decoded.opcode, 0xA0..=0xA3 | 0xE0..=0xE3);
+        let default_address_size = if decoded.is_64bit { 8 } else { 4 };
+        let mut prefixes = Vec::new();
+        if let Some(segment) = decoded.segment {
+            prefixes.push([0x26, IGNORED_PREFIX, 0x36, 0x3E, 0x64, 0x65][segment as usize]);
+        }
+        if uses_address_size && decoded.address_size != default_address_size {
+            prefixes.push(0x67);
+        }
+        if decoded.vex.is_none() {
+            if decoded.has_operand_prefix {
+                prefixes.push(0x66);
+            }
+            if let Some(repeat) = decoded.repeat
+                && decoded.map != OpcodeMap::OneByte
+            {
+                prefixes.push(repeat);
+            }
+            if decoded.rex != 0 {
+                prefixes.push(decoded.rex);
+            }
+        }
+        let count = decoded.prefix_count - prefixes.len();
+        bytes[..count].fill(IGNORED_PREFIX);
+        bytes[count..decoded.prefix_count].copy_from_slice(&prefixes);
+        if integer::is_short_pointer_branch(decoded) && decoded.immediate == 0 {
+            // The specification has no branch for a distance of zero, but this one goes to another address.
+            bytes[decoded.length - 1] = 1;
+        }
+    }
+}
+
+pub struct Patcher {
+    /// The instruction that the lifter decoded last.
+    instruction: Rc<Cell<Instruction>>,
+    registers: Registers,
+    x87: X87,
+    x87_hook: HookId,
+    vector_helper: PcodeOpId,
+    compare_helper: PcodeOpId,
+    decimal_helper: PcodeOpId,
+    /// The operation that adds the base of a segment to a 16-bit offset.
+    segment_operation: Option<PcodeOpId>,
+}
+
+/// Compute a vector instruction. The first argument has the instruction, see `VectorInstruction::pack`, the second has
+/// MXCSR, and the third has XMM0.
+fn run_vector(cpu: &mut Cpu, output: VarNode, [destination, source]: [Value; 2]) {
+    let packed = cpu.args[0] as u64;
+    let instruction = VectorInstruction::unpack(packed).expect("the lifter decoded the instruction");
+    let inputs = Inputs {
+        destination: cpu.read(destination),
+        source: cpu.read(source),
+        immediate: vector::unpack_immediate(packed),
+        mxcsr: cpu.args[1] as u32,
+        mask: cpu.args[2],
+    };
+    cpu.write_var::<u128>(output, instruction.run(&inputs));
+}
+
+/// Compute the flags of `comiss` and the similar instructions, at their places in EFLAGS.
+fn run_float_compare(cpu: &mut Cpu, output: VarNode, [a, b]: [Value; 2]) {
+    let is_double = cpu.args[0] != 0;
+    let flags = vector::compare_flags(cpu.args[1] as u32, is_double, cpu.read(a), cpu.read(b));
+    cpu.write_var::<u8>(output, flags);
+}
+
+impl Patcher {
+    pub fn new(cpu: &mut Cpu, x87: X87, is_64bit: bool, instruction: Rc<Cell<Instruction>>) -> Result<Self> {
+        let registers = Registers::new(cpu, is_64bit)?;
+        let x87_hook = cpu.add_hook(move |cpu: &mut Cpu, _: u64| {
+            let [modrm, opcode, ..] = cpu.args[0].to_le_bytes();
+            x87.run(cpu, opcode, modrm);
+        });
+        let first = cpu.arch.sleigh.user_ops.len() as PcodeOpId;
+        let (vector_helper, compare_helper, decimal_helper) = (first, first + 1, first + 2);
+        cpu.set_helper(vector_helper, run_vector);
+        cpu.set_helper(compare_helper, run_float_compare);
+        cpu.set_helper(decimal_helper, integer::adjust_decimal);
+        Ok(Self {
+            instruction,
+            registers,
+            x87,
+            x87_hook,
+            vector_helper,
+            compare_helper,
+            decimal_helper,
+            segment_operation: cpu.arch.sleigh.get_userop("segment"),
+        })
+    }
+
+    /// Change the p-code of an instruction.
+    pub fn patch(&mut self, block: &mut Block) {
+        let Some(marker) = block.instructions.first().copied() else { return };
+        let Instruction { decoded, source } = self.instruction.take();
+        if !matches!(source, Source::Specification) {
+            block.clear();
+            block.push(marker);
+        }
+        let Ok(decoded) = decoded else {
+            block.push((Op::Exception, (SYSTEM_INSTRUCTION, 0_u64)));
+            return;
+        };
+        let mut emitter =
+            Emitter { block, registers: &self.registers, decoded, address: marker.inputs.first().as_u64() };
+        match source {
+            Source::Specification => {
+                self.replace_segment_operation(&mut emitter);
+                emitter.complete_integer();
+            }
+            Source::System => emitter.block.push((Op::Exception, (SYSTEM_INSTRUCTION, 0_u64))),
+            Source::X87 => self.emit_x87(&mut emitter),
+            Source::Integer(_) if decoded.opcode == 0xD4 && decoded.immediate == 0 => {
+                emitter.block.push((Op::Exception, (DIVIDE_ERROR, 0_u64)));
+            }
+            Source::Integer(instruction) => emitter.emit_integer(instruction, self.decimal_helper),
+            Source::Vector(instruction) => self.emit_vector(&mut emitter, &instruction),
+            Source::FloatCompare(instruction) => self.emit_float_compare(&mut emitter, instruction),
+            Source::VectorTest => emit_vector_test(&mut emitter),
+        }
+        if uses_mmx(&decoded) {
+            let tags = if decoded.opcode == 0x77 { 0xFFFF } else { 0 };
+            emitter.copy(self.x87.tags, Value::Const(tags, 2));
+            if decoded.opcode != 0x77 {
+                let status = emitter.compute(2, Op::IntAnd, self.x87.status, Value::Const(!x87::TOP_MASK as u64, 2));
+                emitter.copy(self.x87.status, status);
+            }
+        }
+    }
+
+    /// Give the p-code of the address of an operand with a 16-bit offset.
+    fn replace_segment_operation(&self, emitter: &mut Emitter) {
+        let is_segment = |op: &pcode::Instruction| {
+            matches!(op.op, Op::PcodeOp(id) if Some(id) == self.segment_operation)
+        };
+        if !emitter.block.instructions.iter().any(is_segment) {
+            return;
+        }
+        for op in std::mem::take(&mut emitter.block.instructions) {
+            if is_segment(&op) {
+                let address = emitter.linear_address(op.inputs.second());
+                emitter.zero_extend(op.output, address);
+            } else {
+                emitter.block.push(op);
+            }
+        }
+    }
+
+    fn emit_vector(&self, emitter: &mut Emitter, instruction: &VectorInstruction) {
+        let decoded = emitter.decoded;
+        let (destination, source) = if instruction.is_reversed {
+            (decoded.rm(), decoded.reg_index())
+        } else {
+            (decoded.reg_index(), decoded.rm())
+        };
+        let get = |place: Place, index: u8, size: u8| match place {
+            Place::Mmx => self.x87.registers[index as usize & 7].truncate(size),
+            Place::Xmm => self.registers.xmm[index as usize].truncate(size),
+            Place::General => self.registers.general[index as usize].truncate(size),
+        };
+        let is_store = instruction.is_reversed && decoded.is_memory();
+        let source = if decoded.is_memory() && !is_store {
+            let address = emitter.operand_address();
+            emitter.read(Operand::Memory(address), instruction.source_size)
+        } else {
+            get(instruction.source, source, instruction.source_size)
+        };
+        let source = emitter.extend(source, 16);
+        let old = if is_store || instruction.destination == Place::General {
+            Value::Const(0, 16)
+        } else {
+            let old = get(instruction.destination, destination, if instruction.destination == Place::Mmx { 8 } else { 16 });
+            emitter.extend(old, 16).into()
+        };
+        emitter.block.push((Op::Arg(0), Value::Const(VectorInstruction::pack(&decoded), 8)));
+        emitter.block.push((Op::Arg(1), self.registers.mxcsr));
+        emitter.block.push((Op::Arg(2), self.registers.xmm[0]));
+        let result = emitter.block.alloc_tmp(16);
+        emitter.block.push((result, Op::PcodeOp(self.vector_helper), (old, source)));
+        let result = result.truncate(instruction.size);
+        if is_store {
+            let address = emitter.operand_address();
+            emitter.store(address, result);
+        } else if instruction.destination == Place::General {
+            emitter.set_register(destination, result);
+        } else {
+            emitter.copy(get(instruction.destination, destination, instruction.size), result);
+        }
+    }
+
+    fn emit_float_compare(&self, emitter: &mut Emitter, instruction: FloatCompare) {
+        let size = if instruction.is_double { 8 } else { 4 };
+        let first = self.registers.xmm[emitter.decoded.reg_index() as usize].truncate(size);
+        let second = if emitter.decoded.is_memory() {
+            let address = emitter.operand_address();
+            emitter.read(Operand::Memory(address), size)
+        } else {
+            self.registers.xmm[emitter.decoded.rm() as usize].truncate(size)
+        };
+        let (first, second) = (emitter.extend(first, 8), emitter.extend(second, 8));
+        emitter.block.push((Op::Arg(0), Value::Const(instruction.is_double as u64, 1)));
+        emitter.block.push((Op::Arg(1), self.registers.mxcsr));
+        let result = emitter.block.alloc_tmp(1);
+        emitter.block.push((result, Op::PcodeOp(self.compare_helper), (first, second)));
+        let flags = self.registers.flags;
+        for (flag, bit) in [(flags.carry, 0_u8), (flags.parity, 2), (flags.zero, 6)] {
+            let shifted = emitter.compute(1, Op::IntRight, result, bit);
+            emitter.block.push((flag, Op::IntAnd, shifted, 1_u8));
+        }
+        for flag in [flags.adjust, flags.sign, flags.overflow] {
+            emitter.copy(flag, 0_u8);
+        }
+    }
+
+    fn emit_x87(&self, emitter: &mut Emitter) {
+        let decoded = emitter.decoded;
+        let modrm = decoded.modrm.expect("x87 instructions have a ModRM byte");
+        let run = |emitter: &mut Emitter| {
+            let instruction = Value::Const((decoded.opcode as u64) << 8 | modrm as u64, 2);
+            emitter.block.push((Op::Arg(0), instruction));
+            emitter.block.push(Op::Hook(self.x87_hook));
+        };
+        let mut data_pointer = None;
+        if decoded.is_memory() {
+            let address = emitter.operand_address();
+            data_pointer = Some(address);
+            match x87::get_memory_use(decoded.opcode, decoded.reg()) {
+                Some(MemoryUse::Load(kind)) => {
+                    emitter.copy(self.x87.operand, Value::Const(0, 16));
+                    for (offset, size) in get_accesses(kind, false) {
+                        let at = emitter.offset(address, offset as u64);
+                        let value = emitter.block.alloc_tmp(size);
+                        emitter.load(value, at);
+                        emitter.copy(self.x87.operand.slice(offset, size), value);
+                    }
+                    run(emitter);
+                }
+                Some(MemoryUse::Store(kind)) => {
+                    run(emitter);
+                    for (offset, size) in get_accesses(kind, true) {
+                        let at = emitter.offset(address, offset as u64);
+                        emitter.store(at, self.x87.result.slice(offset, size));
+                    }
+                    emitter.copy(self.x87.status, self.x87.next_status);
+                    emitter.copy(self.x87.tags, self.x87.next_tags);
+                }
+                _ => unreachable!("the engine runs the instruction"),
+            }
+        } else {
+            run(emitter);
+        }
+        if !x87::is_control_instruction(decoded.opcode, modrm) {
+            let segments = emitter.registers.segments;
+            emitter.copy(self.x87.code_selector, segments[CS as usize]);
+            if decoded.is_memory() {
+                emitter.copy(self.x87.data_selector, segments[decoded.data_segment() as usize]);
+            }
+            for (register, value) in
+                [(self.x87.instruction_pointer, Some(emitter.address.into())), (self.x87.data_pointer, data_pointer)]
+            {
+                let Some(value) = value else { continue };
+                match value {
+                    Value::Const(value, _) => emitter.copy(register, Value::Const(value, register.size)),
+                    Value::Var(value) if value.size < register.size => {
+                        emitter.block.push((register, Op::ZeroExtend, value));
+                    }
+                    Value::Var(value) => emitter.copy(register, value.truncate(register.size)),
+                }
+            }
+        }
+    }
+}
+
+/// `ptest`: the zero flag tells if `destination & source` is zero, and the carry flag if `!destination & source` is.
+fn emit_vector_test(emitter: &mut Emitter) {
+    let first = emitter.registers.xmm[emitter.decoded.reg_index() as usize];
+    let second = if emitter.decoded.is_memory() {
+        let address = emitter.operand_address();
+        emitter.read(Operand::Memory(address), 16)
+    } else {
+        emitter.registers.xmm[emitter.decoded.rm() as usize]
+    };
+    let flags = emitter.registers.flags;
+    let check = |emitter: &mut Emitter, flag: VarNode, is_inverted: bool| {
+        let [low, high] = [0, 8].map(|at| {
+            let mut a = first.slice(at, 8);
+            if is_inverted {
+                a = emitter.convert(8, Op::IntNot, a);
+            }
+            emitter.compute(8, Op::IntAnd, a, second.slice(at, 8))
+        });
+        let both = emitter.compute(8, Op::IntOr, low, high);
+        let is_zero = emitter.is_zero(both);
+        emitter.copy(flag, is_zero);
+    };
+    check(emitter, flags.zero, false);
+    check(emitter, flags.carry, true);
+    for flag in [flags.adjust, flags.sign, flags.overflow, flags.parity] {
+        emitter.copy(flag, 0_u8);
+    }
+}
+
+/// Get the offset and the size of each memory access of an x87 instruction, in their order.
+fn get_accesses(kind: MemoryKind, is_store: bool) -> Vec<(u8, u8)> {
+    match kind {
+        MemoryKind::F80 => vec![(0, 8), (8, 2)],
+        MemoryKind::Bcd if is_store => std::iter::once(9).chain(0..9).map(|offset| (offset, 1)).collect(),
+        MemoryKind::Bcd => (0..9).rev().chain([9]).map(|offset| (offset, 1)).collect(),
+        kind => vec![(0, kind.size())],
+    }
+}
+
+/// Whether the instruction changes the x87 unit to its MMX state, or back.
+fn uses_mmx(decoded: &Decoded) -> bool {
+    if decoded.vex.is_some() {
+        return false;
+    }
+    let has_prefix = decoded.has_operand_prefix || decoded.repeat.is_some();
+    match decoded.map {
+        OpcodeMap::OneByte => false,
+        OpcodeMap::TwoByte => match decoded.opcode {
+            0x2A | 0x2C | 0x2D => decoded.repeat.is_none(),
+            0xD6 => decoded.repeat.is_some(),
+            0x60..=0x77 | 0x7E | 0x7F | 0xC4 | 0xC5 | 0xD1..=0xFE => !has_prefix,
+            _ => false,
+        },
+        OpcodeMap::Map38 => !has_prefix && matches!(decoded.opcode, 0x00..=0x0B | 0x1C..=0x1E),
+        OpcodeMap::Map3A => !has_prefix && decoded.opcode == 0x0F,
+    }
+}
