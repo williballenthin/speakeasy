@@ -235,7 +235,7 @@ impl SessionManager {
         atom
     }
 
-    /// Open a window that is not in the window store, for example the window of a console.
+    /// Open a window that is not in the window store, for example a dialog. EnumWindows does not give it.
     pub fn open_window(&mut self, window: Window) -> Shared<Window> {
         Window::new(&mut self.handles, window)
     }

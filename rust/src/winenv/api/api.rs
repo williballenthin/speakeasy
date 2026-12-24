@@ -130,6 +130,7 @@ pub trait ApiHandler {
     fn data() -> &'static [DataHook];
 }
 
+#[derive(Debug)]
 struct Arguments {
     args: Vec<ApiArg>,
     signature: Option<&'static sigdb::FuncSig>,
@@ -142,7 +143,7 @@ struct Arguments {
 /// by parameter name or index. Else there is one entry for each argument slot, and a handler gets an entry by slot
 /// index. A name or index without an entry gives a detached argument. The report does not record changes to a detached
 /// argument, so a missing signature does not stop emulation.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HandlerArgs(Rc<RefCell<Arguments>>);
 
 impl HandlerArgs {
@@ -300,7 +301,7 @@ impl HandlerArg<'_> {
 }
 
 /// Call context that the emulator passes to an API handler.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ApiContext {
     pub func_name: Rc<str>,
     pub args: HandlerArgs,

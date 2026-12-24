@@ -804,8 +804,8 @@ impl Process {
 
     pub fn alloc_console(&mut self, emu: &mut WindowsEmulator) {
         let console = self.console.get_or_insert_with(|| Console::new(&emu.handle_allocator));
-        console.window =
-            Some(emu.sessman.open_window(Window { process_id: self.kernel.id, ..Default::default() }));
+        let handle = emu.sessman.create_window(Window { process_id: self.kernel.id, ..Default::default() });
+        console.window = emu.sessman.get_window(handle);
     }
 
     pub fn get_desktop_name(&self, emu: &WindowsEmulator) -> String {

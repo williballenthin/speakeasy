@@ -5,10 +5,15 @@ The input is a JSON list of scenarios: ``{"sample": path of a PE, "config": {}, 
 
     ["alloc", name, hex data]            allocate guest memory
     ["write_ptr", address, value]        write a pointer
-    ["call", name, "dll!function", args] call the handler and keep the return value as ``name``
+    ["call", name, "dll!function", args] call the handler, keep the return value as ``name``, and show the changed blocks
     ["read", address, size]              read guest memory
     ["write_reg", register, value]       write EAX, EBX, ECX or EDX
     ["read_regs"]                        read EAX, EBX, ECX, EDX and ESP
+    ["guest_call"]                       get the function and the first arguments of the guest call that a handler made
+    ["resume", value]                    end the guest call of a coroutine handler with a return value, or show the
+                                         error of a handler that stopped the run
+    ["abandon"]                          drop the guest calls, as when the run ends in a call
+    ["maps"]                             list the allocations after the start of the session, except modules
 
 The name ``driver`` is the driver object of a kernel mode sample.
 An address, a value or an argument is a number, a name, ``name+offset``, or ``*name+offset`` for the pointer at that
@@ -16,9 +21,11 @@ address.
 """
 
 import argparse
+import itertools
 import json
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Generator
 from pathlib import Path
 
@@ -49,7 +56,13 @@ class Session:
         self.emu.curr_run.thread = self.emu.curr_thread
         self.names = {} if self.is_user else {"driver": self.emu.create_driver_object(module).address}
         self.blocks = []
+        self.contents = {}
         self.mask = (1 << 8 * self.emu.get_ptr_size()) - 1
+        self.stack_pointer = self.emu.get_stack_ptr() - 0x100
+        self.emu.set_stack_ptr(self.stack_pointer)
+        # Fill the rest of the shared page block, so that later allocations get the same addresses in both versions.
+        self.emu.mem_map(0xFF0, tag="test")
+        self.map_count = sum(not (mm.tag or "").startswith("emu.module.") for mm in self.emu.get_mem_maps())
 
     def start_process(self, module):
         emu = self.emu
@@ -108,11 +121,34 @@ class Session:
             emu._active_api_frame = previous
         return value, args
 
+    def resume(self, value):
+        emu = self.emu
+        if emu.curr_run.error is not None:
+            error, emu.curr_run.error = emu.curr_run.error, None
+            emu.curr_run.guest_callbacks.clear()
+            return {"fault": json.loads(error.model_dump_json())}
+        frame = next(reversed(emu.curr_run.guest_callbacks), None)
+        if frame is None or frame.handler is None:
+            return "no coroutine handler waits"
+        emu.reg_write(e_arch.AMD64_REG_RAX if emu.get_ptr_size() == 8 else e_arch.X86_REG_EAX, value)
+        guest_callbacks.resume(emu, frame)
+        return {
+            "resume": value,
+            "return": None if frame.result is None else frame.result & self.mask,
+            "is_waiting": frame in emu.curr_run.guest_callbacks,
+        }
+
     def read(self, address, size):
         try:
             return bytes(self.emu.mem_read(address, size)).hex()
         except Exception:
             return "unmapped"
+
+    def get_changed_blocks(self):
+        contents = {name: self.read(address, size) for name, address, size in self.blocks}
+        changed = {name: data for name, data in contents.items() if self.contents.get(name) != data}
+        self.contents = contents
+        return changed
 
     def run_step(self, step):
         kind = step[0]
@@ -133,8 +169,19 @@ class Session:
             return [self.emu.reg_read(register) for register in REGISTERS.values()]
         if kind == "read":
             return self.read(self.get_value(step[1]), step[2])
+        if kind == "guest_call":
+            return {"function": self.emu.get_pc(), "args": self.emu.get_func_argv(e_arch.CALL_CONV_STDCALL, 6)}
+        if kind == "resume":
+            return self.resume(self.get_value(step[1]))
+        if kind == "abandon":
+            self.emu.curr_run.guest_callbacks.clear()
+            self.emu.set_stack_ptr(self.stack_pointer)
+            return None
+        if kind == "maps":
+            maps = [mm for mm in self.emu.get_mem_maps() if not (mm.tag or "").startswith("emu.module.")]
+            return [[mm.base, mm.size, mm.tag or "", mm.free] for mm in maps[self.map_count :]]
         try:
-            value, args = self.call(step[2], [self.get_value(value) for value in step[3]])
+            value, args = self.call(step[2], [self.get_value(value) & self.mask for value in step[3]])
         except Exception as error:
             self.names[step[1]] = 0
             return {"call": step[2], "error": True, "exception": repr(error)}
@@ -145,7 +192,7 @@ class Session:
             "return": value,
             "args": [json.loads(arg.model_dump_json()) for arg in args.get_report_args()],
             "last_error": self.emu.get_last_error() if self.is_user else 0,
-            "memory": {name: self.read(address, size) for name, address, size in self.blocks},
+            "memory": self.get_changed_blocks(),
         }
 
 
@@ -167,27 +214,41 @@ def main() -> int:
     process = subprocess.run([args.binary, args.scenarios], capture_output=True, text=True)
     lines = process.stdout.split("\n")[:-1]
     failures = 0
+    calls, raised = Counter(), Counter()
     for index, scenario in enumerate(scenarios):
         session = Session(scenario)
-        results = [result for result in map(session.run_step, scenario["steps"]) if result is not None]
+        steps, results = [], []
+        for step in scenario["steps"]:
+            result = session.run_step(step)
+            if result is not None:
+                steps.append(step)
+                results.append(result)
         events = [json.loads(event.model_dump_json()) for event in session.emu.curr_run.events]
         session.se.shutdown()
         if index >= len(lines):
             print(f"scenario {index}: no result: {process.stderr[-2000:]}")
             return 1
         actual = json.loads(lines[index])
-        pairs = list(zip(results, actual["results"], strict=True)) + [
-            ({"events": events}, {"events": actual["events"]})
+        pairs = list(zip(steps, results, actual["results"], strict=True))
+        pairs += [
+            (["event", number], expected, result)
+            for number, (expected, result) in enumerate(itertools.zip_longest(events, actual["events"]))
         ]
-        for expected, result in pairs:
-            exceptions = [value.pop("exception", None) for value in (expected, result) if isinstance(value, dict)]
-            if args.exceptions and any(exceptions):
-                print(f"scenario {index}: {expected['call']}\n  python: {exceptions[0]}\n  rust:   {exceptions[1]}")
+        for step, expected, result in pairs:
+            exception = expected.pop("exception", None) if isinstance(expected, dict) else None
+            if step[0] == "call":
+                calls[step[2]] += 1
+                raised[step[2]] += exception is not None
+            shown = result.pop("exception", None) if isinstance(result, dict) else None
+            if args.exceptions and (exception or shown):
+                print(f"scenario {index}: {expected['call']}\n  python: {exception}\n  rust:   {shown}")
             if drop_none(expected) != drop_none(result):
                 failures += 1
-                print(f"scenario {index}:\n  python: {json.dumps(drop_none(expected))} {exceptions}")
+                print(f"scenario {index}: {json.dumps(step)}\n  python: {json.dumps(drop_none(expected))} {exception or ''}")
                 print(f"  rust:   {json.dumps(drop_none(result))}")
-    print(f"{failures} differences")
+    failing = {name: f"{raised[name]} of {total}" for name, total in calls.items() if raised[name]}
+    print(f"calls that raise an exception in both versions or in Python: {json.dumps(failing)}")
+    print(f"{failures} differences in {calls.total()} calls of {len(calls)} functions")
     return int(failures > 0)
 
 

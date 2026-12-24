@@ -17,7 +17,7 @@ use crate::{
     windows::{
         api_registry::SymbolRef,
         common::normalize_dll_name,
-        guest_callbacks::{Coroutine, HandlerFuture, HandlerResult, get_first_unmapped},
+        guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult, get_first_unmapped},
         objman::Process,
         seh,
         winemu::WindowsEmulator,
@@ -239,11 +239,11 @@ impl Ntdll {
     #[apihook("RtlRaiseException", argc = 1)]
     pub fn RtlRaiseException(
         emu: &mut WindowsEmulator,
-        _argv: &[u64],
-        _ctx: &ApiContext,
+        argv: &[u64],
+        ctx: &ApiContext,
     ) -> Result<HandlerResult> {
         Ok(if emu.config.exceptions.dispatch {
-            HandlerResult::Coroutine(raise_exception_record)
+            HandlerResult::Call(HandlerFunctionCall::new(raise_exception_record, argv, ctx))
         } else {
             HandlerResult::Return(None)
         })

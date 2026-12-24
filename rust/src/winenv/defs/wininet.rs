@@ -85,7 +85,7 @@ pub fn get_header_text(header_id: u64, lines: &[String]) -> Option<String> {
 }
 
 /// Unicode white space, and the ASCII separators 0x1C to 0x1F.
-fn is_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
 

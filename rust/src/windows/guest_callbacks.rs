@@ -59,9 +59,9 @@ pub enum HandlerResult {
     Return(Option<u64>),
     /// Continue the guest at a CONTEXT, and drop the guest callback frames at or below its stack pointer.
     Resume(Context),
-    /// Continue with a coroutine handler, for a handler that calls guest functions only in some cases. A coroutine handler
-    /// cannot return it.
-    Coroutine(fn(Coroutine, Vec<u64>, ApiContext) -> HandlerFuture),
+    /// Continue with a coroutine handler. An invalid guest pointer that the first handler reads raises an exception in the
+    /// guest, and one that the coroutine reads ends the run.
+    Call(HandlerFunctionCall),
 }
 
 /// A coroutine handler that runs.
@@ -196,6 +196,7 @@ pub fn get_handler_fault(emu: &WindowsEmulator, error: &EmuError, pc: u64) -> Ca
 }
 
 /// A coroutine handler with its arguments, before it runs.
+#[derive(Clone, Debug)]
 pub struct HandlerFunctionCall {
     pub function: fn(Coroutine, Vec<u64>, ApiContext) -> HandlerFuture,
     pub argv: Vec<u64>,
@@ -203,6 +204,14 @@ pub struct HandlerFunctionCall {
 }
 
 impl HandlerFunctionCall {
+    pub fn new(
+        function: fn(Coroutine, Vec<u64>, ApiContext) -> HandlerFuture,
+        argv: &[u64],
+        ctx: &ApiContext,
+    ) -> Self {
+        Self { function, argv: argv.to_vec(), ctx: ctx.clone() }
+    }
+
     pub fn start(self, coroutine: Coroutine) -> HandlerFuture {
         (self.function)(coroutine, self.argv, self.ctx)
     }
@@ -321,7 +330,9 @@ fn step(emu: &mut WindowsEmulator, frame: &Shared<GuestCallbackFrame>, value: Op
     let value = match result {
         HandlerResult::Resume(context) => return transfer(emu, &context),
         HandlerResult::Return(value) => value,
-        HandlerResult::Coroutine(_) => crate::bail!(Api, "a coroutine handler returned a coroutine handler"),
+        HandlerResult::Call(_) => {
+            crate::bail!(Api, "a coroutine handler cannot continue with a second coroutine")
+        }
     };
     let (stack_pointer, argc, return_address, convention) = {
         let mut frame = frame.borrow_mut();

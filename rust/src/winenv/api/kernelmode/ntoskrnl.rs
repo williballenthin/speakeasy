@@ -17,7 +17,7 @@ use crate::{
     shared::Shared,
     windows::{
         fileman::{File, FileManager, OpenOptions},
-        guest_callbacks::{Coroutine, HandlerFuture, HandlerResult, get_first_unmapped},
+        guest_callbacks::{Coroutine, HandlerFunctionCall, HandlerFuture, HandlerResult, get_first_unmapped},
         kernel::DeviceOptions,
         loaders::get_prot_string,
         objman::{Driver, Irp, Object, Process, Thread, Token},
@@ -975,9 +975,9 @@ impl Ntoskrnl {
     /// The x86 compiler helper returns the result in EDX:EAX. A divisor of 0 raises STATUS_INTEGER_DIVIDE_BY_ZERO in the
     /// caller.
     #[apihook("_alldiv", argc = 4, conv = arch::CALL_CONV_STDCALL)]
-    pub fn _alldiv(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    pub fn _alldiv(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let Some((quotient, _)) = divide(argv, true) else {
-            return Ok(HandlerResult::Coroutine(raise_divide_by_zero));
+            return Ok(HandlerResult::Call(HandlerFunctionCall::new(raise_divide_by_zero, argv, ctx)));
         };
         Ok(HandlerResult::Return(Some(return_edx_eax(emu, quotient).into())))
     }
@@ -986,9 +986,9 @@ impl Ntoskrnl {
     /// The x86 compiler helper returns the result in EDX:EAX. A divisor of 0 raises STATUS_INTEGER_DIVIDE_BY_ZERO in the
     /// caller.
     #[apihook("_allrem", argc = 4, conv = arch::CALL_CONV_STDCALL)]
-    pub fn _allrem(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    pub fn _allrem(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let Some((_, remainder)) = divide(argv, true) else {
-            return Ok(HandlerResult::Coroutine(raise_divide_by_zero));
+            return Ok(HandlerResult::Call(HandlerFunctionCall::new(raise_divide_by_zero, argv, ctx)));
         };
         Ok(HandlerResult::Return(Some(return_edx_eax(emu, remainder).into())))
     }
@@ -997,9 +997,9 @@ impl Ntoskrnl {
     /// The x86 compiler helper returns the result in EDX:EAX. A divisor of 0 raises STATUS_INTEGER_DIVIDE_BY_ZERO in the
     /// caller.
     #[apihook("_aulldiv", argc = 4, conv = arch::CALL_CONV_STDCALL)]
-    pub fn _aulldiv(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    pub fn _aulldiv(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let Some((quotient, _)) = divide(argv, false) else {
-            return Ok(HandlerResult::Coroutine(raise_divide_by_zero));
+            return Ok(HandlerResult::Call(HandlerFunctionCall::new(raise_divide_by_zero, argv, ctx)));
         };
         Ok(HandlerResult::Return(Some(return_edx_eax(emu, quotient).into())))
     }
@@ -1008,9 +1008,9 @@ impl Ntoskrnl {
     /// The x86 compiler helper returns the result in EDX:EAX. A divisor of 0 raises STATUS_INTEGER_DIVIDE_BY_ZERO in the
     /// caller.
     #[apihook("_aullrem", argc = 4, conv = arch::CALL_CONV_STDCALL)]
-    pub fn _aullrem(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    pub fn _aullrem(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let Some((_, remainder)) = divide(argv, false) else {
-            return Ok(HandlerResult::Coroutine(raise_divide_by_zero));
+            return Ok(HandlerResult::Call(HandlerFunctionCall::new(raise_divide_by_zero, argv, ctx)));
         };
         Ok(HandlerResult::Return(Some(return_edx_eax(emu, remainder).into())))
     }
@@ -1019,9 +1019,9 @@ impl Ntoskrnl {
     /// The x86 compiler helper returns the quotient in EDX:EAX and the remainder in EBX:ECX. A divisor of 0 raises
     /// STATUS_INTEGER_DIVIDE_BY_ZERO in the caller.
     #[apihook("_alldvrm", argc = 4, conv = arch::CALL_CONV_STDCALL)]
-    pub fn _alldvrm(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    pub fn _alldvrm(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let Some((quotient, remainder)) = divide(argv, true) else {
-            return Ok(HandlerResult::Coroutine(raise_divide_by_zero));
+            return Ok(HandlerResult::Call(HandlerFunctionCall::new(raise_divide_by_zero, argv, ctx)));
         };
         write_u64_to_ebx_ecx(emu, remainder);
         Ok(HandlerResult::Return(Some(return_edx_eax(emu, quotient).into())))
@@ -1031,9 +1031,9 @@ impl Ntoskrnl {
     /// The x86 compiler helper returns the quotient in EDX:EAX and the remainder in EBX:ECX. A divisor of 0 raises
     /// STATUS_INTEGER_DIVIDE_BY_ZERO in the caller.
     #[apihook("_aulldvrm", argc = 4, conv = arch::CALL_CONV_STDCALL)]
-    pub fn _aulldvrm(emu: &mut WindowsEmulator, argv: &[u64], _ctx: &ApiContext) -> Result<HandlerResult> {
+    pub fn _aulldvrm(emu: &mut WindowsEmulator, argv: &[u64], ctx: &ApiContext) -> Result<HandlerResult> {
         let Some((quotient, remainder)) = divide(argv, false) else {
-            return Ok(HandlerResult::Coroutine(raise_divide_by_zero));
+            return Ok(HandlerResult::Call(HandlerFunctionCall::new(raise_divide_by_zero, argv, ctx)));
         };
         write_u64_to_ebx_ecx(emu, remainder);
         Ok(HandlerResult::Return(Some(return_edx_eax(emu, quotient).into())))

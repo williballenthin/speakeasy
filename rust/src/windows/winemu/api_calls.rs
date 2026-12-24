@@ -17,7 +17,7 @@ use crate::{
         api_resolution::{self, ApiImplementation},
         common::{THISCALL_MEMBER, get_dll_hosts, normalize_dll_name},
         export_manifest::get_export_names,
-        guest_callbacks::{self, CallbackError, HandlerResult},
+        guest_callbacks::{self, CallbackError, HandlerFunctionCall, HandlerResult},
         winemu::WindowsEmulator,
     },
     winenv::{
@@ -55,7 +55,7 @@ impl ApiCallState {
 
 /// A handler that did not finish in a hook of its API: a coroutine, or a context where the guest continues.
 enum Deferred {
-    Coroutine(guest_callbacks::HandlerFunctionCall),
+    Coroutine(HandlerFunctionCall),
     Resume(crate::windows::thread_context::Context),
 }
 
@@ -466,19 +466,13 @@ impl WindowsEmulator {
     ) -> Result<ApiOutcome> {
         let result = catch_unwind(AssertUnwindSafe(|| match hook.function {
             HandlerFunction::Direct(function) => function(self, argv, ctx),
-            HandlerFunction::Coroutine(function) => Ok(HandlerResult::Coroutine(function)),
+            HandlerFunction::Coroutine(function) => Ok(HandlerResult::Call(HandlerFunctionCall::new(function, argv, ctx))),
         }));
         let result = result.unwrap_or_else(|panic| Err(EmuError::Api(get_panic_text(&*panic))))?;
         Ok(match result {
             HandlerResult::Return(value) => ApiOutcome::Return(value),
             HandlerResult::Resume(context) => ApiOutcome::Deferred(Deferred::Resume(context)),
-            HandlerResult::Coroutine(function) => {
-                ApiOutcome::Deferred(Deferred::Coroutine(guest_callbacks::HandlerFunctionCall {
-                    function,
-                    argv: argv.to_vec(),
-                    ctx: ctx.clone(),
-                }))
-            }
+            HandlerResult::Call(call) => ApiOutcome::Deferred(Deferred::Coroutine(call)),
         })
     }
 

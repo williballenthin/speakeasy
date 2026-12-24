@@ -6,12 +6,12 @@ use serde_json::{Value, json};
 use speakeasy::{
     config::SpeakeasyConfig,
     errors::Result,
-    memmgr::MapOptions,
+    memmgr::{MapOptions, MemMap},
     profiler::{GuestCallbackFrame, Run},
     shared::Shared,
     windows::{
         common::PeParser,
-        guest_callbacks::{self, HandlerResult},
+        guest_callbacks::{self, HandlerFunctionCall, HandlerResult},
         objman::Object,
         winemu::{EmulatorOptions, WindowsEmulator},
     },
@@ -33,6 +33,9 @@ struct Session {
     emu: Box<WindowsEmulator>,
     names: HashMap<String, u64>,
     blocks: Vec<(String, u64, usize)>,
+    contents: HashMap<String, String>,
+    map_count: usize,
+    stack_pointer: u64,
 }
 
 impl Session {
@@ -59,7 +62,19 @@ impl Session {
         let run = Shared::new(Run::new());
         run.borrow_mut().thread = emu.curr_thread.clone();
         emu.curr_run = Some(run);
-        Ok(Self { emu, names, blocks: Vec::new() })
+        let stack_pointer = emu.get_stack_ptr() - 0x100;
+        emu.set_stack_ptr(stack_pointer);
+        // Fill the rest of the shared page block, so that later allocations get the same addresses in both versions.
+        emu.mem_map(0xFF0, MapOptions { tag: Some("test"), ..Default::default() })?;
+        let map_count = emu.get_mem_maps().iter().filter(|map| !is_module(map)).count();
+        Ok(Self {
+            emu,
+            names,
+            blocks: Vec::new(),
+            contents: HashMap::new(),
+            map_count,
+            stack_pointer,
+        })
     }
 
     fn get_value(&mut self, value: &Value) -> u64 {
@@ -100,13 +115,15 @@ impl Session {
         let previous = emu.active_api_frame.replace(frame.clone());
         let result = match hook.function {
             HandlerFunction::Direct(handler) => handler(emu, &argv, &ctx),
-            HandlerFunction::Coroutine(handler) => Ok(HandlerResult::Coroutine(handler)),
+            HandlerFunction::Coroutine(handler) => {
+                Ok(HandlerResult::Call(HandlerFunctionCall::new(handler, &argv, &ctx)))
+            }
         };
         let result = result.and_then(|result| match result {
             HandlerResult::Return(value) => Ok(value),
             HandlerResult::Resume(_) => Ok(None),
-            HandlerResult::Coroutine(handler) => {
-                guest_callbacks::start_api_handler(emu, &frame, |co| handler(co, argv, ctx))
+            HandlerResult::Call(call) => {
+                guest_callbacks::start_api_handler(emu, &frame, |co| call.start(co))
             }
         });
         emu.active_api_frame = previous;
@@ -147,12 +164,56 @@ impl Session {
                 let data = self.emu.mem_read(address, step[2].as_u64().expect("a size") as usize);
                 Ok(Some(json!(data.map(|data| to_hex(&data)).unwrap_or("unmapped".to_owned()))))
             }
+            "guest_call" => {
+                let args = self.emu.get_func_argv(arch::CALL_CONV_STDCALL, 6)?;
+                Ok(Some(json!({"function": self.emu.get_pc(), "args": args})))
+            }
+            "resume" => {
+                let value = self.get_value(&step[1]);
+                let run = self.emu.get_running_run()?;
+                let error = run.borrow_mut().error.take();
+                if let Some(error) = error {
+                    let frames = std::mem::take(&mut run.borrow_mut().guest_callbacks);
+                    guest_callbacks::abandon(&mut self.emu, frames);
+                    return Ok(Some(json!({"fault": error})));
+                }
+                let frame = run.borrow().guest_callbacks.last().cloned();
+                let Some(frame) = frame.filter(|frame| frame.borrow().handler.is_some()) else {
+                    return Ok(Some(json!("no coroutine handler waits")));
+                };
+                let is_x64 = self.emu.is_x64();
+                self.emu.reg_write(if is_x64 { arch::AMD64_REG_RAX } else { arch::X86_REG_EAX }, value);
+                guest_callbacks::resume(&mut self.emu, &frame)?;
+                let result = frame.borrow().result;
+                let mask = if is_x64 { u64::MAX } else { 0xFFFF_FFFF };
+                let is_waiting = run.borrow().guest_callbacks.contains(&frame);
+                Ok(Some(json!({
+                    "resume": value, "return": result.map(|value| value & mask), "is_waiting": is_waiting,
+                })))
+            }
+            "abandon" => {
+                let frames = std::mem::take(&mut self.emu.get_running_run()?.borrow_mut().guest_callbacks);
+                guest_callbacks::abandon(&mut self.emu, frames);
+                self.emu.set_stack_ptr(self.stack_pointer);
+                Ok(None)
+            }
+            "maps" => {
+                let maps = self.emu.get_mem_maps().iter().filter(|map| !is_module(map)).skip(self.map_count);
+                let maps: Vec<Value> = maps
+                    .map(|map| {
+                        let map = map.borrow();
+                        json!([map.base, map.size, map.get_tag(), map.free])
+                    })
+                    .collect();
+                Ok(Some(json!(maps)))
+            }
             "call" => {
+                let mask = if self.emu.ptr_size == 4 { 0xFFFF_FFFF } else { u64::MAX };
                 let argv: Vec<u64> = step[3]
                     .as_array()
                     .expect("arguments")
                     .iter()
-                    .map(|value| self.get_value(value))
+                    .map(|value| self.get_value(value) & mask)
                     .collect();
                 let (value, args) = match self.call(text(2), &argv) {
                     Ok(result) => result,
@@ -162,16 +223,16 @@ impl Session {
                         return Ok(Some(json!({"call": text(2), "error": true, "exception": error})));
                     }
                 };
-                let mask = if self.emu.ptr_size == 4 { 0xFFFF_FFFF } else { u64::MAX };
                 let value = value.map(|value| value & mask);
                 self.names.insert(text(1).to_owned(), value.unwrap_or(0));
                 let mut memory = serde_json::Map::new();
                 for (name, address, size) in &self.blocks {
                     let data = self.emu.mem_read(*address, *size);
-                    memory.insert(
-                        name.clone(),
-                        json!(data.map(|data| to_hex(&data)).unwrap_or("unmapped".to_owned())),
-                    );
+                    let data = data.map(|data| to_hex(&data)).unwrap_or("unmapped".to_owned());
+                    if self.contents.get(name) != Some(&data) {
+                        self.contents.insert(name.clone(), data.clone());
+                        memory.insert(name.clone(), json!(data));
+                    }
                 }
                 let last_error = if self.emu.is_kernel_mode { 0 } else { self.emu.get_last_error()? };
                 Ok(Some(json!({
@@ -181,6 +242,10 @@ impl Session {
             kind => panic!("unknown step {kind}"),
         }
     }
+}
+
+fn is_module(map: &Shared<MemMap>) -> bool {
+    map.borrow().get_tag().starts_with("emu.module.")
 }
 
 fn to_hex(data: &[u8]) -> String {
