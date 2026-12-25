@@ -63,7 +63,7 @@ impl StopReason {
         Self { kind, ..Self::default() }
     }
 
-    fn at(kind: &'static str, address: u64) -> Self {
+    pub fn at(kind: &'static str, address: u64) -> Self {
         Self { address: Some(address), ..Self::new(kind) }
     }
 }
@@ -343,12 +343,13 @@ impl WindowsEmulator {
     /// in the reserved range, such as the return hook, is not a fault of the guest, so it does not stop the debugger.
     pub fn end_run_on_fault(&mut self) {
         let pc = self.get_pc();
-        if !self.should_stop_on_faults || (EMU_RESERVED..EMU_RESERVED_END).contains(&pc) {
+        let is_reserved = (EMU_RESERVED..EMU_RESERVED_END).contains(&pc);
+        if !self.should_stop_on_faults || is_reserved {
+            self.has_unreported_fault = !is_reserved;
             self.end_run(None, false);
             return;
         }
-        self.pending_fault_stop =
-            Some(StopReason { signal: GDB_SIGSEGV, kind: "exception", address: Some(pc) });
+        self.pending_fault_stop = Some(StopReason { signal: GDB_SIGSEGV, ..StopReason::at("exception", pc) });
         self.stop_requested = true;
     }
 
@@ -400,6 +401,7 @@ impl WindowsEmulator {
             return Ok(false);
         }
         let run = self.run_queue.remove(0);
+        self.has_unreported_fault = false;
         self.clear_stack()?;
         self.prepare_run_context(run)?;
         Ok(true)
@@ -658,8 +660,9 @@ impl WindowsEmulator {
                 return Ok(());
             }
             address = self.get_pc();
-            if self.pending_fault_stop.is_some() || has_pending_stop() || (debugger.is_some() && is_stepping)
-            {
+            // A step ends the run if the exception that it raised ended the run.
+            let is_step_done = debugger.is_some() && is_stepping && self.native_exit.is_none();
+            if self.pending_fault_stop.is_some() || has_pending_stop() || is_step_done {
                 return Ok(());
             }
         }
@@ -695,6 +698,9 @@ impl WindowsEmulator {
                 _ => self.emu_eng.last_instruction(),
             };
             self.count_executed_instructions(run, limits, last);
+            if debugger.is_some_and(|debugger| debugger.stop_at_engine_exit(self, &exit)) {
+                return Ok(());
+            }
             match exit {
                 EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent => return Ok(()),
                 exit => {
@@ -887,6 +893,10 @@ impl WindowsEmulator {
             debugger.request_stop(StopReason::at("unsupported_api", address));
             return Ok(false);
         }
+        if debugger.is_some_and(|debugger| debugger.stop_at_api(address)) {
+            self.set_pc(address);
+            return Ok(false);
+        }
         self.native_exit = None;
         self.stop_requested = false;
         let exact = self.api_call_site.take().filter(|(entry, _)| *entry == address).map(|(_, site)| site);
@@ -1057,6 +1067,7 @@ impl WindowsEmulator {
                 crate::bail!(Windows, "A GDB bind host is required when gdb_port is set");
             };
             let debugger = GdbServer::start(self, port, &host)?;
+            self.should_stop_on_faults = true;
             let action = debugger.command_loop(self, None);
             let is_completed = if action.kill {
                 Ok(true)
@@ -1082,7 +1093,7 @@ impl WindowsEmulator {
         let mut action = action;
         let mut detached_resume_addr = None;
         let mut terminal_signal = 0;
-        self.should_stop_on_faults = debugger.is_some();
+        self.should_stop_on_faults &= debugger.is_some();
         self.pending_fault_stop = None;
         self.profiler.start_clock();
 
@@ -1121,7 +1132,7 @@ impl WindowsEmulator {
                 // finish_run keeps a pending Ctrl-C. Then report the fault while the registers of the fault are available.
                 server.finish_run(action);
                 let reason =
-                    StopReason { signal: terminal_signal, kind: "exception", address: Some(self.get_pc()) };
+                    StopReason { signal: terminal_signal, ..StopReason::at("exception", self.get_pc()) };
                 action = server.command_loop(self, Some(reason));
                 if action.kill {
                     return Ok(true);
@@ -1147,7 +1158,11 @@ impl WindowsEmulator {
             } else {
                 // Stop once more while the memory is mapped, so that the client can read the final state before the exit
                 // reply.
-                let action = debugger.command_loop(self, Some(StopReason::new("exit")));
+                let mut reason = StopReason::new("exit");
+                if self.has_unreported_fault {
+                    reason.signal = GDB_SIGSEGV;
+                }
+                let action = debugger.command_loop(self, Some(reason));
                 if action.kill {
                     return Ok(true);
                 }
@@ -1155,7 +1170,11 @@ impl WindowsEmulator {
                     debugger.close(self);
                     return Ok(true);
                 }
-                debugger.notify_exit(0);
+                if self.has_unreported_fault {
+                    debugger.notify_signal(GDB_SIGSEGV);
+                } else {
+                    debugger.notify_exit(0);
+                }
             }
         }
         Ok(true)

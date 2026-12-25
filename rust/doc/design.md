@@ -100,6 +100,18 @@ If the specification changes, compile it with the warnings of icicle's compiler 
 
 Look at this decision again if icicle supports several address spaces, or if an instruction that uses the specification gives a wrong result that a later commit corrects.
 
+## The GDB server
+
+`gdb.rs` runs on the thread of the emulator. While the target is stopped, this thread reads the socket itself. It polls for a short time before it sleeps, so a program that sends one command after the other does not wait for a thread to wake. While the target runs, a second thread reads the socket and stops the engine at Ctrl-C. The server collects its replies and sends them when no more commands wait, so a client can send many commands at once.
+
+No feature of the server adds work to each instruction or memory access:
+
+- A breakpoint marks the translated blocks that contain its address, and only these blocks run step by step. A new breakpoint removes the blocks at its address and no others.
+- A watchpoint removes the permission from its bytes, so only an access to these bytes leaves the compiled code.
+- A step in a range is one comparison for each block, in the run loop of `vm.rs`. During such a step, the JIT does not merge functions, because a merged function jumps to its blocks without the loop.
+
+`gdb/conditions.rs` evaluates the bytecode of the conditions.
+
 ## Known differences
 
 The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.

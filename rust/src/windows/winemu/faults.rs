@@ -134,6 +134,7 @@ impl WindowsEmulator {
             }
             EngineExit::WatchedWrite { address, size } => self.mark_dyn_code_written(address, size as u64),
             EngineExit::WatchedBlock { address } => self.hook_block(address)?,
+            EngineExit::LeftRange { .. } => {}
             EngineExit::Count | EngineExit::Timeout | EngineExit::ExitEvent => {}
         }
         Ok(EngineResult::Continue)

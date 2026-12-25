@@ -344,6 +344,36 @@ fn a_jump_to_unmapped_or_not_executable_memory_stops_at_the_target_of_the_jump()
 }
 
 #[test]
+fn a_target_that_gets_the_signal_of_a_fault_runs_as_without_a_debugger() {
+    // mov dword [esp - 0x100], 0xc3402ab0; lea eax, [esp - 0x100]; jmp eax; and on the stack: mov al, 0x2a; inc eax; ret
+    let mut target = Target::start_code("c7842400ffffffb02a40c38d842400ffffffffe0");
+    target.client.insert("QPassSignals:b;e");
+    let runs = target.finish();
+    assert_eq!(get_error_types(&runs), [None]);
+    assert_eq!(runs[0].return_value.map(|value| value & 0xFF), Some(0x2B));
+
+    // mov eax, [0]: the target stops only at its end.
+    let mut target = Target::start_code("a100000000");
+    target.client.insert("QPassSignals:b");
+    target.client.resume("c", "T0b", "");
+    assert_eq!(target.client.query("c"), "X0b");
+    assert_eq!(get_error_types(&target.wait()), [Some("invalid_read")]);
+}
+
+#[test]
+fn a_step_of_an_instruction_whose_fault_ends_the_run_gives_the_fault() {
+    // mov eax, 0x28; jmp eax
+    let mut target = Target::start_code("b828000000ffe0");
+    target.client.insert("QPassSignals:b");
+    let address = target.addresses[0];
+    target.client.resume(&format!("vCont;r{:x},{:x}", address, address + 7), "T05", "");
+    assert_eq!(target.client.read_register(EIP), 0x28);
+    target.client.resume("vCont;s", "T0b", "");
+    assert_eq!(target.client.query("c"), "X0b");
+    assert_eq!(get_error_types(&target.wait()), [Some("invalid_fetch")]);
+}
+
+#[test]
 fn a_fault_that_a_handler_declines_stops_once() {
     for (fault, offset) in [("a100000000", 0x13), ("31c9f7f1", 0x15)] {
         // push handler; push fs:[0]; mov fs:[0], esp; fault; ret
@@ -501,4 +531,89 @@ fn a_patch_of_an_api_entry_replaces_the_api() {
     target.client.insert(&packet);
     let runs = target.finish();
     assert_eq!((runs[0].api_call_count, runs[0].return_value), (0, Some(42)));
+}
+
+#[test]
+fn a_conditional_breakpoint_stops_only_when_its_condition_is_true() {
+    // mov ecx, 0x1000; loop: dec ecx; jnz loop; ret
+    let code = "b9001000004975fdc3";
+    let mut target = Target::start_code(code);
+    let dec = target.addresses[0] + 5;
+    target.client.insert(&format!("Z0,{dec:x},1;Xa,26000124000001231327"));
+    target.client.resume("c", "T05", "swbreak:;");
+    assert_eq!(target.client.read_register(1), 0x123);
+    // The new condition replaces the old one.
+    target.client.insert(&format!("Z0,{dec:x},1;X7,26000122051327"));
+    target.client.resume("c", "T05", "swbreak:;");
+    assert_eq!(target.client.read_register(1), 5);
+    let runs = target.finish();
+    assert_eq!(get_error_types(&runs), [None]);
+}
+
+#[test]
+fn a_range_step_stops_when_the_pc_leaves_the_range() {
+    // call f; ret; at 0x40, f: nop; ret
+    let mut code = "e83b000000c3".to_owned();
+    while code.len() < 0x80 {
+        code += "90";
+    }
+    code += "90c3";
+    let mut target = Target::start_code(&code);
+    let address = target.addresses[0];
+    let [main, function] =
+        [address, address + 0x40].map(|begin| format!("vCont;r{begin:x},{:x}:1", begin + 0x40));
+    for (resume, pc) in [(main, address + 0x40), (function, address + 5)] {
+        target.client.resume(&resume, "T05", "");
+        assert_eq!(target.client.read_register(EIP), pc);
+    }
+    target.finish();
+}
+
+#[test]
+fn a_range_step_stops_at_the_next_instruction_after_the_range() {
+    // inc ecx; inc ecx; inc ecx; ret
+    let mut target = Target::start_code("414141c3");
+    let address = target.addresses[0];
+    let before = target.client.read_register(1);
+    target.client.resume(&format!("vCont;r{address:x},{:x}", address + 2), "T05", "");
+    assert_eq!((target.client.read_register(EIP), target.client.read_register(1)), (address + 2, before + 2));
+    target.finish();
+}
+
+#[test]
+fn a_range_step_from_an_api_stops_when_the_api_returns_outside_the_range() {
+    let mut target = Target::start(&[], load_api_caller);
+    let [address, entry] = target.addresses[..] else { unreachable!() };
+    target.client.resume(&format!("vCont;r{address:x},{:x}", address + 0x40), "T05", "");
+    assert_eq!(target.client.read_register(EIP), entry);
+    target.client.resume(&format!("vCont;r{address:x},{:x}", address + 7), "T05", "");
+    assert_eq!(
+        (target.client.read_register(EIP), target.client.read_registers()[EAX]),
+        (address + 7, 0x13579)
+    );
+    target.finish();
+}
+
+#[test]
+fn a_range_step_stops_once_at_an_api_and_then_runs_it() {
+    let mut target = Target::start(&[], load_api_caller);
+    let [address, entry] = target.addresses[..] else { unreachable!() };
+    let resume = format!("vCont;r{address:x},{:x}", address + 0x40);
+    target.client.resume(&resume, "T05", "");
+    assert_eq!(target.client.read_register(EIP), entry);
+    let ret = address + 7;
+    target.client.insert(&format!("Z1,{ret:x},1"));
+    target.client.resume(&resume, "T05", "hwbreak:;");
+    assert_eq!((target.client.read_register(EIP), target.client.read_registers()[EAX]), (ret, 0x13579));
+    target.finish();
+}
+
+#[test]
+fn a_range_step_from_outside_the_range_runs_one_instruction() {
+    // nop; nop; nop; ret
+    let mut target = Target::start_code("909090c3");
+    let address = target.addresses[0];
+    target.client.resume(&format!("vCont;r{:x},{:x}", address + 2, address + 3), "T05", "");
+    assert_eq!(target.client.read_register(EIP), address + 1);
+    target.finish();
 }

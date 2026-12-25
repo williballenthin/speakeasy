@@ -227,3 +227,30 @@ fn a_full_device_is_a_write_error() {
     let output = run(&["-t", &target, "--raw", "--arch", "x86", "-o", "/dev/full"]);
     check_exit(&output, 1, "error: failed to write the report: No space left on device");
 }
+
+#[test]
+fn the_log_gives_the_free_port_of_the_gdb_server() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let directory = Directory::new("gdb-port");
+    let target = directory.write("ret.bin", b"\xc3");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_speakeasy"))
+        .args(["-t", &target, "--raw", "--arch", "x86", "--gdb", "--gdb-port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = BufReader::new(process.stderr.take().unwrap());
+    let address = log
+        .lines()
+        .find_map(|line| line.unwrap().split_once("listening on ").map(|(_, rest)| rest.to_owned()))
+        .expect("the log has no address");
+    let mut client = std::net::TcpStream::connect(address.split(',').next().unwrap()).unwrap();
+    client.write_all(b"$?#3f").unwrap();
+    let mut reply = [0; 5];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"+$T05");
+    process.kill().unwrap();
+    process.wait().unwrap();
+}

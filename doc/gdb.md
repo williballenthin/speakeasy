@@ -169,6 +169,20 @@ A `Z0` or `Z1` breakpoint of kind 0 stops at one instruction, as a breakpoint of
 
 The server sends an empty reply to an optional packet that it does not support, as RSP requires. The server does not implement non-stop mode, multiprocess mode, reverse execution or remote file I/O.
 
+## Packets for programs that drive the emulator
+
+A program can use the server to find something in a run, for example the first instruction that runs in a section. Each stop that goes to the client costs about 30 µs in the Rust version, so the packets of this section keep the decision "stop or continue" in the emulator. All of them are packets of GDB. The server of the Rust version supports them, and the server of the Python version does not.
+
+`--gdb-port 0` lets the system choose a free port. The log line "Native GDB server listening on" on stderr gives the address and the port.
+
+`vCont;r<begin>,<end>` runs the target until the pc leaves the range, as the range stepping of GDB does. The code in the range runs at its usual speed. An API call leaves the range, so the target stops at the entry of the API. When the client continues with the same range, the API runs, and the target goes on in the range. With the range of a section, the target stops at each API call and at each jump into another section. If the pc is outside the range in the code of the guest, the target runs one instruction.
+
+A `Z1` breakpoint whose kind is the length of a range stops at the first instruction that runs in it. A condition can follow a breakpoint, as GDB sends it: `Z1,<address>,<kind>;X<length>,<bytecode>`. The server evaluates the [agent bytecode](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Agent-Expressions.html) at each hit and stops only if a condition is true or fails. It does not have trace state variables, so a condition that reads one stops the target.
+
+`QCatchSyscalls:1` stops the target at the instructions `syscall` and `sysenter`, with the number of the system call in `syscall_entry`. The numbers of the system calls to catch can follow.
+
+`QPassSignals:b` passes the faults to the target. The target then runs as it does without a debugger: the emulator handles each fault, and also runs code in memory without execute permission. When a fault ends the last run, the final stop is `T0b`, and `X0b` follows it.
+
 ## Limitations
 
 - One debugger client can connect to a Speakeasy instance.

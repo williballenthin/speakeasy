@@ -9,6 +9,7 @@ use crate::{
     report::{AccessType, ErrorInfo, ErrorType, RegionInfo},
     shared::Shared,
     windows::{
+        common::{EMU_RESERVED, EMU_RESERVED_END},
         loaders::{RuntimeModule, get_prot_string},
         winemu::WindowsEmulator,
     },
@@ -334,6 +335,13 @@ impl WindowsEmulator {
     }
 
     // Symbols
+
+    /// Whether an address is an API entry, a trap or a return address, and not code of the guest.
+    pub fn is_emulator_code(&self, address: u64) -> bool {
+        self.get_mod_from_addr(address).is_some_and(|module| Self::is_synthetic(&module))
+            || self.api_registry.overlaps_traps(address, 1)
+            || (EMU_RESERVED..EMU_RESERVED_END).contains(&address)
+    }
 
     fn get_auxiliary_symbol(&self, address: u64) -> Option<String> {
         if self.api_registry.overlaps_traps(address, 1) {

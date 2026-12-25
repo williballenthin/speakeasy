@@ -113,6 +113,8 @@ pub enum VmExit {
     Fetch { address: u64, is_mapped: bool },
     /// The PC is at an instruction that the engine runs, or that the processor does not know, see `system`.
     System,
+    /// The PC is outside the range of `Vm::set_code_range`.
+    LeftRange { address: u64 },
     /// The PC is at a division that fails.
     DivideError,
     /// The PC is at an instruction whose memory operand must have an aligned address.
@@ -262,6 +264,16 @@ pub struct Region {
     pub perms: u8,
 }
 
+/// The addresses where the guest can run, and the address outside of them where it starts.
+struct CodeRange {
+    begin: u64,
+    /// The distance from the first to the last address.
+    length: u64,
+    start: Option<u64>,
+}
+
+const ALL_CODE: CodeRange = CodeRange { begin: 0, length: u64::MAX, start: None };
+
 pub struct Vm {
     pub cpu: Box<Cpu>,
     lifter: BlockLifter,
@@ -273,6 +285,10 @@ pub struct Vm {
     /// The blocks in the JIT. They have no p-code after the compilation.
     compiled_blocks: Vec<Block>,
     compiled_infos: CompiledBlocks,
+    /// The setting of `set_function_merging`.
+    is_merging_enabled: bool,
+    /// Whether the JIT merges functions now. It does not while a range limits the guest.
+    is_merging: bool,
     /// The number of functions that the run loop calls before it records the calls.
     calls_to_recording: u64,
     /// The value of `calls_to_recording` after the last recording.
@@ -307,6 +323,7 @@ pub struct Vm {
     watched_code: Vec<(u64, u64)>,
     watched_writes: Vec<(u64, u64)>,
     watched_accesses: Vec<AccessWatch>,
+    code_range: CodeRange,
     /// Whether the memory of `watched_accesses` has its usual permissions, while a watched access runs.
     is_watch_paused: bool,
     /// The pages that the guest can run without execute permission.
@@ -460,6 +477,8 @@ impl Vm {
             functions: Vec::new(),
             compiled_blocks: Vec::new(),
             compiled_infos,
+            is_merging_enabled: true,
+            is_merging: true,
             calls_to_recording: MIN_RECORDING_INTERVAL,
             recording_interval: MIN_RECORDING_INTERVAL,
             recording: Vec::new(),
@@ -483,6 +502,7 @@ impl Vm {
             watched_code: Vec::new(),
             watched_writes: Vec::new(),
             watched_accesses: Vec::new(),
+            code_range: ALL_CODE,
             is_watch_paused: false,
             executable_pages: BTreeSet::new(),
             regions: Vec::new(),
@@ -538,6 +558,7 @@ impl Vm {
 
     /// Run at most `fuel` instructions.
     pub fn run(&mut self, fuel: u64) -> VmExit {
+        self.update_function_merging();
         self.cpu.update_fuel(fuel);
         let exit = self.run_blocks();
         self.cpu.update_fuel(0);
@@ -566,7 +587,11 @@ impl Vm {
             self.resume(suspended)
         } else {
             self.cpu.update_fuel(1);
-            match self.get_or_lift((self.pc(), true)) {
+            let group = match self.leave_range(self.pc()) {
+                Some(exit) => Err(exit),
+                None => self.get_or_lift((self.pc(), true)),
+            };
+            match group {
                 Ok(group) => self.interpret(group.blocks.0, 0, 0),
                 Err(exit) => Some(exit),
             }
@@ -647,6 +672,9 @@ impl Vm {
                 return VmExit::Fuel;
             }
             let pc = self.pc();
+            if let Some(exit) = self.leave_range(pc) {
+                return exit;
+            }
             if self.jit.lookup_fast(pc).is_some() {
                 if let Some(exit) = self.run_compiled(pc) {
                     return exit;
@@ -676,6 +704,17 @@ impl Vm {
                 return exit;
             }
         }
+    }
+
+    #[inline(always)]
+    fn is_in_range(&self, pc: u64) -> bool {
+        pc.wrapping_sub(self.code_range.begin) <= self.code_range.length
+    }
+
+    #[inline(always)]
+    fn leave_range(&self, pc: u64) -> Option<VmExit> {
+        let is_allowed = self.is_in_range(pc) || self.code_range.start == Some(pc);
+        (!is_allowed).then_some(VmExit::LeftRange { address: pc })
     }
 
     /// Run a block group in the interpreter. The registers are correct only at some places in a block, see
@@ -748,7 +787,8 @@ impl Vm {
         self.handle_stop(block, offset)
     }
 
-    /// Call the function at the PC, up to `limit` times. Return the rest of the limit.
+    /// Call the function at the PC, up to `limit` times, until the guest leaves the range of `set_code_range`. Return the
+    /// rest of the limit.
     fn call_functions(&mut self, pc: u64, limit: u64, mut record: impl FnMut(Call)) -> u64 {
         let mut address = pc;
         let mut remaining = limit;
@@ -763,6 +803,9 @@ impl Vm {
             }
             address = next;
             remaining -= 1;
+            if !self.is_in_range(next) {
+                break;
+            }
         }
         remaining
     }
@@ -1361,6 +1404,17 @@ impl Vm {
     /// Set whether the JIT compiles the code of more than one entry into one function. If it does not, the run loop sees
     /// the address of each block that the guest goes to from another block.
     pub fn set_function_merging(&mut self, is_enabled: bool) {
+        self.is_merging_enabled = is_enabled;
+    }
+
+    /// Merge functions only if the setting allows it and the run loop does not have to compare the address of each block
+    /// with a range.
+    fn update_function_merging(&mut self) {
+        let is_enabled = self.is_merging_enabled && self.code_range.start.is_none();
+        if is_enabled == self.is_merging {
+            return;
+        }
+        self.is_merging = is_enabled;
         self.recording.clear();
         self.recording_interval = MIN_RECORDING_INTERVAL;
         self.calls_to_recording = if is_enabled { MIN_RECORDING_INTERVAL } else { u64::MAX };
@@ -1559,6 +1613,17 @@ impl Vm {
         for AccessWatch { begin, end, .. } in changed.copied().collect::<Vec<_>>() {
             self.update_protection(begin & !0xfff, end | 0xfff);
         }
+    }
+
+    /// Stop the guest when the PC is outside a range at the start of a block, or remove the limit. `end` is inclusive.
+    ///
+    /// The guest can be outside the range when it starts. It does not stop at this address.
+    pub fn set_code_range(&mut self, range: Option<(u64, u64)>) {
+        self.code_range = range.map_or(ALL_CODE, |(begin, end)| CodeRange {
+            begin,
+            length: end - begin,
+            start: Some(self.pc()),
+        });
     }
 
     /// Let the guest run the code of a page, and keep the permissions of its region.

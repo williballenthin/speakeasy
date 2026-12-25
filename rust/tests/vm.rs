@@ -444,6 +444,45 @@ fn stops_before_each_access_to_watched_memory() {
 }
 
 #[test]
+fn stops_when_the_guest_leaves_a_range_of_code() {
+    // jmp 8; nop...; 8: inc ecx; inc ecx; inc ecx; jmp 0
+    let code = "eb06 909090909090 41 41 41 ebf3";
+    for tier in TIERS {
+        let mut guest = Guest::new(code, tier);
+        guest.set(arch::X86_REG_EIP, CODE);
+        for round in 1..5 {
+            guest.engine.set_code_range(Some((CODE + 8, CODE + 9)));
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::LeftRange { address: CODE + 10 });
+            assert_eq!(guest.get(arch::X86_REG_ECX), round * 3 - 1);
+            guest.engine.set_code_range(Some((CODE + 8, CODE + 12)));
+            assert_eq!(guest.engine.start(CODE + 10, None, 0), EngineExit::LeftRange { address: CODE });
+        }
+    }
+}
+
+/// The JIT has the loop and the function that it calls in one function before the range is set.
+#[test]
+fn stops_when_a_long_loop_leaves_a_range_of_code() {
+    // 1: call f; jmp 1b; nop; f: inc ecx; ret
+    let code = "e803000000 ebf9 90 41 c3";
+    for tier in TIERS {
+        let mut guest = Guest::new(code, tier);
+        assert_eq!(guest.engine.start(CODE, None, 1_000_000), EngineExit::Count);
+        for _ in 0..2 {
+            guest.engine.set_code_range(Some((CODE, CODE + 6)));
+            let (address, count) = (guest.get(arch::X86_REG_EIP), guest.get(arch::X86_REG_ECX));
+            let exit = guest.engine.start(address, None, 1_000_001);
+            assert_eq!(
+                (exit, guest.get(arch::X86_REG_ECX)),
+                (EngineExit::LeftRange { address: CODE + 8 }, count)
+            );
+            guest.engine.set_code_range(None);
+            assert_eq!(guest.engine.start(CODE + 8, None, 1_000_002), EngineExit::Count);
+        }
+    }
+}
+
+#[test]
 fn runs_the_code_before_a_page_that_is_not_mapped() {
     for tier in TIERS {
         let mut guest = Guest::new("", tier);
