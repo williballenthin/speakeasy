@@ -26,15 +26,15 @@ The `release` profile has line tables for debuggers and profilers, and the `dist
 
 ## WebAssembly
 
-The directory `wasm` has Speakeasy as a WebAssembly module and a demo page. The page emulates a program in the browser and shows its API calls. The build needs the Rust target `wasm32-wasip1` and the LLVM tools (`clang`, `clang-cl`, `lld-link` and `llvm-dlltool`):
+The crate in `wasm` is Speakeasy as a WebAssembly module. Its build needs the Rust target `wasm32-wasip1` and `clang`. `run.mjs` runs the module in Node:
 
 ```console
 $ rustup target add wasm32-wasip1
-$ sh wasm/build.sh
-$ python3 -m http.server -d wasm/dist
+$ cargo build --profile dist --target wasm32-wasip1 -p speakeasy-wasm
+$ node wasm/run.mjs target/wasm32-wasip1/dist/speakeasy_wasm.wasm sample.exe > report.json
 ```
 
-`node wasm/web/run.mjs wasm/dist/speakeasy.wasm sample.exe > report.json` runs the module without a browser.
+The tests of the engine and of the reports also run on this target: `cargo test --target wasm32-wasip1 --test vm --test instructions --test reports`.
 
 ## Test
 

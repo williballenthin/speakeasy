@@ -102,10 +102,6 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
-# the module of the demo page, see wasm/build.sh
-[profile.wasm]
-inherits = "dist"
-
 [profile.dev]
 debug = "line-tables-only"
 opt-level = 1

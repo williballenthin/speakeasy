@@ -1,4 +1,4 @@
-//! The interface of the WebAssembly module. `web/worker.js` is its caller.
+//! The interface of the WebAssembly module. `run.mjs` is an example of a caller.
 //!
 //! The caller writes the program and the options into buffers of `allocate`, and calls `emulate`. One instance of the
 //! module emulates one program.
