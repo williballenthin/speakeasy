@@ -508,6 +508,24 @@ fn sparse_payloads_are_the_same_as_whole_payloads() {
     }
 }
 
+/// The data contains the offset of each page of a sparse payload before the page, so both have the same bytes in the same
+/// order.
+#[test]
+fn a_payload_with_the_offsets_of_another_payload_has_another_key() {
+    const PAGE: usize = 0x1000;
+    const COUNT: usize = 513;
+    let page = [0x41; PAGE];
+    let get_parts = || (0..COUNT).map(|i| ((i * PAGE) as u64, &page[..]));
+    let data: Vec<u8> =
+        get_parts().flat_map(|(offset, page)| [&offset.to_le_bytes(), page].concat()).collect();
+    // The first part of the data starts at the first page, because its offset is the offset of the data.
+    let data = &data[8..];
+    let mut store = artifacts::ArtifactStore::new();
+    let key = store.put_bytes(data);
+    assert_eq!(data.len(), (COUNT + 1) * PAGE);
+    assert_ne!(store.put_sparse(data.len() as u64, get_parts), key);
+}
+
 #[test]
 fn strings_are_the_matches_of_the_patterns() {
     let find = |pattern: &str, data: &[u8]| -> Vec<(usize, Vec<u8>)> {

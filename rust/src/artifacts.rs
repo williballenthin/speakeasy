@@ -74,6 +74,7 @@ impl ArtifactStore {
         hasher.write(&size.to_le_bytes());
         for (offset, data) in get_parts() {
             hasher.write(&offset.to_le_bytes());
+            hasher.write(&(data.len() as u64).to_le_bytes());
             hasher.write(data);
         }
         let key = hasher.finish_128();
