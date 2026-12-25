@@ -696,6 +696,10 @@ pub struct Process {
     pub token: Shared<Token>,
     pub pe: Option<Shared<RuntimeModule>>,
     pub pe_data: Option<Vec<u8>>,
+    /// The SHA-256 of the file of the image.
+    pub image_hash: Option<String>,
+    /// The process that created this process.
+    pub parent: Option<Shared<Process>>,
     pub is_modified: bool,
     pub veh_handlers: Vec<u64>,
     pub next_tls_index: u32,
@@ -718,6 +722,18 @@ pub struct Process {
     pub title: String,
 }
 
+/// Split a command line into the program name and the rest as CreateProcess does: a quoted name ends at the next quote, any
+/// other at white space.
+pub fn split_program_name(cmdline: &str) -> (&str, &str) {
+    // Unicode white space, and the ASCII separators 0x1C to 0x1F
+    let is_space = |c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c);
+    let head = cmdline.trim_start_matches(is_space);
+    match head.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+        None => head.split_once(is_space).unwrap_or((head, "")),
+    }
+}
+
 /// Get the index of STD_INPUT_HANDLE, STD_OUTPUT_HANDLE or STD_ERROR_HANDLE in the standard handles.
 fn get_std_handle_index(device: u64) -> Option<usize> {
     match device as u32 {
@@ -729,6 +745,18 @@ fn get_std_handle_index(device: u64) -> Option<usize> {
 }
 
 impl Process {
+    /// Get the processes that led to this process, from its parent on.
+    pub fn get_ancestors(&self) -> impl Iterator<Item = Shared<Process>> {
+        std::iter::successors(self.parent.clone(), |process| process.borrow().parent.clone())
+    }
+
+    /// Get the command line without the name of this program, which a copy of the program has not in common.
+    pub fn get_arguments(&self) -> &str {
+        let (name, rest) = split_program_name(&self.cmdline);
+        let is_program = winpath::file_stem(name).eq_ignore_ascii_case(winpath::file_stem(&self.path));
+        if is_program { rest.trim() } else { self.cmdline.trim() }
+    }
+
     pub fn new(emu: &mut WindowsEmulator, options: ProcessOptions) -> Result<Shared<Self>> {
         let ProcessOptions { pe, user_modules, name, path, cmdline, base, session, fixed_peb, cd } = options;
         // Make ActiveProcessLinks an empty list. ntoskrnl::EPROCESS gives the offsets.
@@ -766,6 +794,8 @@ impl Process {
             token,
             pe,
             pe_data: None,
+            image_hash: None,
+            parent: None,
             is_modified: false,
             veh_handlers: Vec::new(),
             next_tls_index: 0,

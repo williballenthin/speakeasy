@@ -773,6 +773,40 @@ fn a_child_that_cannot_load_keeps_the_strings_of_the_process_before_it() {
     assert_eq!(get_strings(0x1000_0000, false), (2, false));
     // The address of kernel32.
     assert_eq!(get_strings(0x7700_0000, false), (1, true));
-    // The command line of the child takes the base of the parent.
-    assert_eq!(get_strings(0x40_0000, true), (1, true));
+    // The command line of the child does not take the base of the parent.
+    assert_eq!(get_strings(0x40_0000, true), (2, false));
+}
+
+#[test]
+fn a_chain_of_child_processes_ends() {
+    // The program starts c:\\child.exe, which is a copy of the program.
+    let run = |is_each_copy_different: bool| {
+        let program = fixtures::read_program("parent_x86.exe");
+        let mut se = make_speakeasy(&[("total_time", 30.0)]);
+        let parent = se.load_module(None, Some(program.clone()), None).unwrap();
+        se.emu().unwrap().fileman.add_existing_file("c:\\child.exe", program.clone());
+        let mut copy = program;
+        se.add_api_hook(
+            move |emu, _, original, arguments| {
+                if is_each_copy_different {
+                    copy.push(0);
+                    FileManager::remove_file(emu, "c:\\child.exe");
+                    emu.fileman.add_existing_file("c:\\child.exe", copy.clone());
+                }
+                original.unwrap()(emu, arguments)
+            },
+            "kernel32",
+            "CreateProcessA",
+            0,
+            None,
+        );
+        se.run_module(&parent, None).unwrap();
+        let report = se.get_report().unwrap();
+        let errors: Vec<_> =
+            report.errors.iter().map(|error| error.context_summary.clone().unwrap()).collect();
+        (report.runs.len(), errors)
+    };
+    let equal = "c:\\child.exe: two processes before it ran the same image with the same arguments";
+    assert_eq!(run(false), (2, vec![equal.to_owned()]));
+    assert_eq!(run(true), (17, vec!["c:\\child.exe: the chain of processes is too long".to_owned()]));
 }

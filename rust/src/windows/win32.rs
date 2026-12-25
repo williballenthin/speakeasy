@@ -63,6 +63,24 @@ fn get_service_main_char_width(export_name: &str) -> usize {
     if export_name.ends_with('A') { 1 } else { 2 }
 }
 
+/// The largest number of processes that lead to a child process that runs.
+const MAX_PROCESS_DEPTH: usize = 16;
+
+/// A child process does not run if this number of its ancestors ran the same image with the same arguments.
+const MAX_EQUAL_ANCESTORS: usize = 2;
+
+/// Get the reason if a child process does not run because it continues a chain of processes that can have no end.
+fn find_chain_end(child: &Process) -> Option<&'static str> {
+    let is_equal = |process: &Shared<Process>| {
+        let process = process.borrow();
+        process.image_hash == child.image_hash && process.get_arguments() == child.get_arguments()
+    };
+    if child.get_ancestors().filter(is_equal).count() >= MAX_EQUAL_ANCESTORS {
+        return Some("two processes before it ran the same image with the same arguments");
+    }
+    (child.get_ancestors().count() > MAX_PROCESS_DEPTH).then_some("the chain of processes is too long")
+}
+
 impl WindowsEmulator {
     /// Get the command line of the current process, or an empty string if there is no process.
     pub fn get_command_line(&self) -> String {
@@ -347,6 +365,7 @@ impl WindowsEmulator {
             }
         };
         self.input.borrow_mut().pid = Some(process.borrow().id);
+        process.borrow_mut().image_hash = self.input.borrow().sha256.clone();
 
         let thread = self.new_process_thread(&process, stack_commit)?;
         for run in &startup {
@@ -421,6 +440,12 @@ impl WindowsEmulator {
             return Ok(false);
         };
         let path = child.borrow().path.clone();
+        child.borrow_mut().image_hash = Some(get_sha256(&data));
+        if let Some(reason) = find_chain_end(&child.borrow()) {
+            self.find_memory_strings()?;
+            self.skip_child_process(child, reason);
+            return Ok(false);
+        }
         let image = Pe::parse(&data).map(make_pe_image);
         // A child that does not run leaves the strings of the process before it in the report.
         let replaced =
@@ -441,7 +466,16 @@ impl WindowsEmulator {
         let thread = child.borrow().threads[0].clone();
         self.set_current_process(child);
         self.curr_thread = Some(thread.clone());
-        self.init_crt_command_line()?;
+        // The command line comes before the image, and must not take its base.
+        let reserved = image.as_ref().ok().filter(|image| self.is_base_free(image, None));
+        if let Some(image) = reserved {
+            self.mem_reserve(image.image_size, Some(image.image_base), None, None, 0, false)?;
+        }
+        let result = self.init_crt_command_line();
+        if let Some(image) = reserved {
+            self.mem_unreserve(image.image_base);
+        }
+        result?;
 
         let module = image.and_then(|mut image| {
             image.name = winpath::file_stem(&path).to_owned();

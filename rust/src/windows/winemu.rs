@@ -53,7 +53,9 @@ use crate::{
         loaders::{ImageSource, RuntimeModule},
         module_loader::ModuleLoader,
         netman::NetworkManager,
-        objman::{HandleAllocator, Object, ObjectManager, Process, ProcessOptions, Thread},
+        objman::{
+            HandleAllocator, Object, ObjectManager, Process, ProcessOptions, Thread, split_program_name,
+        },
         regman::{RegistryManager, WINDOWS_CURRENT_VERSION_KEY, get_program_files_values},
         sessman::SessionManager,
         thread_context,
@@ -900,12 +902,7 @@ impl WindowsEmulator {
         let file_path = if !path.is_empty() {
             path.trim_matches(is_space).trim_matches('"')
         } else {
-            // As CreateProcess does: a quoted program name ends at the next quote, any other at white space
-            let head = cmdline.trim_start_matches(is_space);
-            match head.strip_prefix('"') {
-                Some(quoted) => quoted.split('"').next().unwrap_or(""),
-                None => head.split(is_space).next().unwrap_or(""),
-            }
+            split_program_name(cmdline).0
         };
         if file_path.is_empty() {
             bail!(FileSystem, "process creation needs a program name");
@@ -921,6 +918,7 @@ impl WindowsEmulator {
         // Give the values to the constructor, because it writes them into the PEB ProcessParameters.
         let process =
             Process::new(self, ProcessOptions { path: file_path, cmdline, cd, ..Default::default() })?;
+        process.borrow_mut().parent = self.get_current_process();
         self.om.add_object(process.clone().into());
 
         // A program such as cmd.exe has placeholder data in the default config. It gets a synthetic module, so that the

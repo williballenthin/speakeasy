@@ -500,11 +500,6 @@ impl WindowsEmulator {
     pub(crate) fn is_base_free(&self, image: &LoadedImage, replaced: Option<u64>) -> bool {
         let base = image.image_base;
         let Some(end) = base.checked_add(image.image_size) else { return false };
-        // The child allocates its command line before its image. If the memory below the base is full, the command line
-        // takes the base.
-        if !self.get_valid_ranges(ALLOCATION_GRANULARITY, None, None).is_ok_and(|(free, _)| free < base) {
-            return false;
-        }
         let is_reserved = base < ALLOCATION_GRANULARITY || (base < EMU_RESERVED_END && end > EMU_RESERVED);
         let mut others = self.get_mem_maps().get_in_range(base, end).chain(&self.memory.mem_reserves);
         !is_reserved
