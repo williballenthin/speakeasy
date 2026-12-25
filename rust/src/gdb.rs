@@ -20,7 +20,7 @@ use indexmap::{IndexMap, IndexSet};
 
 use crate::{
     common::{HookId, PERM_MEM_WRITE},
-    engines::{icicle_eng::EngineExit, vm::CodeRange},
+    engines::icicle_eng::EngineExit,
     errors::{EmuError, Result},
     windows::winemu::{ExitEvent, ResumeAction, StopReason, WindowsEmulator},
     winenv::arch,
@@ -900,7 +900,13 @@ impl GdbServer {
     /// Stop the target at an exit of the engine that the client asked for. Return `false` if it does not stop.
     pub fn stop_at_engine_exit(&self, emu: &mut WindowsEmulator, exit: &EngineExit) -> bool {
         let reason = match *exit {
-            EngineExit::EnteredRange { address } => {
+            EngineExit::LeftRange { address } => {
+                if emu.api_registry.overlaps_traps(address, 1) {
+                    // The entry of an API can jump to a trap, and the step stops when the target calls the API.
+                    let range = self.target.step_range.get().map(|(begin, end)| (begin, end - 1));
+                    emu.emu_eng.set_code_range(range);
+                    return false;
+                }
                 // If the address is an API, this is the stop for its call.
                 self.target.reported_call.set(Some(address));
                 StopReason::new("step")
@@ -1100,20 +1106,13 @@ impl GdbServer {
 
     /// Stop the target when the pc leaves a range. A call of an API leaves it too.
     fn step_in_range(&self, emu: &mut WindowsEmulator, begin: u64, end: u64) {
-        if self.target.step_range.replace(Some((begin, end))) == Some((begin, end)) {
-            return;
-        }
-        let mut ranges = vec![CodeRange { begin, end: end - 1, group: 0, is_stop: false }];
-        if begin > 0 {
-            ranges.insert(0, CodeRange { begin: 0, end: begin - 1, group: 1, is_stop: true });
-        }
-        ranges.push(CodeRange { begin: end, end: u64::MAX, group: 1, is_stop: true });
-        emu.emu_eng.set_code_ranges(ranges);
+        self.target.step_range.set(Some((begin, end)));
+        emu.emu_eng.set_code_range(Some((begin, end - 1)));
     }
 
     fn end_range_step(&self, emu: &mut WindowsEmulator) {
         if self.target.step_range.take().is_some() {
-            emu.emu_eng.set_code_ranges(Vec::new());
+            emu.emu_eng.set_code_range(None);
         }
     }
 

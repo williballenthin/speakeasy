@@ -570,6 +570,31 @@ fn a_range_step_stops_when_the_pc_leaves_the_range() {
 }
 
 #[test]
+fn a_range_step_stops_at_the_next_instruction_after_the_range() {
+    // inc ecx; inc ecx; inc ecx; ret
+    let mut target = Target::start_code("414141c3");
+    let address = target.addresses[0];
+    let before = target.client.read_register(1);
+    target.client.resume(&format!("vCont;r{address:x},{:x}", address + 2), "T05", "");
+    assert_eq!((target.client.read_register(EIP), target.client.read_register(1)), (address + 2, before + 2));
+    target.finish();
+}
+
+#[test]
+fn a_range_step_from_an_api_stops_when_the_api_returns_outside_the_range() {
+    let mut target = Target::start(&[], load_api_caller);
+    let [address, entry] = target.addresses[..] else { unreachable!() };
+    target.client.resume(&format!("vCont;r{address:x},{:x}", address + 0x40), "T05", "");
+    assert_eq!(target.client.read_register(EIP), entry);
+    target.client.resume(&format!("vCont;r{address:x},{:x}", address + 7), "T05", "");
+    assert_eq!(
+        (target.client.read_register(EIP), target.client.read_registers()[EAX]),
+        (address + 7, 0x13579)
+    );
+    target.finish();
+}
+
+#[test]
 fn a_range_step_stops_once_at_an_api_and_then_runs_it() {
     let mut target = Target::start(&[], load_api_caller);
     let [address, entry] = target.addresses[..] else { unreachable!() };

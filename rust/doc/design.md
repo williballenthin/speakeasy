@@ -62,8 +62,7 @@ No feature of the server adds work to each instruction or memory access:
 
 - A breakpoint marks the translated blocks that contain its address, and only these blocks run step by step. A new breakpoint removes the blocks at its address and no others.
 - A watchpoint removes the permission from its bytes, so only an access to these bytes leaves the compiled code.
-- A code range is one comparison for each block, in the run loop of `vm.rs`: the loop keeps the addresses around the current pc where the range does not change. If compiled blocks jump to each other without the loop, this comparison must move into the blocks.
-- New code is found when the VM translates it. The VM discards the blocks of a page when the guest writes to them, so changed code is always translated again, and the VM then compares the page with the bytes that it had at the last translation.
+- A step in a range is one comparison for each block, in the run loop of `vm.rs`. If compiled blocks jump to each other without the loop, this comparison must move into the blocks.
 
 `gdb/conditions.rs` evaluates the bytecode of the conditions.
 

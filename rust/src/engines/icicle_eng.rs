@@ -18,7 +18,7 @@ use pcode::VarNode;
 use super::{
     softfloat::F80,
     system::{DEBUG_EXCEPTION, DIVIDE_ERROR, GENERAL_PROTECTION, Progress},
-    vm::{AccessWatch, CodeEntry, CodeRange, RangeEntries, Vm, VmExit, overlaps_sorted},
+    vm::{AccessWatch, Vm, VmExit, overlaps_sorted},
     x87::X87,
 };
 use crate::{
@@ -101,12 +101,8 @@ pub enum EngineExit {
     WatchedBlock {
         address: u64,
     },
-    /// The guest goes into a range of `set_code_ranges`.
-    EnteredRange {
-        address: u64,
-    },
-    /// The guest is about to run new code, see `track_new_code`.
-    NewCode {
+    /// The guest left the range of `set_code_range`.
+    LeftRange {
         address: u64,
     },
     /// The engine cannot run the instruction at the PC.
@@ -153,6 +149,8 @@ pub struct EmuEngine {
     pub(super) stops_at_accesses: bool,
     /// Whether the guest stops when the current instruction ends.
     stops_after_instruction: bool,
+    /// The first address after the range of `set_code_range`.
+    range_stop: Option<u64>,
     /// Whether the trap flag was set at the start of the current instruction.
     pub(super) traps: bool,
     /// Whether the caller ended an instruction that ran with the trap flag.
@@ -332,6 +330,7 @@ impl EmuEngine {
             block_stops: Vec::new(),
             stops_at_accesses: false,
             stops_after_instruction: false,
+            range_stop: None,
             traps: false,
             is_trap_pending: false,
             remaining: 0,
@@ -653,7 +652,8 @@ impl EmuEngine {
     }
 
     fn update_watched_code(&mut self) {
-        let ranges = self.code_stops.iter().chain(&self.block_stops).copied().collect();
+        let range_stop = self.range_stop.map(|address| (address, address));
+        let ranges = self.code_stops.iter().chain(&self.block_stops).copied().chain(range_stop).collect();
         self.vm.watch_code(merge_ranges(ranges));
     }
 
@@ -680,30 +680,15 @@ impl EmuEngine {
         self.stops_after_instruction = true;
     }
 
-    /// Record the entries of the guest into ranges of code, see `Vm::set_code_ranges`. The code in the ranges keeps its
-    /// speed.
-    pub fn set_code_ranges(&mut self, ranges: Vec<CodeRange>) {
-        self.vm.set_code_ranges(ranges);
-    }
-
-    /// Get each range of `set_code_ranges` with its entries from each group.
-    pub fn code_ranges(&self) -> &[(CodeRange, Vec<RangeEntries>)] {
-        self.vm.code_ranges()
-    }
-
-    /// Record the first run of code that the guest wrote or changed, see `Vm::track_new_code`.
-    pub fn track_new_code(&mut self, is_enabled: bool, is_stop: bool) {
-        self.vm.track_new_code(is_enabled, is_stop);
-    }
-
-    /// Take the current data of a range as known code. `end` is inclusive.
-    pub fn add_known_code(&mut self, begin: u64, end: u64) {
-        self.vm.add_known_code(begin, end);
-    }
-
-    /// Take the records of `track_new_code` since the last call.
-    pub fn drain_new_code(&mut self) -> Vec<CodeEntry> {
-        self.vm.drain_new_code()
+    /// Stop when the guest leaves a range of code, or remove the limit. `end` is inclusive. The code in the range keeps
+    /// its speed. The guest can start outside the range, and does not stop at the address where it starts.
+    pub fn set_code_range(&mut self, range: Option<(u64, u64)>) {
+        self.vm.set_code_range(range);
+        let range_stop = range.and_then(|(_, end)| end.checked_add(1));
+        if range_stop != self.range_stop {
+            self.range_stop = range_stop;
+            self.update_watched_code();
+        }
     }
 
     /// Stop before the guest writes to a range. `end` is inclusive.
@@ -828,7 +813,8 @@ impl EmuEngine {
             self.count_instructions(before);
             let before = self.vm.instruction_count();
             let range = self.vm.code_range_at_pc().unwrap_or((self.pc(), self.pc()));
-            if overlaps_sorted(&self.code_stops, range.0, range.1) {
+            let is_range_stop = self.range_stop.is_some_and(|address| (range.0..=range.1).contains(&address));
+            if is_range_stop || overlaps_sorted(&self.code_stops, range.0, range.1) {
                 if overlaps_sorted(&self.code_stops, self.pc(), self.pc()) {
                     return None;
                 }
@@ -910,8 +896,7 @@ impl EmuEngine {
                 let access = if is_mapped { InvalidAccess::PermExec } else { InvalidAccess::Exec };
                 EngineExit::InvalidMemory { access, address, size: 1, value: 0 }
             }
-            VmExit::EnteredRange { address } => EngineExit::EnteredRange { address },
-            VmExit::NewCode { address } => EngineExit::NewCode { address },
+            VmExit::LeftRange { address } => EngineExit::LeftRange { address },
             VmExit::DivideError => EngineExit::Interrupt(DIVIDE_ERROR),
             VmExit::Misaligned => EngineExit::Interrupt(GENERAL_PROTECTION),
             VmExit::Unsupported(code) => {
