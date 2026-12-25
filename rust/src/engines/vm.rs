@@ -36,6 +36,7 @@ use rustc_hash::FxHashMap;
 use super::{
     access_counts::{AccessCounts, AccessGroup, CountVariables},
     decode::{self, Decoded, OpcodeMap},
+    jit,
     lift::{Instruction, Patcher, SYSTEM_INSTRUCTION},
     optimize::{DeadWriteRemover, DistanceTable, Simplifier, can_fail, sink_writes, truncate},
     vector,
@@ -279,7 +280,7 @@ pub struct Vm {
     lifter: BlockLifter,
     dead_write_remover: DeadWriteRemover,
     code: BlockTable,
-    jit: icicle_jit::JIT,
+    jit: jit::Jit,
     entries: FxHashMap<EntryKey, Entry>,
     functions: Vec<Function>,
     /// The blocks in the JIT. They have no p-code after the compilation.
@@ -485,7 +486,7 @@ impl Vm {
         }));
         cpu.mem.set_capacity(usize::MAX);
         separate_writes_to_unused_pages(&mut cpu.mem)?;
-        let jit = icicle_jit::JIT::new(&cpu);
+        let jit = jit::Jit::new(&cpu);
         Ok(Self {
             cpu,
             lifter,
@@ -530,7 +531,7 @@ impl Vm {
             stops_at_accesses: false,
             jit_context_is_stale: true,
             is_64bit,
-            jit_threshold: Some(HOT_THRESHOLD),
+            jit_threshold: jit::IS_AVAILABLE.then_some(HOT_THRESHOLD),
             enable_trace: true,
         })
     }
@@ -1231,7 +1232,7 @@ impl Vm {
         }
         let blocks = start..self.compiled_blocks.len();
         let targets: Vec<usize> = blocks.clone().collect();
-        let result = self.jit.compile(&icicle_jit::CompilationTarget::new(&self.compiled_blocks, &targets));
+        let result = self.jit.compile(&jit::CompilationTarget::new(&self.compiled_blocks, &targets));
         for block in &mut self.compiled_blocks[blocks.clone()] {
             block.pcode = pcode::Block::new();
         }

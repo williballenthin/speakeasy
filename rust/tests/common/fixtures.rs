@@ -47,6 +47,10 @@ pub fn run_parallel(count: usize, run: impl Fn(usize) -> Option<String> + Sync) 
     };
     let mut found: Vec<(usize, String)> = thread::scope(|scope| {
         let workers = thread::available_parallelism().map_or(1, usize::from).min(count);
+        if workers == 1 {
+            // WebAssembly has no threads.
+            return work();
+        }
         let threads: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
         threads.into_iter().flat_map(|thread| thread.join().expect("the thread ends")).collect()
     });

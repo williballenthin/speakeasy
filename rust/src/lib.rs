@@ -2,6 +2,7 @@
 pub mod archive;
 pub mod artifacts;
 pub mod binemu;
+#[cfg(not(target_family = "wasm"))]
 pub mod cli;
 pub mod cli_config;
 pub mod common;

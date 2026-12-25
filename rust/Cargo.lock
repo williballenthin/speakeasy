@@ -1525,6 +1525,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "speakeasy-wasm"
+version = "2.2.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "speakeasy",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

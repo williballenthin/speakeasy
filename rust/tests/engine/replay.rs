@@ -745,10 +745,15 @@ pub fn replay(text: &str, filter: &str) -> Report {
         }
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let results: Vec<_> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
-    });
+    let results: Vec<_> = if threads == 1 {
+        // WebAssembly has no threads.
+        vec![work()]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+        })
+    };
 
     let total: usize = results.iter().map(|(total, ..)| total).sum();
     let mut explained: BTreeMap<&'static str, usize> = BTreeMap::new();

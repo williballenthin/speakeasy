@@ -1,5 +1,6 @@
 [workspace]
-members = ["macros"]
+members = ["macros", "wasm"]
+default-members = ["."]
 
 [package]
 name = "speakeasy"
@@ -22,7 +23,6 @@ thiserror = "2"
 
 # icicle: the CPU emulator; instruction semantics come from Ghidra's SLEIGH specifications
 icicle-cpu = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
-icicle-jit = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
 
 pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
 sleigh-parse = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
@@ -30,7 +30,6 @@ sleigh-runtime = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
-zydis = "4"
 object = { version = "0.40", default-features = false, features = ["names", "pe", "read_core"] }
 rand_mt = { version = "6", default-features = false }
 regex = "1"
@@ -51,11 +50,19 @@ target-lexicon = "0.13"
 
 # the config and the command line
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-ctrlc = "3"
 clap = { version = "4", features = ["derive", "string"] }
 schemars = { version = "1", features = ["indexmap2", "preserve_order"] }
 serde_path_to_error = "0.1"
 smart-default = "0.7"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+icicle-jit = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+ctrlc = "3"
+zydis = "4"
+
+# there is no C library for Zydis in the WebAssembly build
+[target.'cfg(target_family = "wasm")'.dependencies]
+zydis = { version = "4", features = ["nolibc"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "net", "process"] }

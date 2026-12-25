@@ -1,0 +1,16 @@
+[package]
+name = "speakeasy-wasm"
+version = "2.2.0"
+description = "Speakeasy as a WebAssembly module"
+license = "MIT"
+publish = false
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+speakeasy = { path = ".." }

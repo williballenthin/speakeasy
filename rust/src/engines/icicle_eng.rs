@@ -730,7 +730,7 @@ impl EmuEngine {
     /// Set the number of times that a block of code runs in the interpreter before the JIT compiles it. Without a
     /// number, all code runs in the interpreter.
     pub fn set_jit_threshold(&mut self, threshold: Option<u32>) {
-        self.vm.jit_threshold = threshold;
+        self.vm.jit_threshold = threshold.filter(|_| super::jit::IS_AVAILABLE);
         self.vm.flush_code();
     }
 

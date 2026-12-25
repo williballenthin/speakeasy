@@ -33,6 +33,18 @@ $ python3 tools/build_pgo.py
 
 It prints the path of the program. Arguments of the script replace the training programs.
 
+## WebAssembly
+
+The crate in `wasm` is Speakeasy as a WebAssembly module. Its build needs the Rust target `wasm32-wasip1` and `clang`. `run.mjs` runs the module in Node:
+
+```console
+$ rustup target add wasm32-wasip1
+$ cargo build --profile dist --target wasm32-wasip1 -p speakeasy-wasm
+$ node wasm/run.mjs target/wasm32-wasip1/dist/speakeasy_wasm.wasm sample.exe > report.json
+```
+
+The tests of the engine and of the reports also run on this target: `cargo test --target wasm32-wasip1 --test vm --test instructions --test reports`.
+
 ## Test
 
 `cargo test` runs the tests. Their expected values come from the Python version, from Unicorn or from another reference program: each `generate.py` below `tests/` records them. `tests/handlers/overrides.json` holds the results of the API handlers that follow Windows where the Python version does not. After a change of a handler, `UPDATE_OVERRIDES=1 cargo test --test handlers` writes this file again; review its diff.

@@ -35,3 +35,34 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  wasm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Check out the submodules
+        run: git submodule update --init --depth 1 ../deps/win32json ../deps/phnt ../deps/open_sleigh
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Generate the API signature databases
+        run: |
+          python ../scripts/gen_win32_signatures.py
+          python ../scripts/gen_phnt_signatures.py
+      - name: Add the target
+        run: rustup target add wasm32-wasip1
+      - name: Lint
+        run: cargo clippy --locked --target wasm32-wasip1 -p speakeasy-wasm -- -D warnings
+      - name: Test
+        run: cargo test --locked --target wasm32-wasip1 --test vm --test instructions --test reports
+      - name: Run the module
+        run: |
+          cargo build --locked --release --target wasm32-wasip1 -p speakeasy-wasm
+          xz -dk ../tests/bins/argv_test_x64.exe.xz
+          node wasm/run.mjs target/wasm32-wasip1/release/speakeasy_wasm.wasm ../tests/bins/argv_test_x64.exe '{"argv": "first"}' > report.json
+          grep -F 'argv[1] = first' report.json > /dev/null

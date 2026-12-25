@@ -1,0 +1,8 @@
+[env]
+CMAKE_TOOLCHAIN_FILE_wasm32_wasip1 = { value = "wasm/toolchain.cmake", relative = true }
+
+[target.wasm32-wasip1]
+# Fast API calls crash the WASI implementation of Node 22 when the memory of the module grows.
+runner = "node --no-warnings --no-turbo-fast-api-calls wasm/run_tests.mjs"
+# The default stack of 1 MB is too small for a run in user mode.
+rustflags = ["-C", "target-feature=+simd128,+bulk-memory", "-C", "link-arg=-zstack-size=8388608"]

@@ -114,6 +114,14 @@ No feature of the server adds work to each instruction or memory access:
 
 `gdb/conditions.rs` evaluates the bytecode of the conditions.
 
+## The WebAssembly module
+
+`wasm/src/lib.rs` exports two functions: `allocate` gives a buffer for the input, and `emulate` takes a program and its options and returns the report as JSON. The module gives each log message to the function `speakeasy.log` of the host while the emulation runs. It has no command line, and sees no files of the host unless the host gives it a directory. A host needs a new instance for each emulation, because WebAssembly never returns the memory of an instance. `wasm/run.mjs` shows the calls.
+
+A WebAssembly module cannot make machine code. So `engines/jit.rs` replaces the JIT of icicle with one that has no functions, and the interpreter runs all blocks. The reports are the same as those of the native program, but a program that runs much guest code takes several times longer.
+
+A panic stops the module, because this target does not unwind. The native program continues after a panic in an API handler. The host then gets the message of the panic as an error, without a report. The memory of an instance has a limit of 4 GB.
+
 ## Known differences
 
 The content of `traceback` in a report error names Rust errors, because it describes the source code of the emulator.
