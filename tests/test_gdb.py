@@ -376,7 +376,7 @@ def gdb_watchpoint_emulator(config):
 def _scratch_shellcode_target(config: dict, code: str) -> Iterator[tuple[GdbTarget, int, int]]:
     """Run code with its placeholder immediates 0x11111111 and 0x22222222 replaced by address + 0x40 and scratch."""
     with _new_debuggee(config) as se:
-        address = se.load_shellcode(data=b"\x90" * 0x100, arch="x86")
+        address = se.load_shellcode(data=b"\x90" * 0x2000, arch="x86")
         scratch = se.mem_alloc(0x1000)
         data = bytes.fromhex(code)
         for marker, value in ((0x11111111, address + 0x40), (0x22222222, scratch)):
@@ -1324,6 +1324,22 @@ def test_gdb_range_step_from_outside_the_range_runs_one_instruction(gdb_shellcod
     try:
         assert client.query(f"vCont;r{address + 2:x},{address + 3:x}:1").startswith("T05")
         assert client.read_x86_registers().eip == address + 1
+    finally:
+        client.close()
+
+
+# inc dword [scratch]; ...; ret
+@pytest.mark.parametrize("gdb_shellcode_emulator", ["ff0522222222" * 0x500 + "c3"], indirect=True)
+def test_gdb_range_step_runs_the_last_instructions_of_a_page(gdb_shellcode_emulator):
+    port, _, address, scratch = gdb_shellcode_emulator
+    client = GdbRspClient(port)
+    try:
+        end = (address | 0xFFF) + 1
+        assert client.query(f"vCont;r{address:x},{end:x}:1").startswith("T05")
+        stop = client.read_x86_registers().eip
+        assert end <= stop < end + 6
+        count = int.from_bytes(bytes.fromhex(client.read_memory(scratch, 4)), "little")
+        assert count * 6 == stop - address
     finally:
         client.close()
 

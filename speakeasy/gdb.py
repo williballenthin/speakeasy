@@ -111,6 +111,7 @@ class GdbServer:
         # regions are modules with APIs.
         self._step_range: tuple[int, int] | None = None
         self._open_regions: set[tuple[int, int]] = set()
+        self._edge_pages: set[int] = set()
         self._conditions: dict[tuple[int, int, int], tuple[bytes, ...]] = {}
         # The numbers of the system calls that the client catches, an empty set for all, or None.
         self._caught_syscalls: set[int] | None = None
@@ -427,16 +428,23 @@ class GdbServer:
         if self._step_range == (begin, end) and (region is None or region in self._open_regions):
             return ResumeAction()
         self._step_range = (begin, end)
+        self._edge_pages.clear()
         if region is not None:
             self._open_regions.add(region)
+        self._block_code_outside_step()
+        return ResumeAction()
+
+    def _block_code_outside_step(self) -> None:
+        assert self._step_range is not None
+        begin, end = self._step_range
         pages = (begin & ~(arch.PAGE_SIZE - 1), (end - 1) | (arch.PAGE_SIZE - 1))
         blocked, at = [], 0
-        for low, high in sorted({pages, *self._open_regions}):
+        edges = {(page, page | (arch.PAGE_SIZE - 1)) for page in self._edge_pages}
+        for low, high in sorted({pages, *self._open_regions, *edges}):
             if at < low:
                 blocked.append((at, low - 1))
             at = max(at, high + 1)
         self.emu.emu_eng.set_blocked_code([*blocked, (at, (1 << 64) - 1)])
-        return ResumeAction()
 
     def _end_range_step(self) -> None:
         if self._step_range is not None:
@@ -444,15 +452,26 @@ class GdbServer:
             self.emu.emu_eng.set_blocked_code([])
 
     def _step_range_edges(self) -> list[tuple[int, int]]:
-        """Get the inclusive address ranges outside the range of the step on its first and last page."""
+        """Get the inclusive address ranges outside the range of the step on its first and last page and the edge pages."""
         if self._step_range is None:
             return []
         begin, end = self._step_range
         edges = [(begin & ~(arch.PAGE_SIZE - 1), begin - 1), (end, (end - 1) | (arch.PAGE_SIZE - 1))]
+        edges += [(page, page | (arch.PAGE_SIZE - 1)) for page in sorted(self._edge_pages)]
         return [(low, high) for low, high in edges if low <= high]
 
     def leave_step_range(self, address: int) -> None:
-        """Stop the target at a fetch from code outside the range of the step."""
+        """
+        Stop the target at a fetch from code outside the range of the step.
+
+        Unicorn also reads the start of the next page when it translates the last instructions of a page. Then
+        these instructions did not run yet, so a code hook on the next page replaces the missing execute permission.
+        """
+        if self.emu.get_pc() != address:
+            self._edge_pages.add(address & ~(arch.PAGE_SIZE - 1))
+            self._block_code_outside_step()
+            self._refresh_hooks()
+            return
         # If the address is an API, this is the stop for its call.
         self._reported_call = address
         self._request_stop(StopReason(kind="step"))
