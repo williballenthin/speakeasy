@@ -206,14 +206,15 @@ impl WindowsEmulator {
 
     /// Get the report of the runs.
     pub fn get_report(&mut self) -> Result<Report> {
+        self.record_traces();
+        self.find_static_strings();
         let counts_instructions = self.counts_instructions();
         self.profiler.get_report(counts_instructions)
     }
 
     /// Get the report of the runs as a JSON string.
     pub fn get_json_report(&mut self) -> Result<String> {
-        let counts_instructions = self.counts_instructions();
-        self.profiler.get_json_report(counts_instructions)
+        Ok(self.get_report()?.model_dump_json(None))
     }
 
     /// Get the version of the emulator.

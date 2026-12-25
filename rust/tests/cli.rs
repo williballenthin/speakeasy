@@ -219,6 +219,41 @@ fn an_interrupt_stops_the_emulation_and_the_program_writes_the_report() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_interrupt_does_not_cut_a_report_that_is_on_its_way() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let directory = Directory::new("slow-reader");
+    let mut state = 1u32;
+    let noise = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state.to_le_bytes()
+    });
+    // The report has this data, so it does not fit into the buffers between the processes.
+    let code: Vec<u8> = [0xC3].into_iter().chain(noise.take(1 << 20).flatten()).collect();
+    let target = directory.write("big.bin", &code);
+    let mut process = Command::new(env!("CARGO_BIN_EXE_speakeasy"))
+        .args(["-t", &target, "--raw", "--arch", "x86", "--no-memory-strings"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(process.stderr.take().unwrap()).lines();
+    assert!(log.any(|line| line.unwrap() == "* Finished emulating"));
+    for _ in 0..2 {
+        let pid = rustix::process::Pid::from_child(&process);
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let mut report = Vec::new();
+    process.stdout.take().unwrap().read_to_end(&mut report).unwrap();
+    assert_eq!(process.wait().unwrap().code(), Some(0));
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["runs"][0]["type"], "shellcode");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_device_is_a_write_error() {

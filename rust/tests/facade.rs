@@ -447,6 +447,79 @@ fn a_huge_allocation_costs_only_its_written_pages() {
     assert_eq!((region.size, &region.data_ref), (SIZE, &None));
 }
 
+/// Make an emulator that records `options` of the memory. The API calls of the code can use the user mode DLLs.
+fn make_memory_speakeasy(options: Value) -> Speakeasy {
+    let mut config = get_config_value();
+    for (key, value) in options.as_object().unwrap() {
+        config["memory"][key] = value.clone();
+    }
+    let config = SpeakeasyConfig::from_json(config).unwrap();
+    Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).unwrap()
+}
+
+#[test]
+fn each_run_reports_the_contents_of_the_memory_at_its_end() {
+    let mut se = make_memory_speakeasy(json!({"final_contents": true}));
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret 8
+    let code = se.load_shellcode(None, "x86", Some(decode_hex("8b4424048b4c24088908c20800")), None).unwrap();
+    se.run_shellcode(code, DEFAULT_STACK_COMMIT, 0).unwrap();
+    let base = se.mem_alloc(0x3000, None, Some("api.test")).unwrap();
+    let writes = [(0, 1), (0x2FFC, 2), (0, 1), (0, 0), (0x1000, 3)];
+    let mut contents = vec![0; 0x3000];
+    let mut expected = Vec::new();
+    for (offset, value) in writes {
+        se.call(code, &[base + offset, value]).unwrap();
+        contents[offset as usize] = value as u8;
+        expected.push(contents.clone());
+    }
+    // The next allocation gets the same address, and no code writes to it.
+    se.mem_free(base).unwrap();
+    assert_eq!(se.mem_alloc(0x3000, Some(base), Some("api.test")).unwrap(), base);
+    let unrelated = se.mem_alloc(0x1000, None, Some("api.test")).unwrap();
+    se.call(code, &[unrelated, 1]).unwrap();
+    expected.push(vec![0; 0x3000]);
+
+    let report = se.get_report().unwrap();
+    let store = &se.emu().unwrap().profiler.artifact_store;
+    for (run, contents) in report.runs[1..].iter().zip(expected) {
+        let layout = &run.memory.as_ref().unwrap().layout;
+        let region = layout.iter().find(|region| region.base == base).unwrap();
+        assert!(store.get_bytes(region.data_ref.as_ref().unwrap()).unwrap() == contents);
+    }
+}
+
+#[test]
+fn an_access_counts_for_the_allocation_that_has_the_address_at_that_time() {
+    const LOW: u64 = 0x1000_0000;
+    const HIGH: u64 = 0x1001_0000;
+    let mut se = make_memory_speakeasy(json!({"accesses": true}));
+    let address = se.load_shellcode(None, "x86", Some(vec![0; 0x1000]), None).unwrap();
+    assert_eq!(se.mem_alloc(0x1000, Some(HIGH), None).unwrap(), HIGH);
+    se.add_api_hook(
+        |emu, _, _, _| {
+            emu.mem_free(HIGH)?;
+            let options = MapOptions { base: Some(LOW), ..Default::default() };
+            assert_eq!(emu.mem_map(0x20000, options)?, LOW);
+            Ok(Some(0))
+        },
+        "kernel32",
+        "GetTickCount",
+        0,
+        None,
+    );
+    let entry = se.emu().unwrap().get_proc("kernel32", &"GetTickCount".into()).unwrap() as u32;
+    // mov [HIGH], ecx
+    let write = [&[0x89, 0x0D], &(HIGH as u32).to_le_bytes()[..]].concat();
+    // mov eax, entry; call eax
+    let call = [&[0xB8], &entry.to_le_bytes()[..], &[0xFF, 0xD0]].concat();
+    run_code(&mut se, address, &[write.clone(), call, write.repeat(2), vec![0xC3]].concat());
+    let report = se.get_report().unwrap();
+    let regions = &report.runs[0].accesses.as_ref().unwrap().regions;
+    let writes = [LOW, HIGH]
+        .map(|base| regions.iter().find(|region| region.region == base).map(|region| region.writes));
+    assert_eq!(writes, [Some(2), Some(1)]);
+}
+
 #[test]
 fn a_call_runs_a_function_with_its_arguments_as_a_new_run() {
     let mut se = make_speakeasy(&[]);
@@ -663,4 +736,38 @@ fn an_access_to_an_address_that_is_not_canonical_has_no_address() {
     let report = se.get_report().unwrap();
     let error = report.runs[0].error.as_ref().unwrap();
     assert_eq!((error.pc, error.address), (Some(base + 10), Some(u64::MAX)));
+}
+
+#[test]
+fn a_child_that_cannot_load_keeps_the_strings_of_the_process_before_it() {
+    const TEXT: &str = "text in the image of the parent";
+    let get_strings = |child_base: u32| {
+        let mut child = fixtures::read_program("child_at_10000000_x86.exe");
+        let header = u32::from_le_bytes(child[0x3C..0x40].try_into().unwrap()) as usize;
+        child[header + 0x34..header + 0x38].copy_from_slice(&child_base.to_le_bytes());
+        let mut config = get_config_value();
+        config["memory"]["strings"] = true.into();
+        let config = SpeakeasyConfig::from_json(config).unwrap();
+        let mut se = Speakeasy::new(SpeakeasyOptions { config, ..Default::default() }).unwrap();
+        let parent = se.load_module(None, Some(fixtures::read_program("parent_x86.exe")), None).unwrap();
+        let emu = se.emu().unwrap();
+        emu.fileman.add_existing_file("c:\\child.exe", child);
+        let dos_stub = parent.borrow().base + 0x40;
+        se.add_api_hook(
+            move |emu, _, original, arguments| {
+                emu.mem_write(dos_stub, &[TEXT.as_bytes(), &[0]].concat())?;
+                original.unwrap()(emu, arguments)
+            },
+            "kernel32",
+            "LocalAlloc",
+            0,
+            None,
+        );
+        se.run_module(&parent, None).unwrap();
+        let report = se.get_report().unwrap();
+        (report.runs.len(), report.strings.unwrap().in_memory.ansi.iter().any(|text| text == TEXT))
+    };
+    assert_eq!(get_strings(0x1000_0000), (2, false));
+    // The address of kernel32.
+    assert_eq!(get_strings(0x7700_0000), (1, true));
 }

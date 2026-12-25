@@ -11,15 +11,15 @@ use speakeasy::{
     config::{CodeConfig, DynamicCodeContentsConfig, MemoryConfig, SpeakeasyConfig},
     profiler::{
         AccessDetails, AccessKind, ApiLoopTracker, ExceptionDetails, InputMetadata, ProcessEventDetails,
-        Profiler, Run,
+        Profiler, Run, StoredFile,
     },
     profiler_events::{
         AnyEvent, ApiArg, ApiArgType, EventType, NetTrafficProtocol, NetTrafficType, StackEntry,
         TracePosition,
     },
     report::{
-        Arch, ErrorInfo, ErrorType, FileManifestEntry, FileType, LoadedModule, MemoryRegion, REPORT_SCHEMA,
-        Report, RunType,
+        Arch, DroppedFile, ErrorInfo, ErrorType, FileManifestEntry, FileType, LoadedModule, MemoryRegion,
+        REPORT_SCHEMA, Report, RunType,
     },
     report_types::model_dump_json,
     rng::{Random, swap_uuid_byte_order},
@@ -389,7 +389,11 @@ fn record_all(memory: MemoryConfig, code: CodeConfig) -> Profiler {
         ("C:\\empty.bin", Vec::new()),
         ("C:\\large.bin", vec![b'A'; artifacts::MAX_EMBEDDED_FILE_SIZE + 1]),
     ];
-    profiler.record_dropped_files_event(run, files.map(|(path, data)| (path.to_string(), data)));
+    let files = files.map(|(path, data)| {
+        let StoredFile { sha256, data_ref } = profiler.store_dropped_file(&data);
+        DroppedFile { path: path.to_string(), size: data.len() as u64, sha256, data_ref }
+    });
+    run.dropped_files = Some(files.into());
     let data_ref = profiler.artifact_store.put_bytes(b"image");
     profiler.artifact_store.put_bytes(b"not in the report");
     run.memory_regions = vec![Arc::new(MemoryRegion {
@@ -437,7 +441,7 @@ fn clear_payloads(report: &str) -> String {
 fn profiler_builds_the_same_report() {
     let expected = read_values("profiler.json");
     let profiler = record_all(MemoryConfig::default(), CodeConfig::default());
-    let report = profiler.get_json_report(true).unwrap();
+    let report = profiler.get_report(true).unwrap().model_dump_json(None);
     let expected_report = clear_payloads(expected["all"].as_str().unwrap());
     assert_same_text("all", &clear_payloads(&report), &expected_report);
 
@@ -447,7 +451,8 @@ fn profiler_builds_the_same_report() {
         dynamic_code_contents: DynamicCodeContentsConfig { enabled: false, ..Default::default() },
         ..Default::default()
     };
-    let report = record_all(memory, CodeConfig { coverage: false }).get_json_report(false).unwrap();
+    let report =
+        record_all(memory, CodeConfig { coverage: false }).get_report(false).unwrap().model_dump_json(None);
     let expected_report = clear_payloads(expected["nothing"].as_str().unwrap());
     assert_same_text("nothing", &clear_payloads(&report), &expected_report);
 }

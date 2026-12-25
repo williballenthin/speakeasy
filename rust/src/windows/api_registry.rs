@@ -415,6 +415,7 @@ impl WindowsEmulator {
             }
             (module.arch, module.base)
         };
+        self.record_traces();
         let slot = self.get_free_api_slot(module)?;
         let address = slot + API_ENTRY_OFFSET;
         let (name, ordinal) = match reference {

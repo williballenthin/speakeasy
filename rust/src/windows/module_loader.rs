@@ -114,6 +114,7 @@ impl WindowsEmulator {
     }
 
     pub fn discard_module(&mut self, module: &Shared<RuntimeModule>) -> Result<()> {
+        self.record_traces();
         self.remove_from_active_pebs(module)?;
         self.unregister_api_module(module)?;
         let (base, end) = {

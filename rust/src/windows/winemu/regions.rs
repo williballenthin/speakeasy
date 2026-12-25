@@ -5,7 +5,7 @@ use crate::{
     common::PERM_MEM_READ,
     errors::EmuError,
     memmgr::MemMap,
-    profiler::{AccessKind, Run},
+    profiler::{AccessKind, RegionCache, Run},
     report::{AccessType, ErrorInfo, ErrorType, RegionInfo},
     shared::Shared,
     windows::{
@@ -444,8 +444,15 @@ impl WindowsEmulator {
         }
     }
 
-    /// Add the instructions and the memory accesses that the engine counted to the counts of `run`.
-    pub(super) fn record_traces(&mut self, run: &Shared<Run>) {
+    /// Add the instructions and the memory accesses that the engine counted to the counts of the current run.
+    ///
+    /// The counts of an address go to the region and the symbol that it has now. So call this at the end of a run and
+    /// before each change of the memory maps, the modules and the symbols.
+    pub(crate) fn record_traces(&mut self) {
+        if !std::mem::take(&mut self.has_new_traces) {
+            return;
+        }
+        let Some(run) = self.curr_run.clone() else { return };
         let has_accesses = self.config.memory.accesses;
         // The addresses of all executions, and the end in `addresses` and the count of each one.
         let mut addresses: Vec<u64> = Vec::new();
@@ -473,6 +480,7 @@ impl WindowsEmulator {
                     }
                 }
             }
+            run.region_cache = RegionCache::default();
         }
     }
 }

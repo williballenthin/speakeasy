@@ -1159,3 +1159,37 @@ fn shows_a_write_through_a_view_in_the_other_view_at_once() {
         assert_eq!(read(&mut guest.engine, VIEW), [0x89, 0x0D]);
     }
 }
+
+#[test]
+fn gives_the_pages_that_changed_since_the_last_call() {
+    const VIEW: u64 = 0x50000;
+    for tier in TIERS {
+        // mov [esi], ecx; hlt
+        let mut guest = Guest::new("890e f4", tier);
+        guest.engine.take_changed_pages();
+        let run = |guest: &mut Guest, address: u64| {
+            guest.set(arch::X86_REG_ESI, address);
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt);
+            guest.engine.take_changed_pages()
+        };
+        assert_eq!(run(&mut guest, DATA + 4), [DATA]);
+        assert_eq!(run(&mut guest, DATA + 4), [DATA]);
+        assert_eq!(run(&mut guest, DATA + 0xFFE), [DATA, DATA + 0x1000]);
+        assert!(guest.engine.take_changed_pages().is_empty());
+
+        // The owner writes data, and a page of zeros over data.
+        guest.engine.mem_write(DATA + 0x1010, &[1]).unwrap();
+        assert_eq!(guest.engine.take_changed_pages(), [DATA + 0x1000]);
+        guest.engine.mem_write(DATA, &[0; 0x1000]).unwrap();
+        assert_eq!(guest.engine.take_changed_pages(), [DATA]);
+
+        // Each view of a shared page can change through the other view.
+        guest.engine.mem_map(VIEW, 0x1000, PERM_MEM_RW).unwrap();
+        guest.engine.share_pages(VIEW, DATA, 0x1000).unwrap();
+        assert_eq!(run(&mut guest, VIEW), [DATA, VIEW]);
+        guest.engine.mem_write(DATA, &[2]).unwrap();
+        guest.engine.mem_unmap(DATA, 0x1000).unwrap();
+        assert!(guest.engine.take_changed_pages().contains(&VIEW));
+        assert!(guest.engine.take_changed_pages().is_empty());
+    }
+}

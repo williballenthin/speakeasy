@@ -449,8 +449,18 @@ impl EmuEngine {
     /// Get the address and the data of each page of a range that is not known to be zero, or None if a part of the
     /// range is not mapped.
     pub fn written_pages(&self, address: u64, size: u64) -> Option<impl Iterator<Item = (u64, &[u8])>> {
-        let end = address.checked_add(size.checked_sub(1)?)?;
-        self.vm.is_mapped(address, end).then(|| self.vm.written_pages(address, end))
+        self.is_mapped(address, size).then(|| self.vm.written_pages(address, address + (size - 1)))
+    }
+
+    /// Get whether each page of a range is mapped.
+    pub fn is_mapped(&self, address: u64, size: u64) -> bool {
+        let end = size.checked_sub(1).and_then(|last| address.checked_add(last));
+        end.is_some_and(|end| self.vm.is_mapped(address, end))
+    }
+
+    /// Get the pages whose data changed since the last call, see `Vm::take_changed_pages`.
+    pub fn take_changed_pages(&mut self) -> Vec<u64> {
+        self.vm.take_changed_pages()
     }
 
     // Registers

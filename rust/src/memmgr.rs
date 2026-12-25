@@ -80,8 +80,8 @@ pub struct MemMap {
     pub reported: Option<ReportedRegions>,
 }
 
-/// The regions of a map in the report, and the state of the map that they show. The runs share the regions of a map that
-/// did not change.
+/// The regions of a map in the report, and the state of the map that they show. The runs share the regions that did not
+/// change.
 #[derive(Clone, Debug)]
 pub struct ReportedRegions {
     pub prot: Option<u32>,
@@ -387,11 +387,14 @@ impl WindowsEmulator {
             let memory = &self.memory;
             if memory.block_base == 0 || memory.block_offset + size > PAGE_SIZE {
                 let (block_base, block_size) = self.get_valid_ranges(PAGE_SIZE, None, None)?;
+                self.prepare_mapping_change(block_base, block_size);
                 self.emu_eng.mem_map(block_base, block_size, PERM_MEM_RWX).map_err(engine_error)?;
                 self.emu_eng.count_addresses(block_base, block_size);
                 let memory = &mut self.memory;
                 (memory.block_base, memory.block_size, memory.block_offset) = (block_base, block_size, 0);
             }
+            // The guest can access memory of the block that has no allocation yet.
+            self.record_traces();
             let memory = &mut self.memory;
             let base = memory.block_base + memory.block_offset;
             memory.block_offset += size;
@@ -403,6 +406,7 @@ impl WindowsEmulator {
 
         let (base, size) = self.get_valid_ranges(size, base, None)?;
         let map = create(base, size, base, self.memory.block_size.max(size));
+        self.prepare_mapping_change(base, size);
         for region in get_protection_regions(size, perms, protections)? {
             let perms = self.get_native_perms(region.perms, dep);
             self.emu_eng.mem_map(base + region.offset, region.size, perms).map_err(engine_error)?;
@@ -443,7 +447,16 @@ impl WindowsEmulator {
 
     /// Unmap a range in the engine. The `MemMap` objects of the range stay.
     pub fn mem_unmap(&mut self, base: u64, size: u64) -> Result<()> {
+        self.prepare_mapping_change(base, size);
         self.emu_eng.mem_unmap(base, size).map_err(engine_error)
+    }
+
+    /// Finish the counts and drop the reported regions that a change of the mapping of a range ends.
+    fn prepare_mapping_change(&mut self, base: u64, size: u64) {
+        self.record_traces();
+        for map in self.memory.maps.get_in_range(base, base.saturating_add(size)) {
+            map.borrow_mut().reported = None;
+        }
     }
 
     /// Read bytes from guest memory, whatever its protection is.

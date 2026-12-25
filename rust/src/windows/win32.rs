@@ -1,15 +1,16 @@
 //! The part of the emulator that is only for user mode processes.
-use std::{sync::Arc, time::Instant};
+use std::{rc::Rc, sync::Arc, time::Instant};
 
 use crate::{
     artifacts::get_sha256,
     bail,
+    binemu::{get_ansi_strings, get_unicode_strings},
     common::InvalidAccess,
     errors::{EmuError, Result},
-    memmgr::{MapOptions, MemMap, ReportedRegions},
+    memmgr::{MapOptions, MemMap, PAGE_SIZE, ReportedRegions},
     pe::Pe,
-    profiler::{InputMetadata, Run},
-    report::{ErrorInfo, ErrorType, FileType, LoadedModule, MemoryRegion, RunType},
+    profiler::{InputMetadata, Run, StoredFile},
+    report::{DroppedFile, ErrorInfo, ErrorType, FileType, LoadedModule, MemoryRegion, RunType},
     shared::Shared,
     util::{command_line::join_windows, winpath},
     windows::{
@@ -43,6 +44,12 @@ pub struct Win32State {
     pub container_image: Option<Shared<RuntimeModule>>,
     pub(super) file_name: String,
     pub(super) mod_name: String,
+    /// The image whose strings are the static strings of the report, until `find_static_strings` reads them.
+    pub(super) static_strings_image: Option<Rc<Vec<u8>>>,
+    /// Whether the emulator runs the child processes after the current process.
+    pub(super) runs_child_processes: bool,
+    /// Whether the report needs the strings of the memory, see `find_memory_strings`.
+    pub(super) needs_memory_strings: bool,
 }
 
 /// Get whether an export run gets arguments of its own: a ServiceMain, or `this` for an x86 member.
@@ -294,12 +301,14 @@ impl WindowsEmulator {
 
     fn run_win32_module(&mut self, module: &Shared<RuntimeModule>, entry_point: Option<u64>) -> Result<()> {
         self.prepare_main_process(module, entry_point)?;
-        self.start()?;
-
-        if !self.config.runs.children || self.child_processes.is_empty() {
-            return Ok(());
+        if !self.config.runs.children {
+            return self.start();
         }
-        self.run_child_processes()
+        self.win32.runs_child_processes = true;
+        let result = self.start().and_then(|()| self.run_child_processes());
+        self.win32.runs_child_processes = false;
+        self.find_memory_strings()?;
+        result
     }
 
     /// Add the runs of a loaded module to the run queue, and set up the process and the thread in which they run.
@@ -361,6 +370,9 @@ impl WindowsEmulator {
 
     /// Run the child processes that the guest created, until none is left or the total time ran out.
     fn run_child_processes(&mut self) -> Result<()> {
+        if self.child_processes.is_empty() {
+            return Ok(());
+        }
         let mut not_run = 0;
         let mut finished = self.get_current_process();
         while !self.child_processes.is_empty() && !self.is_execution_budget_exhausted() {
@@ -408,6 +420,15 @@ impl WindowsEmulator {
             self.skip_child_process(child, "no PE image in the emulated file system");
             return Ok(false);
         };
+        let path = child.borrow().path.clone();
+        let image = Pe::parse(&data).map(make_pe_image);
+        // A child that does not run leaves the strings of the process before it in the report.
+        let replaced =
+            finished.as_ref().and_then(|process| process.borrow().pe.as_ref().map(|pe| pe.borrow().base));
+        if !image.as_ref().is_ok_and(|image| self.supports_image(image) && self.is_base_free(image, replaced))
+        {
+            self.find_memory_strings()?;
+        }
 
         // All processes share one address space. The process that ran before gives up its image, PEB and heap, so that the
         // child loads at its preferred base and gets its own PEB and heap. It also closes its handles, so a named object that
@@ -422,9 +443,7 @@ impl WindowsEmulator {
         self.curr_thread = Some(thread.clone());
         self.init_crt_command_line()?;
 
-        let path = child.borrow().path.clone();
-        let module = Pe::parse(&data).and_then(|pe| {
-            let mut image = make_pe_image(pe);
+        let module = image.and_then(|mut image| {
             image.name = winpath::file_stem(&path).to_owned();
             image.emu_path = path.clone();
             self.load_image(image, None, false)
@@ -841,19 +860,43 @@ impl WindowsEmulator {
         Ok(true)
     }
 
-    /// Find the decoded strings if the config asks for them, then stop the emulation.
+    /// Find the static strings of the report in the image that the emulator loaded last from a file.
+    pub(crate) fn find_static_strings(&mut self) {
+        let Some(image) = self.win32.static_strings_image.take() else { return };
+        let get_texts =
+            |strings: Vec<(usize, String)>| strings.into_iter().map(|(_, string)| string).collect();
+        self.profiler.strings.ansi = get_texts(get_ansi_strings(&image));
+        self.profiler.strings.unicode = get_texts(get_unicode_strings(&image));
+    }
+
+    /// Find the strings in memory if an emulation completed after the last call.
+    fn find_memory_strings(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.win32.needs_memory_strings) {
+            return Ok(());
+        }
+        self.find_static_strings();
+        let (ansi, unicode) = self.get_mem_strings()?;
+        let get_new = |strings: Vec<(usize, String)>, known: &[String]| {
+            let known: std::collections::HashSet<&String> = known.iter().collect();
+            let strings = strings.into_iter().map(|(_, string)| string);
+            let new: indexmap::IndexSet<String> = strings.filter(|string| !known.contains(string)).collect();
+            new.into_iter().collect::<Vec<_>>()
+        };
+        self.profiler.decoded_strings.ansi = get_new(ansi, &self.profiler.strings.ansi);
+        self.profiler.decoded_strings.unicode = get_new(unicode, &self.profiler.strings.unicode);
+        Ok(())
+    }
+
+    /// Find the strings in memory if the config asks for them, then stop the emulation.
+    ///
+    /// If a child process runs next, the strings of the memory after that process replace the ones of this process, so
+    /// `run_child_processes` finds them.
     pub(crate) fn on_emu_complete(&mut self) -> Result<()> {
         if !std::mem::replace(&mut self.is_emu_complete, true) && self.config.memory.strings {
-            let (ansi, unicode) = self.get_mem_strings()?;
-            let get_new = |strings: Vec<(usize, String)>, known: &[String]| {
-                let known: std::collections::HashSet<&String> = known.iter().collect();
-                let strings = strings.into_iter().map(|(_, string)| string);
-                let new: indexmap::IndexSet<String> =
-                    strings.filter(|string| !known.contains(string)).collect();
-                new.into_iter().collect::<Vec<_>>()
-            };
-            self.profiler.decoded_strings.ansi = get_new(ansi, &self.profiler.strings.ansi);
-            self.profiler.decoded_strings.unicode = get_new(unicode, &self.profiler.strings.unicode);
+            self.win32.needs_memory_strings = true;
+            if !self.win32.runs_child_processes || self.child_processes.is_empty() {
+                self.find_memory_strings()?;
+            }
         }
         self.stop_engine();
         self.profiler.stop_run_clock();
@@ -872,9 +915,14 @@ impl WindowsEmulator {
         let mut files = Vec::new();
         for file in self.get_dropped_files()? {
             let mut file = file.borrow_mut();
-            files.push((file.path.clone(), file.get_contents()?));
+            let data = file.get_buffer()?;
+            let mut data = data.borrow_mut();
+            let size = data.len() as u64;
+            let StoredFile { sha256, data_ref } =
+                data.get_stored(|data| self.profiler.store_dropped_file(data)).clone();
+            files.push(DroppedFile { path: file.path.clone(), size, sha256, data_ref });
         }
-        self.profiler.record_dropped_files_event(&mut run.borrow_mut(), files);
+        run.borrow_mut().dropped_files = Some(files);
         self.capture_memory_layout(&run);
         Ok(())
     }
@@ -902,68 +950,71 @@ impl WindowsEmulator {
         self.profiler.artifact_store.put_sparse(size, get_pages)
     }
 
-    /// Get the regions of the report in a memory map, with their contents if `has_contents` is set.
-    fn get_report_regions(&mut self, shared: &Shared<MemMap>, has_contents: bool) -> Vec<Arc<MemoryRegion>> {
-        let get_data_ref = |emu: &mut Self, address: u64, size: u64| {
-            (has_contents && size <= MAX_CONTENT_SIZE).then(|| emu.store_memory_content(address, size))
-        };
-        let (base, size, prot, is_free, is_image, reported) = {
-            let mut map = shared.borrow_mut();
-            let is_image = self.get_image_module(&map).is_some();
-            (map.base, map.size, map.prot, map.free, is_image, map.reported.take())
-        };
-        let mut data_ref = None;
-        if !is_image {
-            data_ref = get_data_ref(self, base, size);
-            if let Some(reported) = reported
-                && (reported.prot, reported.is_free) == (prot, is_free)
-                && reported.regions.iter().all(|region| region.data_ref == data_ref)
-            {
-                let regions = reported.regions.clone();
-                shared.borrow_mut().reported = Some(reported);
-                return regions;
-            }
+    /// Get whether the regions of the last run still show a memory map. The map of an image depends also on its module.
+    fn is_reported(&self, map: &MemMap, changed_pages: &[u64]) -> bool {
+        if map.free && !self.config.memory.freed_regions {
+            return map.reported.is_none();
         }
+        !map.get_tag().starts_with("emu.module.")
+            && !has_changed_page(map, changed_pages)
+            && map.reported.as_ref().is_some_and(|known| (known.prot, known.is_free) == (map.prot, map.free))
+    }
+
+    /// Update the regions of the report in a memory map. `changed_pages` are the pages that changed after the last run.
+    fn update_reported_regions(&mut self, shared: &Shared<MemMap>, changed_pages: &[u64]) {
+        let captures_dumps = self.config.memory.final_contents;
         let keeps_freed = self.config.memory.freed_regions;
+        let map = {
+            let mut map = shared.borrow_mut();
+            let reported = map.reported.take();
+            MemMap { reported, ..map.clone() }
+        };
+        if map.free && !keeps_freed {
+            return;
+        }
+        let has_contents =
+            captures_dumps && self.is_guest_memory(&map) && self.emu_eng.is_mapped(map.base, map.size);
+        let is_changed = has_changed_page(&map, changed_pages);
+        let known = map.reported.iter().flat_map(|reported| &reported.regions);
+        let mut known = known.map(Some).chain(std::iter::repeat(None));
         let mut regions = Vec::new();
         for part in self.get_region_parts(shared) {
-            if is_image {
-                let start = (part.base - base).min(size);
-                let end = start.saturating_add(part.size).min(size);
-                data_ref = get_data_ref(self, base + start, end - start);
-            }
-            regions.push(Arc::new(MemoryRegion {
+            let known =
+                known.next().flatten().filter(|known| (known.base, known.size) == (part.base, part.size));
+            let start = (part.base - map.base).min(map.size);
+            let size = start.saturating_add(part.size).min(map.size) - start;
+            let known_data = known.filter(|_| !is_changed).and_then(|known| known.data_ref.clone());
+            let data_ref = (has_contents && size <= MAX_CONTENT_SIZE)
+                .then(|| known_data.unwrap_or_else(|| self.store_memory_content(map.base + start, size)));
+            let region = MemoryRegion {
                 base: part.base,
                 size: part.size,
                 permissions: get_prot_string(part.perms.unwrap_or(0)),
                 tag: part.tag,
                 module: part.module,
                 section: part.section,
-                freed: keeps_freed.then_some(is_free),
-                data_ref: data_ref.take(),
-            }));
+                freed: keeps_freed.then_some(map.free),
+                data_ref,
+            };
+            // The runs share the regions that are the same.
+            regions
+                .push(known.filter(|known| ***known == region).cloned().unwrap_or_else(|| Arc::new(region)));
         }
-        if !is_image {
-            shared.borrow_mut().reported = Some(ReportedRegions { prot, is_free, regions: regions.clone() });
-        }
-        regions
+        shared.borrow_mut().reported = Some(ReportedRegions { prot: map.prot, is_free: map.free, regions });
     }
 
     /// Record the memory layout and the loaded modules in the report of the run.
     fn capture_memory_layout(&mut self, run: &Shared<Run>) {
-        let captures_dumps = self.config.memory.final_contents;
-        let keeps_freed = self.config.memory.freed_regions;
+        let changed_pages = self.emu_eng.take_changed_pages();
+        let maps = self.get_mem_maps().iter();
+        let changed: Vec<_> =
+            maps.filter(|map| !self.is_reported(&map.borrow(), &changed_pages)).cloned().collect();
+        for map in changed {
+            self.update_reported_regions(&map, &changed_pages);
+        }
         let mut regions = Vec::new();
-        for shared in self.get_mem_maps().to_vec() {
-            let (base, size, is_free, is_guest) = {
-                let map = shared.borrow();
-                (map.base, map.size, map.free, captures_dumps && self.is_guest_memory(&map))
-            };
-            if is_free && !keeps_freed {
-                continue;
-            }
-            let has_contents = is_guest && self.emu_eng.written_pages(base, size).is_some();
-            regions.extend(self.get_report_regions(&shared, has_contents));
+        for map in self.get_mem_maps().iter() {
+            regions.extend(map.borrow().reported.iter().flat_map(|reported| &reported.regions).cloned());
         }
         let mut run = run.borrow_mut();
         run.memory_regions.extend(regions);
@@ -981,6 +1032,12 @@ impl WindowsEmulator {
             });
         }
     }
+}
+
+/// Get whether one of the pages with the addresses `pages`, which are in order, is in a memory map.
+fn has_changed_page(map: &MemMap, pages: &[u64]) -> bool {
+    let next = pages.partition_point(|page| page.saturating_add(PAGE_SIZE) <= map.base);
+    pages.get(next).is_some_and(|page| *page < map.base.saturating_add(map.size))
 }
 
 /// Get the file name and the module name of the input. An input without a name gets its SHA-256 as its name.

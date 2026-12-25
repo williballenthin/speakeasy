@@ -167,6 +167,8 @@ pub struct WindowsEmulator {
     /// The instruction that accesses the reserved range. The next instruction unmaps the range.
     reserved_access_pc: Option<u64>,
     counted_instructions: u64,
+    /// The engine ran after the last call of `record_traces`.
+    has_new_traces: bool,
     pub prev_pc: u64,
     /// The API entry that the guest came to last with `memory.accesses`, and the instruction that ran before it.
     api_call_site: Option<(u64, u64)>,
@@ -307,6 +309,7 @@ impl WindowsEmulator {
             reserved_access_pc: None,
             counted_instructions: 0,
             prev_pc: 0,
+            has_new_traces: false,
             api_call_site: None,
             return_hook: EMU_RETURN_ADDR,
             exit_hook: EXIT_RETURN_ADDR,

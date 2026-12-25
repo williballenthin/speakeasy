@@ -613,7 +613,7 @@ pub struct Report {
     pub strings: Option<StringsReport>,
     /// Payloads of the report, keyed by SHA-256.
     #[serde(default)]
-    pub data: IndexMap<String, DataArtifact>,
+    pub data: IndexMap<String, Arc<DataArtifact>>,
     /// Processes of the runs and of the events, in the order of `pid`.
     #[serde(default)]
     pub processes: Vec<ProcessInfo>,

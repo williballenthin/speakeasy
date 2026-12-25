@@ -491,6 +491,24 @@ impl WindowsEmulator {
         Ok((remove_duplicates(ansi_strings), remove_duplicates(unicode_strings)))
     }
 
+    /// Get whether the processor of the emulated process can run the code of an image.
+    pub(crate) fn supports_image(&self, image: &LoadedImage) -> bool {
+        ![ARCH_X86, ARCH_AMD64].contains(&image.arch) || self.arch == image.arch
+    }
+
+    /// Tell if an image can load at its preferred base, without the map at `replaced`.
+    pub(crate) fn is_base_free(&self, image: &LoadedImage, replaced: Option<u64>) -> bool {
+        let base = image.image_base;
+        let Some(end) = base.checked_add(image.image_size) else { return false };
+        let is_reserved = base < ALLOCATION_GRANULARITY || (base < EMU_RESERVED_END && end > EMU_RESERVED);
+        let mut others = self.get_mem_maps().get_in_range(base, end).chain(&self.memory.mem_reserves);
+        !is_reserved
+            && !others.any(|map| {
+                let map = map.borrow();
+                Some(map.base) != replaced && map.base < end && base < map.base + map.size
+            })
+    }
+
     /// Map an image at `base`, or at its preferred base, or at the next free range after it.
     ///
     /// An image with preferred base 0 loads at any free address. Set `is_input` for the input image. The input image is the
@@ -505,7 +523,7 @@ impl WindowsEmulator {
         base: Option<u64>,
         is_input: bool,
     ) -> Result<Shared<RuntimeModule>> {
-        if [ARCH_X86, ARCH_AMD64].contains(&image.arch) && self.arch != image.arch {
+        if !self.supports_image(&image) {
             bail!(Windows, "module architecture does not match the emulated process");
         }
         let is_synthetic = image.source == ImageSource::Synthetic;
@@ -598,10 +616,7 @@ impl WindowsEmulator {
             let (base, size) = (module.borrow().base, module.borrow().image_size);
             module.borrow_mut().loaded_data = Some(self.mem_read(base, size as usize)?);
             if let Some(region) = image.regions.first() {
-                let get_texts =
-                    |strings: Vec<(usize, String)>| strings.into_iter().map(|(_, string)| string).collect();
-                self.profiler.strings.ansi = get_texts(crate::binemu::get_ansi_strings(&region.data));
-                self.profiler.strings.unicode = get_texts(crate::binemu::get_unicode_strings(&region.data));
+                self.win32.static_strings_image = Some(region.data.clone());
             }
         }
         let is_before_peb = self.get_current_process().is_none_or(|process| !process.borrow().is_peb_active);

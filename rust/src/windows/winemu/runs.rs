@@ -752,7 +752,7 @@ impl WindowsEmulator {
             }
         }
         if self.is_tracing() {
-            self.record_traces(run);
+            self.has_new_traces = true;
             if self.config.memory.accesses && executed > 0 {
                 self.prev_pc = last.unwrap_or(0);
             }
@@ -801,6 +801,7 @@ impl WindowsEmulator {
         limits: &RunLimits,
         debugger: Option<&GdbServer>,
     ) {
+        self.record_traces();
         let elapsed = limits.started.elapsed().as_secs_f64();
         run.borrow_mut().execution_elapsed = limits.spent + elapsed;
         if self.exit_event.is_set() && debugger.is_none() && !self.is_run_complete() {

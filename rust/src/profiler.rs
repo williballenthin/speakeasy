@@ -92,6 +92,14 @@ impl RegionCache {
 /// The modules in the PEB of each process, by base address.
 pub type PebModuleSnapshot = Vec<(Shared<Process>, IndexMap<u64, Shared<RuntimeModule>>)>;
 
+/// The contents of a dropped file in the report.
+#[derive(Clone, Debug)]
+pub struct StoredFile {
+    pub sha256: String,
+    /// The key of the contents in the data of the report, or `None` if the report does not have them.
+    pub data_ref: Option<String>,
+}
+
 /// The state of a guest callback sequence, and of the API call that started it, if any.
 #[derive(Default)]
 pub struct GuestCallbackFrame {
@@ -536,21 +544,11 @@ impl Profiler {
         self.meta.borrow_mut().errors.push(error);
     }
 
-    /// Record the files that the guest dropped, up to the end of the run: the path and the data of each file.
-    pub fn record_dropped_files_event<D: AsRef<[u8]>>(
-        &mut self,
-        run: &mut Run,
-        files: impl IntoIterator<Item = (String, D)>,
-    ) {
-        let mut dropped_files = Vec::new();
-        for (path, data) in files {
-            let data = data.as_ref();
-            let data_ref =
-                if data.len() <= MAX_EMBEDDED_FILE_SIZE { self.put_binary_data(data, None) } else { None };
-            let sha256 = data_ref.clone().unwrap_or_else(|| get_sha256(data));
-            dropped_files.push(DroppedFile { path, size: data.len() as u64, sha256, data_ref });
-        }
-        run.dropped_files = Some(dropped_files);
+    /// Store the contents of a file that the guest dropped, if they are not too large for the report.
+    pub fn store_dropped_file(&mut self, data: &[u8]) -> StoredFile {
+        let data_ref =
+            if data.len() <= MAX_EMBEDDED_FILE_SIZE { self.put_binary_data(data, None) } else { None };
+        StoredFile { sha256: data_ref.clone().unwrap_or_else(|| get_sha256(data)), data_ref }
     }
 
     /// Record a call to an API, with the arguments and the return value. Return the index of its event in the run.
@@ -975,11 +973,6 @@ impl Profiler {
             pc_offset: details.pc_offset,
             stack: details.stack,
         });
-    }
-
-    /// Get the report as compact JSON, with no indentation. Fields without a value are left out.
-    pub fn get_json_report(&self, instructions_counted: bool) -> Result<String> {
-        Ok(self.get_report(instructions_counted)?.model_dump_json(None))
     }
 
     /// Build the report from the runs, the strings and the artifacts.

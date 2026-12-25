@@ -381,6 +381,10 @@ fn write_pages(mem: &mut Mmu, address: u64, data: &[u8]) -> Result<(), MemError>
     for page in pages {
         if page.iter().all(|byte| *byte == 0) {
             zeros += 0x1000;
+            // `fill_mem` does not record the page.
+            if mem.get_physical_index(next).is_some_and(|index| !index.is_zero_page()) {
+                mem.modified.insert(next);
+            }
         } else {
             mem.fill_mem(next - zeros, zeros, 0)?;
             zeros = 0;
@@ -1583,6 +1587,7 @@ impl Vm {
             self.shared_pages.remove(&page);
             if let [last] = shared.borrow().views[..] {
                 self.shared_pages.remove(&last);
+                self.cpu.mem.modified.insert(last);
             }
         }
     }
@@ -1777,6 +1782,25 @@ impl Vm {
             let data = &self.cpu.mem.get_physical(index).data().data;
             Some(((page << 12) + from, &data[from as usize..=to as usize]))
         })
+    }
+
+    /// Get the pages whose data changed since the last call, in the order of their addresses. Each view of a shared page
+    /// is in the result, and also pages that are not mapped now.
+    ///
+    /// The result has no pages that the owner unmapped and mapped again and that nobody wrote after it.
+    pub fn take_changed_pages(&mut self) -> Vec<u64> {
+        let mem = &mut self.cpu.mem;
+        let mut pages: Vec<u64> = mem.modified.iter().copied().collect();
+        for page in &pages {
+            if let Some(index) = mem.get_physical_index(*page) {
+                mem.get_physical_mut(index).modified = false;
+            }
+        }
+        mem.clear_page_modification_log();
+        pages.extend(self.shared_pages.keys());
+        pages.sort_unstable();
+        pages.dedup();
+        pages
     }
 
     /// Get the address of the active view of a byte.

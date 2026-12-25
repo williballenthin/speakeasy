@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
     io::{Read, Write},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -32,7 +32,8 @@ static ZEROS: [u8; WINDOW_SIZE + ZERO_RUN_SIZE] = [0; WINDOW_SIZE + ZERO_RUN_SIZ
 
 #[derive(Debug)]
 pub struct ArtifactStore {
-    artifacts: IndexMap<String, DataArtifact>,
+    /// A report shares them with the store.
+    artifacts: IndexMap<String, Arc<DataArtifact>>,
     /// The keys of `artifacts` by a hash that is much faster than SHA-256, so that the same data costs one SHA-256.
     ///
     /// 128 bits do not collide by chance. A guest does not know the random seed, so it cannot search for a collision.
@@ -97,7 +98,7 @@ impl ArtifactStore {
                 size,
                 data: STANDARD.encode(compress(&mut self.encoder, size, get_parts())),
             };
-            self.artifacts.insert(digest.clone(), artifact);
+            self.artifacts.insert(digest.clone(), Arc::new(artifact));
         }
         self.keys.insert(key, digest.clone());
         digest
@@ -121,7 +122,7 @@ impl ArtifactStore {
     }
 
     /// Get the payloads of `refs`, in the order of storage. The store leaves out the payloads of other keys.
-    pub fn to_report_data(&self, refs: &HashSet<&str>) -> IndexMap<String, DataArtifact> {
+    pub fn to_report_data(&self, refs: &HashSet<&str>) -> IndexMap<String, Arc<DataArtifact>> {
         let stored = self.artifacts.iter().filter(|(digest, _)| refs.contains(digest.as_str()));
         stored.map(|(digest, artifact)| (digest.clone(), artifact.clone())).collect()
     }

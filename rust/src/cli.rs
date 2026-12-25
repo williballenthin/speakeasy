@@ -1,9 +1,11 @@
 //! The command line.
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    fs::File,
+    io::{self, BufRead, BufReader, BufWriter, Write},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -16,6 +18,7 @@ use crate::{
     cli_config::{apply_config_args, get_config_args},
     config::SpeakeasyConfig,
     errors::Result,
+    report::Report,
     report_types::{WideInt, model_dump_json},
     speakeasy::{DEFAULT_STACK_COMMIT, Speakeasy, SpeakeasyOptions},
     util::command_line,
@@ -30,6 +33,8 @@ const CHILD_VARIABLE: &str = "SPEAKEASY_EMULATION_PROCESS";
 const ALLOCATOR_VARIABLE: &str = "GLIBC_TUNABLES";
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(5);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// The size of a buffer for the text of the report, which can have gigabytes.
+const REPORT_BUFFER_SIZE: usize = 0x1_0000;
 /// The exit code of a shell for a program that Ctrl-C stopped.
 const EXIT_INTERRUPTED: i32 = 130;
 /// The exit code for a command line that is not valid.
@@ -114,16 +119,16 @@ struct Job {
 }
 
 /// The result of an emulation. The report can exist also if the emulation failed.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Outcome {
-    report: Option<String>,
+    report: Option<Report>,
     errors: Vec<String>,
 }
 
-/// The first line of the output of the child process, as JSON. The text of the report follows it.
+/// The first line of the output of the child process, as JSON. The report is the second line.
 #[derive(Serialize, Deserialize)]
 struct OutcomeHeader {
-    report_size: Option<usize>,
+    has_report: bool,
     errors: Vec<String>,
 }
 
@@ -132,22 +137,91 @@ impl Outcome {
         Self { report: None, errors: vec![error] }
     }
 
+    /// Write the result to the parent process.
     fn send(self, output: &mut impl Write) -> io::Result<()> {
-        let header =
-            OutcomeHeader { report_size: self.report.as_ref().map(String::len), errors: self.errors };
+        let mut output = BufWriter::with_capacity(REPORT_BUFFER_SIZE, output);
+        let header = OutcomeHeader { has_report: self.report.is_some(), errors: self.errors };
         writeln!(output, "{}", serde_json::to_string(&header)?)?;
-        output.write_all(self.report.unwrap_or_default().as_bytes())?;
+        if let Some(report) = &self.report {
+            serde_json::to_writer(&mut output, report)?;
+            output.write_all(b"\n")?;
+        }
         output.flush()
     }
 
-    /// Read the output of `send`. Return `None` if it is not complete.
-    fn receive(mut input: impl BufRead) -> Option<Self> {
+    /// Read the output of `send`, and write the report to `output` while it arrives. Return the errors, or `None` if the
+    /// input is not complete.
+    ///
+    /// Call `on_finished` when the emulation is over, before the report arrives.
+    fn forward(
+        mut input: impl BufRead,
+        output: &ReportOutput,
+        on_finished: impl FnOnce(),
+    ) -> Option<Vec<String>> {
         let mut line = String::new();
-        input.read_line(&mut line).ok()?;
-        let OutcomeHeader { report_size, errors } = serde_json::from_str(&line).ok()?;
-        let mut text = String::with_capacity(report_size.unwrap_or(0));
-        input.read_to_string(&mut text).ok()?;
-        (text.len() == report_size.unwrap_or(0)).then(|| Self { report: report_size.map(|_| text), errors })
+        let header = input.read_line(&mut line).ok().and_then(|_| serde_json::from_str(&line).ok());
+        on_finished();
+        let OutcomeHeader { has_report, mut errors } = header?;
+        log::info!("* Finished emulating");
+        let mut is_complete = !has_report;
+        if has_report {
+            let result = output.write(|output| {
+                is_complete = copy_line(&mut input, output)?;
+                Ok(is_complete)
+            });
+            if let Err(error) = result {
+                errors.push(error);
+                return Some(errors);
+            }
+        }
+        is_complete.then_some(errors)
+    }
+}
+
+/// Copy the rest of `input`, which is one line, without its end. Return false if the end of the line is missing.
+///
+/// # Errors
+/// A write to `output` failed.
+fn copy_line(input: &mut impl BufRead, output: &mut dyn Write) -> io::Result<bool> {
+    loop {
+        let Ok(chunk) = input.fill_buf() else { return Ok(false) };
+        let text = chunk.strip_suffix(b"\n");
+        output.write_all(text.unwrap_or(chunk))?;
+        if text.is_some() || chunk.is_empty() {
+            return Ok(text.is_some());
+        }
+        let size = chunk.len();
+        input.consume(size);
+    }
+}
+
+/// The place for the report: the file at `path`, or standard output if `path` is empty.
+#[derive(Clone)]
+struct ReportOutput {
+    path: String,
+}
+
+impl ReportOutput {
+    /// Write the report with `write`, which returns whether the report is complete. The file is empty if it is not.
+    fn write(&self, write: impl FnOnce(&mut dyn Write) -> io::Result<bool>) -> Result<(), String> {
+        let write = || -> io::Result<()> {
+            if self.path.is_empty() {
+                let mut output = BufWriter::with_capacity(REPORT_BUFFER_SIZE, io::stdout().lock());
+                write(&mut output)?;
+                writeln!(output)?;
+                return output.flush();
+            }
+            log::info!("* Saving emulation report to {}", self.path);
+            let mut output = BufWriter::with_capacity(REPORT_BUFFER_SIZE, File::create(&self.path)?);
+            let is_complete = write(&mut output)?;
+            output.flush()?;
+            if !is_complete {
+                // Only a regular file has a size to change.
+                let _ = output.get_ref().set_len(0);
+            }
+            Ok(())
+        };
+        write().map_err(|error| format!("failed to write the report: {error}"))
     }
 }
 
@@ -211,7 +285,7 @@ fn emulate_binary(job: Job, exit_event: Option<ExitEvent>) -> Outcome {
     if !speakeasy.has_emulator() {
         return outcome;
     }
-    match speakeasy.get_json_report() {
+    match speakeasy.get_report() {
         Ok(report) => outcome.report = Some(report),
         Err(error) => outcome.errors.push(format!("failed to build the report: {error}")),
     }
@@ -301,8 +375,8 @@ fn emulate_in_child() -> i32 {
 }
 
 enum ChildEvent {
-    /// The result, or `None` if the child ended without a result.
-    Result(Option<Outcome>),
+    /// The result of the emulation starts to arrive, or the child ended without one.
+    Finished,
     Interrupt,
 }
 
@@ -310,10 +384,13 @@ enum ChildEvent {
 struct EmulationProcess {
     child: Child,
     events: Receiver<ChildEvent>,
+    /// Copies the output of the child until the output ends. Gives the result of `Outcome::forward`.
+    reader: JoinHandle<Option<Vec<String>>>,
 }
 
 impl EmulationProcess {
-    fn start(job: &Job) -> io::Result<Self> {
+    /// Start the emulation. The report goes to `report_output`.
+    fn start(job: &Job, report_output: ReportOutput) -> io::Result<Self> {
         let (sender, events) = channel();
         Self::forward_interrupts(sender.clone());
         let mut command = Command::new(std::env::current_exe()?);
@@ -325,8 +402,11 @@ impl EmulationProcess {
         }
         let mut child = command.spawn()?;
         let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        std::thread::spawn(move || {
-            let _ = sender.send(ChildEvent::Result(Outcome::receive(BufReader::new(output))));
+        let reader = std::thread::spawn(move || {
+            let output = BufReader::with_capacity(REPORT_BUFFER_SIZE, output);
+            Outcome::forward(output, &report_output, || {
+                let _ = sender.send(ChildEvent::Finished);
+            })
         });
         let mut text = serde_json::to_string(job)?;
         text.push('\n');
@@ -334,7 +414,7 @@ impl EmulationProcess {
             // A child that ended early gives no result, so the wait reports it.
             let _ = input.write_all(text.as_bytes()).and_then(|()| input.flush());
         }
-        Ok(Self { child, events })
+        Ok(Self { child, events, reader })
     }
 
     fn forward_interrupts(sender: Sender<ChildEvent>) {
@@ -343,16 +423,16 @@ impl EmulationProcess {
         });
     }
 
-    /// Ask the emulation to stop, and wait for its result. A second Ctrl-C ends the program.
-    fn stop(&mut self) -> Option<Outcome> {
+    /// Ask the emulation to stop, and wait for it. Return false if it does not stop. A second Ctrl-C ends the program.
+    fn stop(&mut self) -> bool {
         drop(self.child.stdin.take());
         match self.events.recv_timeout(CHILD_EXIT_GRACE) {
-            Ok(ChildEvent::Result(result)) => result,
+            Ok(ChildEvent::Finished) => true,
             Ok(ChildEvent::Interrupt) => {
                 self.terminate();
                 std::process::exit(EXIT_INTERRUPTED);
             }
-            Err(_) => None,
+            Err(_) => false,
         }
     }
 
@@ -367,7 +447,7 @@ impl EmulationProcess {
         let _ = self.child.kill();
     }
 
-    /// Wait for the end of a process that sent no result, and terminate it if it does not end.
+    /// Wait for the end of a process that sent no result in time, and terminate it if it does not end.
     fn end(&mut self) -> io::Result<ExitStatus> {
         let deadline = Instant::now() + CHILD_EXIT_GRACE;
         while Instant::now() < deadline {
@@ -380,32 +460,38 @@ impl EmulationProcess {
         self.child.wait()
     }
 
-    /// Wait for the result of the emulation, and stop it after `wall_limit` seconds. A limit of 0 is no limit.
+    /// Wait for the end of the emulation, and stop it after `wall_limit` seconds. A limit of 0 is no limit. Return the
+    /// errors.
+    ///
+    /// The limit and Ctrl-C have no effect on a report that starts to arrive, so its reader can take any time.
     ///
     /// A process that ends without a result gives an error.
-    fn wait(mut self, wall_limit: f64) -> io::Result<Outcome> {
+    fn wait(mut self, wall_limit: f64) -> io::Result<Vec<String>> {
         let start = Instant::now();
-        let result = loop {
+        let is_finished = loop {
             if wall_limit != 0.0 && wall_limit < start.elapsed().as_secs_f64() {
                 log::error!("* Child process timeout reached after {} seconds", wall_limit as i64);
                 break self.stop();
             }
             match self.events.recv_timeout(CHILD_POLL_INTERVAL) {
-                Ok(ChildEvent::Result(result)) => break result,
+                Ok(ChildEvent::Finished) => break true,
                 Ok(ChildEvent::Interrupt) => {
                     log::error!("\n* User exited");
                     break self.stop();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Disconnected) => break false,
             }
         };
-        if let Some(result) = result {
-            self.child.wait()?;
-            return Ok(result);
+        if !is_finished {
+            self.end()?;
         }
-        let code = get_exit_code(self.end()?);
-        Ok(Outcome::from_error(format!("emulation process exited with code {code} and sent no report")))
+        let result = self.reader.join().unwrap_or(None);
+        let code = get_exit_code(self.child.wait()?);
+        if let Some(errors) = result {
+            return Ok(errors);
+        }
+        Ok(vec![format!("emulation process exited with code {code} and sent no report")])
     }
 }
 
@@ -454,33 +540,25 @@ fn make_job(args: Args, matches: &ArgMatches) -> Result<Job, String> {
 
 /// Run the emulation, and write the report. Return the errors.
 fn run_job(job: Job) -> Vec<String> {
-    let output = job.args.output.clone();
+    let output = ReportOutput { path: job.args.output.clone() };
     if job.args.gdb && !job.args.no_mp {
         log::info!("--gdb requires --no-mp mode; enabling automatically");
     }
-    let Outcome { report, mut errors } = if job.args.no_mp || job.args.gdb {
-        // While the program waits for a GDB client, Ctrl-C ends it.
-        let exit_event = (!job.args.gdb).then(get_interrupt_event);
-        emulate_binary(job, exit_event)
-    } else {
+    if !job.args.no_mp && !job.args.gdb {
         // `limits.per_run_time` applies to each run and the queue can hold any number of runs, so only
         // `limits.total_time` bounds all runs.
         let wall_limit = job.config.limits.total_time;
-        EmulationProcess::start(&job)
+        return EmulationProcess::start(&job, output)
             .and_then(|process| process.wait(wall_limit))
-            .unwrap_or_else(|error| Outcome::from_error(format!("cannot run the emulation process: {error}")))
-    };
+            .unwrap_or_else(|error| vec![format!("cannot run the emulation process: {error}")]);
+    }
+    // While the program waits for a GDB client, Ctrl-C ends it.
+    let exit_event = (!job.args.gdb).then(get_interrupt_event);
+    let Outcome { report, mut errors } = emulate_binary(job, exit_event);
     log::info!("* Finished emulating");
     if let Some(report) = report {
-        let result = if output.is_empty() {
-            write_output(&report)
-        } else {
-            log::info!("* Saving emulation report to {output}");
-            std::fs::write(&output, report)
-        };
-        if let Err(error) = result {
-            errors.push(format!("failed to write the report: {error}"));
-        }
+        let result = output.write(|output| Ok(serde_json::to_writer(output, &report).map(|()| true)?));
+        errors.extend(result.err());
     }
     errors
 }

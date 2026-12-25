@@ -1,6 +1,7 @@
 //! The emulated file system: files, pipes, file mappings and directories.
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -12,7 +13,7 @@ use crate::config::{ByteFillConfig, FileEntry, FileEntryFullPath, SpeakeasyConfi
 use crate::errors::{EmuError, Result};
 use crate::memmgr::{ALLOCATION_GRANULARITY, MapOptions, PAGE_SIZE};
 use crate::pe::Pe;
-use crate::profiler::AccessDetails;
+use crate::profiler::{AccessDetails, StoredFile};
 use crate::profiler_events::EventType;
 use crate::resources::{does_config_file_exist, read_config_file};
 use crate::shared::Shared;
@@ -139,6 +140,35 @@ pub struct PipeInfo {
     pub in_size: u32,
 }
 
+/// The contents of a file. A change drops `stored`.
+#[derive(Debug, Default)]
+pub struct FileData {
+    bytes: Vec<u8>,
+    stored: Option<StoredFile>,
+}
+
+impl FileData {
+    /// Get the contents as the report has them. `store` adds them to the report if they changed since the last call.
+    pub fn get_stored(&mut self, store: impl FnOnce(&[u8]) -> StoredFile) -> &StoredFile {
+        self.stored.get_or_insert_with(|| store(&self.bytes))
+    }
+}
+
+impl Deref for FileData {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.bytes
+    }
+}
+
+impl DerefMut for FileData {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        self.stored = None;
+        &mut self.bytes
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileKind {
     File,
@@ -153,7 +183,7 @@ pub struct File {
     pub kind: FileKind,
     pub path: String,
     /// The contents. None until the first use loads them from the config entry. The duplicates of a file share them.
-    pub data: Option<Shared<Vec<u8>>>,
+    pub data: Option<Shared<FileData>>,
     pub pos: u64,
     /// The file that this file object duplicates.
     pub origin: Option<Shared<File>>,
@@ -169,7 +199,7 @@ impl File {
         Self {
             kind: FileKind::File,
             path: path.to_string(),
-            data: (!data.is_empty()).then(|| Shared::new(data)),
+            data: (!data.is_empty()).then(|| Shared::new(FileData { bytes: data, stored: None })),
             pos: 0,
             origin: None,
             bytes_written: 0,
@@ -201,11 +231,11 @@ impl File {
     /// # Errors
     /// `EmuError::Value` if the config entry gives a host file that is not readable. The other data methods have the
     /// same error.
-    pub fn get_buffer(&mut self) -> Result<Shared<Vec<u8>>> {
+    pub fn get_buffer(&mut self) -> Result<Shared<FileData>> {
         if let Some(data) = &self.data {
             return Ok(data.clone());
         }
-        let data = Shared::new(self.handle_file_data()?);
+        let data = Shared::new(FileData { bytes: self.handle_file_data()?, stored: None });
         self.data = Some(data.clone());
         Ok(data)
     }
@@ -226,7 +256,7 @@ impl File {
 
     /// Get the SHA-256 of the contents in hex.
     pub fn get_hash(&mut self) -> Result<String> {
-        let digest = Sha256::digest(&*self.get_buffer()?.borrow());
+        let digest = Sha256::digest(&self.get_buffer()?.borrow().bytes);
         Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
@@ -249,7 +279,7 @@ impl File {
 
     /// Get all the file data and keep the file pointer.
     pub fn get_contents(&mut self) -> Result<Vec<u8>> {
-        Ok(self.get_buffer()?.borrow().clone())
+        Ok(self.get_buffer()?.borrow().bytes.clone())
     }
 
     pub fn seek(&mut self, position: u64) {
@@ -326,10 +356,10 @@ impl File {
         let mut buffer = buffer.borrow_mut();
         for (offset, page) in pages {
             let start = usize::try_from(offset).map_or(buffer.len(), |start| start.min(buffer.len()));
-            let target = &mut buffer[start..];
-            let size = page.len().min(target.len());
-            if target[..size] != page[..size] {
-                target[..size].copy_from_slice(&page[..size]);
+            let end = (start + page.len()).min(buffer.len());
+            let size = end - start;
+            if buffer[start..end] != page[..size] {
+                buffer[start..end].copy_from_slice(&page[..size]);
                 self.count_written(size);
             }
         }
