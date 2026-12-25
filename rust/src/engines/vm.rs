@@ -369,6 +369,20 @@ fn count_group(cpu: &mut Cpu, store: StoreRef, group: &AccessGroup, offset: usiz
     }
 }
 
+/// Give a read-only page its own memory when the emulator writes to it.
+///
+/// All read-only pages without a write share one page of zeros. By default, a write changes that page.
+fn separate_writes_to_unused_pages(mem: &mut Mmu) -> Result<()> {
+    let page = UnallocatedMemory { perm: perm::MAP | perm::READ | perm::INIT, value: 0 };
+    mem.map_memory_len(0, 0x1000, MemoryMapping::Unallocated(page));
+    mem.read::<1>(0, perm::READ).map_err(|error| anyhow!("read a new page: {error}"))?;
+    let index = mem.get_physical_index(0).filter(Index::is_zero_page);
+    mem.get_physical_mut(index.ok_or_else(|| anyhow!("a new page has memory"))?).copy_on_write = true;
+    mem.unmap_memory_len(0, 0x1000);
+    mem.mapping_changed = false;
+    Ok(())
+}
+
 /// Write mapped memory one page at a time. A page that gets only zeros needs no memory of the host.
 fn write_pages(mem: &mut Mmu, address: u64, data: &[u8]) -> Result<(), MemError> {
     let start = (0x1000 - (address as usize & 0xfff)) & 0xfff;
@@ -470,6 +484,7 @@ impl Vm {
             simplifier.run(block);
         }));
         cpu.mem.set_capacity(usize::MAX);
+        separate_writes_to_unused_pages(&mut cpu.mem)?;
         let jit = icicle_jit::JIT::new(&cpu);
         Ok(Self {
             cpu,
@@ -1510,8 +1525,27 @@ impl Vm {
     }
 
     fn update_permissions(&mut self, begin: u64, end: u64, perms: u8) {
+        self.separate_unused_pages(begin, end);
         self.cpu.mem.update_perm(begin, end - begin + 1, perms).expect("the range is mapped");
         self.cpu.mem.mapping_changed = false;
+    }
+
+    /// Take the pages in a range that were read but not written away from the page of zeros that they share, because a
+    /// change of their permissions changes that page. `end` is inclusive.
+    fn separate_unused_pages(&mut self, begin: u64, end: u64) {
+        let entries = self.cpu.mem.mapping.overlapping_iter((begin & !0xfff)..=end);
+        let pages: Vec<u64> = entries
+            .filter_map(|(start, _, entry)| match entry {
+                Some(MemoryMapping::Physical(entry)) if entry.index.is_zero_page() => Some(start & !0xfff),
+                _ => None,
+            })
+            .collect();
+        for page in pages {
+            let index = self.cpu.mem.get_physical_index(page).expect("the page has an index");
+            let perms = self.cpu.mem.get_physical(index).data().perm[0];
+            self.map_page(page, None);
+            self.cpu.mem.update_perm(page, 0x1000, perms).expect("the page is mapped");
+        }
     }
 
     /// Get the pages of a range whose data is at another view. `end` is inclusive.

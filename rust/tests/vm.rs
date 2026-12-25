@@ -6,7 +6,9 @@ use std::{collections::BTreeMap, io::Read};
 use serde::Deserialize;
 use serde_json::Value;
 use speakeasy::{
-    common::{InvalidAccess, PERM_MEM_EXEC, PERM_MEM_READ, PERM_MEM_RW, PERM_MEM_RWX, PERM_MEM_WRITE},
+    common::{
+        InvalidAccess, PERM_MEM_EXEC, PERM_MEM_NONE, PERM_MEM_READ, PERM_MEM_RW, PERM_MEM_RWX, PERM_MEM_WRITE,
+    },
     engines::icicle_eng::{EmuEngine, EngineExit},
     winenv::arch,
 };
@@ -1191,5 +1193,36 @@ fn gives_the_pages_that_changed_since_the_last_call() {
         guest.engine.mem_unmap(DATA, 0x1000).unwrap();
         assert!(guest.engine.take_changed_pages().contains(&VIEW));
         assert!(guest.engine.take_changed_pages().is_empty());
+    }
+}
+
+#[test]
+fn a_change_of_an_unused_page_does_not_change_other_pages() {
+    const PAGES: [u64; 4] = [0x50000, 0x51000, 0x60000, 0x61000];
+    let read = |engine: &mut EmuEngine, address: u64| {
+        let mut data = [0; 4];
+        engine.mem_read_into(address, &mut data).unwrap();
+        data
+    };
+    for tier in TIERS {
+        for perms in [PERM_MEM_READ, PERM_MEM_RW] {
+            // mov eax, [ecx]; mov [esi], eax; hlt
+            let mut guest = Guest::new("8b01 8906 f4", tier);
+            for page in PAGES {
+                guest.engine.mem_map(page, 0x1000, perms).unwrap();
+                assert_eq!(read(&mut guest.engine, page), [0; 4]);
+            }
+            guest.engine.mem_write(PAGES[0], b"AAAA").unwrap();
+            assert_eq!(PAGES.map(|page| read(&mut guest.engine, page)), [*b"AAAA", [0; 4], [0; 4], [0; 4]]);
+
+            guest.engine.mem_protect(PAGES[1], 0x1000, PERM_MEM_NONE).unwrap();
+            guest.set(arch::X86_REG_ECX, PAGES[2]);
+            guest.set(arch::X86_REG_ESI, DATA);
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt, "{tier:?} {perms}");
+            if perms == PERM_MEM_RW {
+                guest.set(arch::X86_REG_ESI, PAGES[3]);
+                assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::Halt, "{tier:?} {perms}");
+            }
+        }
     }
 }
