@@ -741,7 +741,7 @@ fn an_access_to_an_address_that_is_not_canonical_has_no_address() {
 #[test]
 fn a_child_that_cannot_load_keeps_the_strings_of_the_process_before_it() {
     const TEXT: &str = "text in the image of the parent";
-    let get_strings = |child_base: u32| {
+    let get_strings = |child_base: u32, is_memory_below_full: bool| {
         let mut child = fixtures::read_program("child_at_10000000_x86.exe");
         let header = u32::from_le_bytes(child[0x3C..0x40].try_into().unwrap()) as usize;
         child[header + 0x34..header + 0x38].copy_from_slice(&child_base.to_le_bytes());
@@ -752,10 +752,13 @@ fn a_child_that_cannot_load_keeps_the_strings_of_the_process_before_it() {
         let parent = se.load_module(None, Some(fixtures::read_program("parent_x86.exe")), None).unwrap();
         let emu = se.emu().unwrap();
         emu.fileman.add_existing_file("c:\\child.exe", child);
-        let dos_stub = parent.borrow().base + 0x40;
+        let base = parent.borrow().base;
+        while is_memory_below_full && emu.get_valid_ranges(0x1000, None, None).unwrap().0 < base {
+            emu.mem_map(0x1000, MapOptions::default()).unwrap();
+        }
         se.add_api_hook(
             move |emu, _, original, arguments| {
-                emu.mem_write(dos_stub, &[TEXT.as_bytes(), &[0]].concat())?;
+                emu.mem_write(base + 0x40, &[TEXT.as_bytes(), &[0]].concat())?;
                 original.unwrap()(emu, arguments)
             },
             "kernel32",
@@ -767,7 +770,9 @@ fn a_child_that_cannot_load_keeps_the_strings_of_the_process_before_it() {
         let report = se.get_report().unwrap();
         (report.runs.len(), report.strings.unwrap().in_memory.ansi.iter().any(|text| text == TEXT))
     };
-    assert_eq!(get_strings(0x1000_0000), (2, false));
+    assert_eq!(get_strings(0x1000_0000, false), (2, false));
     // The address of kernel32.
-    assert_eq!(get_strings(0x7700_0000), (1, true));
+    assert_eq!(get_strings(0x7700_0000, false), (1, true));
+    // The command line of the child takes the base of the parent.
+    assert_eq!(get_strings(0x40_0000, true), (1, true));
 }
