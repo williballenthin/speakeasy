@@ -1812,12 +1812,18 @@ impl Vm {
 
         let mut blocks: Vec<_> = self.code.blocks[group.range()].iter_mut().collect();
         for block in &mut blocks {
-            if let BlockExit::Jump { target: Target::Invalid(_, address) } = block.exit {
+            // The lifter adds a marker and `Op::Invalid`, but not to a block that it finished before.
+            if block.pcode.instructions.last().is_some_and(|op| op.op == Op::Invalid)
+                && matches!(block.exit, BlockExit::Jump { target: Target::Invalid(..) })
+            {
                 let size = block.pcode.instructions.len();
                 block.pcode.instructions.truncate(size - 2);
                 block.num_instructions -= 1;
-                let address = Value::Const(address, self.cpu.arch.reg_pc.size);
-                block.exit = BlockExit::Jump { target: Target::External(address) };
+            }
+            for target in get_targets(&mut block.exit) {
+                if let Target::Invalid(_, address) = *target {
+                    *target = Target::External(Value::Const(address, self.cpu.arch.reg_pc.size));
+                }
             }
         }
         for block in &mut blocks {

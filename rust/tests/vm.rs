@@ -996,6 +996,31 @@ fn keeps_the_stack_pointer_if_a_push_fails() {
     }
 }
 
+/// The operand of `0F 71 /0` must be a register, so the lifter stops before this instruction.
+#[test]
+fn stops_at_an_unknown_instruction_after_a_branch_to_it() {
+    // call $+5; jz $+2; cmovz eax, ecx
+    for code in ["e800000000", "7400", "0f44c1"] {
+        let end = CODE + 2 + code.len() as u64 / 2;
+        let is_call = code.starts_with("e8");
+        for is_64bit in [false, true] {
+            for tier in TIERS {
+                let mut guest = Guest::with_mode(&format!("9090{code}0f710000"), tier, is_64bit);
+                let stack = guest.get(arch::X86_REG_ESP);
+                assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::InvalidInstruction, "{code}");
+                assert_eq!((guest.engine.pc(), guest.engine.instruction_count()), (end, 4), "{code}");
+                if is_call {
+                    let pointer = stack - if is_64bit { 8 } else { 4 };
+                    let mut address = [0; 4];
+                    guest.engine.mem_read_into(pointer, &mut address).unwrap();
+                    assert_eq!(guest.get(arch::X86_REG_ESP), pointer);
+                    assert_eq!(u32::from_le_bytes(address) as u64, end);
+                }
+            }
+        }
+    }
+}
+
 /// The manual of Intel says that a 32-bit address in 64-bit code has zeros in the upper half.
 #[test]
 fn extends_a_32_bit_address_in_64_bit_code_with_zeros() {
