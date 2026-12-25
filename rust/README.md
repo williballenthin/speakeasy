@@ -24,6 +24,18 @@ $ target/dist/speakeasy -t sample.exe -o report.json
 
 The `release` profile has line tables for debuggers and profilers, and the `dist` profile is stripped.
 
+## WebAssembly
+
+The directory `wasm` has Speakeasy as a WebAssembly module and a demo page. The page emulates a program in the browser and shows its API calls. The build needs the Rust target `wasm32-wasip1` and the LLVM tools (`clang`, `clang-cl`, `lld-link` and `llvm-dlltool`):
+
+```console
+$ rustup target add wasm32-wasip1
+$ sh wasm/build.sh
+$ python3 -m http.server -d wasm/dist
+```
+
+`node wasm/web/run.mjs wasm/dist/speakeasy.wasm sample.exe > report.json` runs the module without a browser.
+
 ## Test
 
 `cargo test` runs the tests. Their expected values come from the Python version, from Unicorn or from another reference program: each `generate.py` below `tests/` records them. `tests/handlers/overrides.json` holds the results of the API handlers that follow Windows where the Python version does not. After a change of a handler, `UPDATE_OVERRIDES=1 cargo test --test handlers` writes this file again; review its diff.

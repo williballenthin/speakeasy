@@ -3,6 +3,8 @@
 //! The server implements the all-stop subset of RSP that GDB and IDA use. The emulator thread runs the commands that read
 //! or change the target, and reads them from the socket itself while the target is stopped. While the target runs, a
 //! second thread reads the socket, and stops the CPU engine when it gets Ctrl-C.
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -13,7 +15,6 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use indexmap::{IndexMap, IndexSet};
@@ -37,6 +38,7 @@ const CTRL_C: u8 = 3;
 const SIGSEGV: u64 = 0xB;
 /// How long the emulator thread polls the socket for the next command before it sleeps. A program that drives the
 /// emulator sends its next command within some microseconds, and the system needs longer than that to wake a thread.
+#[cfg(unix)]
 const POLL_TIME: Duration = Duration::from_micros(100);
 
 const SOFTWARE_BREAKPOINT: u32 = 0;

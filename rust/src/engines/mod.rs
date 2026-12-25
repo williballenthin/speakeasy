@@ -4,6 +4,7 @@ pub mod decode;
 pub mod emit;
 pub mod icicle_eng;
 pub mod integer;
+mod jit;
 pub mod lift;
 mod optimize;
 pub mod sleigh;

@@ -1,0 +1,7 @@
+[
+  { "file": "tour_x64.bin", "name": "tour_x64.exe", "label": "tour, x64", "about": "host, registry, files, network" },
+  { "file": "tour_x86.bin", "name": "tour_x86.exe", "label": "tour, x86", "about": "the same program for 32 bits" },
+  { "file": "thread_cases_x86.bin", "name": "thread_cases_x86.exe", "label": "threads", "about": "threads, apcs, suspend and resume" },
+  { "file": "seh_cases_x64.bin", "name": "seh_cases_x64.exe", "label": "exceptions", "about": "structured exception handling" },
+  { "file": "wdm_test_x64.bin", "name": "wdm_test_x64.sys", "label": "driver", "about": "a kernel driver and its irps" }
+]
