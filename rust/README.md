@@ -24,6 +24,15 @@ $ target/dist/speakeasy -t sample.exe -o report.json
 
 The `release` profile has line tables for debuggers and profilers, and the `dist` profile is stripped.
 
+`tools/build_pgo.py` builds the `dist` profile with profile-guided optimization. It builds an instrumented program, emulates the programs in `tests/bins` with it, and builds the program again with the recorded profile. The result needs 7 to 11 % less CPU time. The script builds twice and needs the LLVM tools of the toolchain:
+
+```console
+$ rustup component add llvm-tools
+$ python3 tools/build_pgo.py
+```
+
+It prints the path of the program. Arguments of the script replace the training programs.
+
 ## WebAssembly
 
 The crate in `wasm` is Speakeasy as a WebAssembly module. Its build needs the Rust target `wasm32-wasip1` and `clang`. `run.mjs` runs the module in Node:
