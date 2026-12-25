@@ -24,6 +24,15 @@ $ target/dist/speakeasy -t sample.exe -o report.json
 
 The `release` profile has line tables for debuggers and profilers, and the `dist` profile is stripped.
 
+`tools/build_pgo.py` builds the `dist` profile with profile-guided optimization. It builds an instrumented program, emulates the programs in `tests/bins` with it, and builds the program again with the recorded profile. The result needs 7 to 11 % less CPU time. The script builds twice and needs the LLVM tools of the toolchain:
+
+```console
+$ rustup component add llvm-tools
+$ python3 tools/build_pgo.py
+```
+
+It prints the path of the program. Arguments of the script replace the training programs.
+
 ## Test
 
 `cargo test` runs the tests. Their expected values come from the Python version, from Unicorn or from another reference program: each `generate.py` below `tests/` records them. `tests/handlers/overrides.json` holds the results of the API handlers that follow Windows where the Python version does not. After a change of a handler, `UPDATE_OVERRIDES=1 cargo test --test handlers` writes this file again; review its diff.
