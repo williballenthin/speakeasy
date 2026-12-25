@@ -125,7 +125,8 @@ pub(crate) fn find_unicode_strings(data: &[u8]) -> impl Iterator<Item = Range<us
             }
             let before =
                 data[start..character].rchunks_exact(2).take_while(|bytes| is_character(bytes)).count();
-            let after = data[character..].chunks_exact(2).take_while(|bytes| is_character(bytes)).count();
+            let characters = data[character..].as_chunks::<2>().0.iter();
+            let after = characters.take_while(|bytes| is_character(bytes.as_slice())).count();
             let found = character - 2 * before..character + 2 * after;
             start = found.end;
             if found.len() >= MIN_SIZE {
