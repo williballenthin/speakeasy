@@ -620,12 +620,10 @@ impl Vm {
         }
         self.cpu.exception.clear();
         let mut next = pc;
-        while self.is_in_range(next)
-            && let Some(function) = self.jit.lookup_fast(next)
-        {
+        while let Some(function) = self.jit.lookup_fast(next) {
             // Safety: the JIT compiled the function for this CPU, and `invalidate_code` removes stale functions.
             next = unsafe { function(self.cpu.as_mut(), next) };
-            if self.cpu.exception.code != ExceptionCode::None as u32 {
+            if self.cpu.exception.code != ExceptionCode::None as u32 || !self.is_in_range(next) {
                 break;
             }
         }

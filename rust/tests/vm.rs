@@ -430,6 +430,23 @@ fn stops_before_each_access_to_watched_memory() {
 }
 
 #[test]
+fn stops_when_the_guest_leaves_a_range_of_code() {
+    // jmp 8; nop...; 8: inc ecx; inc ecx; inc ecx; jmp 0
+    let code = "eb06 909090909090 41 41 41 ebf3";
+    for tier in TIERS {
+        let mut guest = Guest::new(code, tier);
+        guest.set(arch::X86_REG_EIP, CODE);
+        for round in 1..5 {
+            guest.engine.set_code_range(Some((CODE + 8, CODE + 9)));
+            assert_eq!(guest.engine.start(CODE, None, 0), EngineExit::LeftRange { address: CODE + 10 });
+            assert_eq!(guest.get(arch::X86_REG_ECX), round * 3 - 1);
+            guest.engine.set_code_range(Some((CODE + 8, CODE + 12)));
+            assert_eq!(guest.engine.start(CODE + 10, None, 0), EngineExit::LeftRange { address: CODE });
+        }
+    }
+}
+
+#[test]
 fn runs_the_code_before_a_page_that_is_not_mapped() {
     for tier in TIERS {
         let mut guest = Guest::new("", tier);
